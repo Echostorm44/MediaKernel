@@ -134,12 +134,13 @@ public sealed class MediaPlayer : IDisposable
     private byte[] scaleBuffer = [];
     private int consecutiveDrops;
 
-    private MediaPlayer(string path, MediaPlayerOptions options, Engine engine,
+    private MediaPlayer(string path, bool canSeek, MediaPlayerOptions options, Engine engine,
                         IAudioOutput? audioOutput, bool ownsAudioOutput,
                         string videoCodec, string audioCodec, double frameRate,
                         bool hasVideo, bool hasAudio, long durationTicks)
     {
         FilePath = path;
+        CanSeek = canSeek;
         this.options = options;
         this.engine = engine;
         this.audioOutput = audioOutput;
@@ -159,8 +160,14 @@ public sealed class MediaPlayer : IDisposable
         };
     }
 
-    /// <summary>The file being played.</summary>
+    /// <summary>The file being played, or an empty string for a stream.</summary>
     public string FilePath { get; }
+
+    /// <summary>
+    /// True for a file, which can be re-opened anywhere; false for a forward-only stream opened
+    /// with <see cref="Open(Stream, MediaPlayerOptions?)"/>.
+    /// </summary>
+    public bool CanSeek { get; }
 
     /// <summary>The video codec the container named, or an empty string.</summary>
     public string VideoCodec { get; }
@@ -284,9 +291,38 @@ public sealed class MediaPlayer : IDisposable
     {
         ArgumentNullException.ThrowIfNull(path);
 
-        options ??= new MediaPlayerOptions();
+        return Start(Engine.Create(path, TimeSpan.Zero, frameRate: null), path, canSeek: true,
+                     options ?? new MediaPlayerOptions());
+    }
 
-        var engine = Engine.Create(path, TimeSpan.Zero, frameRate: null);
+    /// <summary>
+    /// Opens a source that can only be read forwards - an internet radio station, a pipe, or a
+    /// <c>StreamTitleRecorder</c> that is recording what it plays - and starts playing it.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The player owns <paramref name="stream"/> and disposes it. Nothing is re-opened, so there
+    /// is no seeking: <see cref="CanSeek"/> is false and <see cref="SeekTo"/> throws.
+    /// <see cref="Duration"/> is zero for a live source, and <see cref="Ended"/> means the source
+    /// stopped sending.
+    /// </para>
+    /// <para>
+    /// Pausing stops the sound and, once the decode buffers fill, stops reading the source. A live
+    /// server keeps sending regardless and may drop a connection that stays unread, so a radio
+    /// host stops and reconnects rather than pausing for long.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="NotSupportedException">The stream holds nothing this can decode.</exception>
+    public static MediaPlayer Open(Stream stream, MediaPlayerOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+
+        return Start(Engine.Create(stream), path: "", canSeek: false,
+                     options ?? new MediaPlayerOptions());
+    }
+
+    private static MediaPlayer Start(Engine engine, string path, bool canSeek, MediaPlayerOptions options)
+    {
         var pipeline = engine.Pipeline;
 
         try
@@ -328,8 +364,8 @@ public sealed class MediaPlayer : IDisposable
             (IAudioOutput? output, bool owned) = ResolveAudioOutput(options, hasAudio);
 
             var player = new MediaPlayer(
-                path, options, engine, output, owned, videoCodec, audioCodec, frameRate,
-                hasVideo, hasAudio, pipeline.GetProgress().TotalDurationTicks);
+                path, canSeek, options, engine, output, owned, videoCodec, audioCodec, frameRate,
+                hasVideo, hasAudio, canSeek ? pipeline.GetProgress().TotalDurationTicks : 0);
 
             if (output is not null)
                 output.Volume = options.Volume;
@@ -434,6 +470,12 @@ public sealed class MediaPlayer : IDisposable
     /// <summary>Stops where it stands, or starts again from there.</summary>
     public void TogglePause()
     {
+        if (ended && !CanSeek)
+        {
+            // A live source that stopped sending has no top to play again from.
+            return;
+        }
+
         if (ended)
         {
             // Play again from the top rather than sitting on the last frame doing nothing.
@@ -476,8 +518,13 @@ public sealed class MediaPlayer : IDisposable
     /// presenter thread; this returns at once. A paused player stays paused and shows the picture
     /// at the new position (scrubbing); a playing or finished one plays on from there.
     /// </summary>
+    /// <exception cref="NotSupportedException">The player reads a forward-only stream.</exception>
     public void SeekTo(TimeSpan position)
     {
+        if (!CanSeek)
+            throw new NotSupportedException(
+                "This player reads a forward-only stream, which cannot go back: there is no file to re-open.");
+
         if (position < TimeSpan.Zero)
             position = TimeSpan.Zero;
 
@@ -868,6 +915,21 @@ public sealed class MediaPlayer : IDisposable
             return engine;
         }
 
+        /// <summary>A run over a forward-only stream, from wherever it is now.</summary>
+        public static Engine Create(Stream stream)
+        {
+            try
+            {
+                return new Engine(DecodePipeline.Open(stream, ownsStream: true));
+            }
+            catch
+            {
+                // Ownership passes to the pipeline only once it exists.
+                stream.Dispose();
+                throw;
+            }
+        }
+
         /// <summary>Starts decoding, and feeding the audio device if there is one.</summary>
         /// <remarks>
         /// Real threads rather than <c>Task.Run</c>, and the audio one above normal priority.
@@ -885,6 +947,12 @@ public sealed class MediaPlayer : IDisposable
                 }
                 catch (OperationCanceledException)
                 {
+                }
+                catch (Exception)
+                {
+                    // The pipeline has recorded it (FaultException, state Faulted), and the
+                    // player reports it as Fault and Ended. Letting it escape this thread ended the
+                    // whole process - a radio station dropping the connection closed the app.
                 }
             })
             {
@@ -937,6 +1005,24 @@ public sealed class MediaPlayer : IDisposable
         }
 
         private void AudioLoop(IAudioOutput output, MediaPlayer player, CancellationToken ct)
+        {
+            try
+            {
+                AudioLoopCore(output, player, ct);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                // A device that fails (unplugged, or a format its volume cannot handle) stops the
+                // sound and says why; escaping this thread would end the whole process.
+                player.fault ??= ex;
+                player.ended = true;
+            }
+        }
+
+        private void AudioLoopCore(IAudioOutput output, MediaPlayer player, CancellationToken ct)
         {
             bool initialized = false;
             long writtenSamples = 0;

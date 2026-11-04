@@ -36,6 +36,96 @@ public readonly struct Ac3ProbeResult
 /// </summary>
 public sealed class Ac3Demuxer : IDisposable
 {
+    /// <summary>
+    /// ac3_eac3_probe (libavformat/ac3dec.c), as ac3_probe (<paramref name="expectEac3"/> false)
+    /// and eac3_probe (true): the longest chain of sync frames - straight or byte-swapped - each
+    /// with a valid header and a frame CRC of zero, from every sync word in the buffer. Scores
+    /// only when the frames are of the expected codec (any bitstream id above 10 is E-AC-3).
+    /// </summary>
+    public static int Ac3Eac3Probe(ReadOnlySpan<byte> p, bool expectEac3)
+    {
+        int maxFrames, firstFrames = 0, frames;
+        int buf, buf2, end;
+        bool codecIsEac3 = false;
+        Span<byte> buf3 = new byte[4096];
+
+        // AVProbeData is padded with zeros past its end; reads that run off the buffer see them.
+        byte At(ReadOnlySpan<byte> data, int index) => index < data.Length ? data[index] : (byte)0;
+
+        maxFrames = 0;
+        buf = 0;
+        end = p.Length;
+
+        for (; buf < end; buf++)
+        {
+            if (buf > 0 && !(At(p, buf) == 0x0B && At(p, buf + 1) == 0x77)
+                        && !(At(p, buf) == 0x77 && At(p, buf + 1) == 0x0B))
+                continue;
+            buf2 = buf;
+            bool swapped = At(p, buf) == 0x77 && At(p, buf + 1) == 0x0B;
+
+            for (frames = 0; buf2 < end; frames++)
+            {
+                byte bitstreamId;
+                ushort frameSize;
+                int i, ret;
+
+                if (At(p, buf2) == 0x01 && At(p, buf2 + 1) == 0x10)
+                {
+                    if (buf2 + 16 > end)
+                        break;
+                    buf2 += 16;
+                }
+                if (swapped)
+                {
+                    for (i = 0; i < 8; i += 2)
+                    {
+                        buf3[i] = At(p, buf2 + i + 1);
+                        buf3[i + 1] = At(p, buf2 + i);
+                    }
+                    ret = Ac3Parser.AvAc3ParseHeader(buf3[..8], out bitstreamId, out frameSize);
+                }
+                else
+                {
+                    ret = Ac3Parser.AvAc3ParseHeader(p[buf2..end], out bitstreamId, out frameSize);
+                }
+                if (ret < 0)
+                    break;
+                if (buf2 + frameSize > end)
+                    break;
+                if (swapped)
+                {
+                    for (i = 8; i < frameSize; i += 2)
+                    {
+                        buf3[i] = p[buf2 + i + 1];
+                        buf3[i + 1] = p[buf2 + i];
+                    }
+                    if (MediaKernel.Core.Codecs.Audio.Flac.FlacDecoder.CalculateCrc16(buf3[2..frameSize]) != 0)
+                        break;
+                }
+                else
+                {
+                    if (MediaKernel.Core.Codecs.Audio.Flac.FlacDecoder.CalculateCrc16(p.Slice(buf2 + 2, frameSize - 2)) != 0)
+                        break;
+                }
+                if (bitstreamId > 10)
+                    codecIsEac3 = true;
+                buf2 += frameSize;
+            }
+            maxFrames = Math.Max(maxFrames, frames);
+            if (buf == 0)
+                firstFrames = frames;
+        }
+        if (codecIsEac3 != expectEac3) return 0;
+        // keep this in sync with mp3 probe, both need to avoid
+        // issues with MPEG-files!
+        if (firstFrames >= 7) return MpegAudioDemuxer.AvprobeScoreExtension + 1;
+        else if (maxFrames > 200) return MpegAudioDemuxer.AvprobeScoreExtension;
+        else if (maxFrames >= 4) return MpegAudioDemuxer.AvprobeScoreExtension / 2;
+        else if (maxFrames >= 1) return 1;
+        else return 0;
+    }
+
     private const int MaxSyncSearchSize = 16384;
     private const int SamplesPerFrame = 256 * 6;  // 6 audio blocks × 256 samples
     

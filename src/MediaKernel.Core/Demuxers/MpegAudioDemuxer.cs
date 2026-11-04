@@ -41,6 +41,88 @@ public readonly struct MpegAudioProbeResult
 /// </summary>
 public sealed class MpegAudioDemuxer : IDisposable
 {
+    /// <summary>AVPROBE_SCORE_EXTENSION.</summary>
+    internal const int AvprobeScoreExtension = 50;
+
+    /// <summary>PROBE_BUF_MAX.</summary>
+    internal const int ProbeBufMax = 1 << 20;
+
+    /// <summary>
+    /// mp3_read_probe (libavformat/mp3dec.c): scores the buffer as an MPEG audio elementary
+    /// stream. Chains of frames are followed from every offset, so a stream joined mid-frame (a
+    /// radio stream) scores on the frames after the first sync; a frame whose body repeats its
+    /// own header more than twice is a lookalike and ends the chain.
+    /// </summary>
+    public static int Mp3ReadProbe(ReadOnlySpan<byte> p)
+    {
+        int maxFrames, firstFrames = 0;
+        int wholeUsed = 0;
+        int frames, ret;
+        int framesizes, maxFramesizes;
+        uint header;
+        int buf, buf0, buf2, buf3, end;
+
+        buf0 = 0;
+        end = p.Length - sizeof(uint);
+        while (buf0 < end && p[buf0] == 0)
+            buf0++;
+
+        maxFrames = 0;
+        maxFramesizes = 0;
+        buf = buf0;
+
+        for (; buf < end; buf = buf2 + 1)
+        {
+            buf2 = buf;
+            for (framesizes = frames = 0; buf2 < end; frames++)
+            {
+                var h = default(MpaDecodeHeader);
+                int headerEmu = 0;
+                int available;
+
+                header = BinaryPrimitives.ReadUInt32BigEndian(p[buf2..]);
+                ret = MpegAudioDecodeHeader.AvprivMpegaudioDecodeHeader(ref h, header);
+                if (ret != 0)
+                    break;
+
+                available = Math.Min(h.FrameSize, end - buf2);
+                for (buf3 = buf2 + 4; buf3 < buf2 + available; buf3++)
+                {
+                    uint nextSync = BinaryPrimitives.ReadUInt32BigEndian(p[buf3..]);
+                    headerEmu += (nextSync & MpegAudioDecodeHeader.Mp3Mask) == (header & MpegAudioDecodeHeader.Mp3Mask) ? 1 : 0;
+                }
+                if (headerEmu > 2)
+                    break;
+                framesizes += h.FrameSize;
+                if (available < h.FrameSize)
+                {
+                    frames++;
+                    break;
+                }
+                buf2 += h.FrameSize;
+            }
+            maxFrames = Math.Max(maxFrames, frames);
+            maxFramesizes = Math.Max(maxFramesizes, framesizes);
+            if (buf == buf0)
+            {
+                firstFrames = frames;
+                if (buf2 == end + sizeof(uint))
+                    wholeUsed = 1;
+            }
+        }
+        // keep this in sync with ac3 probe, both need to avoid
+        // issues with MPEG-files!
+        if (firstFrames >= 7) return AvprobeScoreExtension + 1;
+        else if (maxFrames > 200 && p.Length < 2 * maxFramesizes) return AvprobeScoreExtension;
+        else if (maxFrames >= 4 && p.Length < 2 * maxFramesizes) return AvprobeScoreExtension / 2;
+        else if (buf0 < p.Length && Id3v2.Match(p[buf0..]) && 2 * Id3v2.TagLen(p[buf0..]) >= p.Length)
+            return p.Length < ProbeBufMax ? AvprobeScoreExtension / 4 : AvprobeScoreExtension - 2;
+        else if (firstFrames > 1 && wholeUsed != 0) return 5;
+        else if (maxFrames >= 1 && p.Length < 10 * maxFramesizes) return 1;
+        else return 0;
+        //mpegps_mp3_unrecognized_format.mpg has max_frames=3
+    }
+
     private const int MaxSyncSearchSize = 16384;
     private const int Id3v2HeaderSize = 10;
     

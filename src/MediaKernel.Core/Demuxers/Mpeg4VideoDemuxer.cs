@@ -58,6 +58,62 @@ public readonly struct Mpeg4VideoProbeResult
 /// </remarks>
 public sealed class Mpeg4VideoDemuxer : IDisposable
 {
+    private const uint VisualObjStartcode = 0x1B5;
+    private const uint VopStartcode = 0x1B6;
+    private const uint SliceStartcodeM4v = 0x1B7;
+    private const uint ExtStartcode = 0x1B8;
+
+    /// <summary>
+    /// mpeg4video_probe (libavformat/m4vdec.c): scores the buffer as an MPEG-4 Part 2 elementary
+    /// stream from its start codes. A Video Object Layer alone is not enough: there must be at
+    /// least as many VOPs and video objects as VOLs, and no start code MPEG-4 does not use. That
+    /// last rule is what rejects MPEG-1/2 video (slice start codes above 0x12F) and other data
+    /// that merely contains a VOL start code, such as MP3 frames.
+    /// </summary>
+    public static int Mpeg4videoProbe(ReadOnlySpan<byte> probePacket)
+    {
+        uint tempBuffer = uint.MaxValue;
+        int vo = 0, vol = 0, vop = 0, viso = 0, res = 0;
+        int resMain = 0;
+        int i;
+
+        for (i = 0; i < probePacket.Length; i++)
+        {
+            tempBuffer = (tempBuffer << 8) + probePacket[i];
+            if ((tempBuffer & 0xfffffe00) != 0)
+                continue;
+            if (tempBuffer < 2)
+                continue;
+
+            if (tempBuffer == VopStartcode)
+                vop++;
+            else if (tempBuffer == VisualObjStartcode)
+                viso++;
+            else if (tempBuffer >= 0x100 && tempBuffer < 0x120)
+                vo++;
+            else if (tempBuffer >= 0x120 && tempBuffer < 0x130)
+                vol++;
+            else if (tempBuffer == SliceStartcodeM4v || tempBuffer == ExtStartcode)
+                resMain++;
+            else if (!(0x1AF < tempBuffer && tempBuffer < 0x1B7) &&
+                     !(0x1B9 < tempBuffer && tempBuffer < 0x1C4))
+                res++;
+        }
+
+        // res_main represents the reserved codes within the "main" profile, they are
+        // added to the reserved ones if it appears that this is a "main" profile
+        // stream
+        if (resMain != 0 && 2 * resMain < vop)
+            res += resMain;
+
+        if (vop >= viso && vop >= vol && vo >= vol && vol > 0 && res == 0)
+            return vop + vo > 4 ? MpegAudioDemuxer.AvprobeScoreExtension : MpegAudioDemuxer.AvprobeScoreExtension / 2;
+
+        if (vop >= viso && vop >= vol && vo >= vol && vol > 0 && vop + vo > 4)
+            return MpegAudioDemuxer.AvprobeScoreExtension / 10;
+        return 0;
+    }
+
     // MPEG-4 start codes
     private const int VisualObjectSequenceStartCode = 0x1B0;
     private const int VideoObjectLayerStartCodeMin = 0x120;

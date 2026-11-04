@@ -33,6 +33,64 @@ public readonly struct AacProbeResult
 /// </summary>
 public sealed class AacDemuxer : IDisposable
 {
+    /// <summary>
+    /// adts_aac_probe (libavformat/aacdec.c): scores the buffer as an ADTS AAC stream by the
+    /// longest chain of ADTS headers, each landing on the next. A chain that does not start at
+    /// the beginning of the buffer counts only while it is unbroken to the end.
+    /// </summary>
+    public static int AdtsAacProbe(ReadOnlySpan<byte> p)
+    {
+        int maxFrames = 0, firstFrames = 0;
+        int fsize, frames;
+        int buf0 = 0;
+        int buf2;
+        int buf;
+        int end = buf0 + p.Length - 7;
+
+        buf = buf0;
+
+        for (; buf < end; buf = buf2 + 1)
+        {
+            buf2 = buf;
+
+            for (frames = 0; buf2 < end; frames++)
+            {
+                uint header = (uint)((p[buf2] << 8) | p[buf2 + 1]);
+                if ((header & 0xFFF6) != 0xFFF0)
+                {
+                    if (buf != buf0)
+                    {
+                        // Found something that isn't an ADTS header, starting
+                        // from a position other than the start of the buffer.
+                        // Discard the count we've accumulated so far since it
+                        // probably was a false positive.
+                        frames = 0;
+                    }
+                    break;
+                }
+                fsize = (int)((System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(p[(buf2 + 3)..]) >> 13) & 0x1FFF);
+                if (fsize < 7)
+                    break;
+                fsize = Math.Min(fsize, end - buf2);
+                buf2 += fsize;
+            }
+            maxFrames = Math.Max(maxFrames, frames);
+            if (buf == buf0)
+                firstFrames = frames;
+        }
+
+        if (firstFrames >= 3)
+            return MpegAudioDemuxer.AvprobeScoreExtension + 1;
+        else if (maxFrames > 100)
+            return MpegAudioDemuxer.AvprobeScoreExtension;
+        else if (maxFrames >= 3)
+            return MpegAudioDemuxer.AvprobeScoreExtension / 2;
+        else if (firstFrames >= 1)
+            return 1;
+        else
+            return 0;
+    }
+
     private const int MaxSyncSearchSize = 16384;
     private const int Id3v2HeaderSize = 10;
     

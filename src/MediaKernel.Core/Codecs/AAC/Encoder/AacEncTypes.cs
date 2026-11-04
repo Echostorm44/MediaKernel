@@ -107,6 +107,111 @@ internal sealed class AacIndividualChannelStream
 
     /// <summary><c>window_clipping[8]</c>: set where a window is near clipping.</summary>
     public readonly byte[] WindowClipping = new byte[8];
+
+    /// <summary>
+    /// <c>clip_avoidance_factor</c>: how far the spectrum is pulled down when a window is
+    /// close to full scale. One means no attenuation, which is what every window that is not
+    /// near clipping gets.
+    /// </summary>
+    public float ClipAvoidanceFactor;
+}
+
+/// <summary>
+/// <c>AACPCEInfo</c>: the program config element's channel layout, for a layout the format has
+/// no standard configuration number for.
+/// </summary>
+internal sealed class AacProgramConfig
+{
+    /// <summary><c>num_ele[4]</c>: elements at the front, the side, the back, and LFE.</summary>
+    public readonly int[] NumEle = new int[4];
+
+    /// <summary><c>pairing[3][8]</c>: set where an element is a channel PAIR, by position.</summary>
+    public readonly int[] Pairing = new int[3 * 8];
+
+    /// <summary><c>index[4][8]</c>: each element's instance tag.</summary>
+    public readonly int[] Index = new int[4 * 8];
+
+    /// <summary><c>config_map[16]</c>: the element type of each coded element.</summary>
+    public readonly byte[] ConfigMap = new byte[16];
+
+    /// <summary><c>reorder_map[16]</c>: lavc channel order to AAC channel order.</summary>
+    public readonly byte[] ReorderMap = new byte[16];
+}
+
+/// <summary>
+/// <c>AACEncContext</c>: everything the encoder carries from one frame to the next.
+/// </summary>
+/// <remarks>
+/// The fields are in the C's declared order, and only the ones a translated stage reads are
+/// here - each is added by the commit that translates its reader, so the context never carries
+/// a field nothing has been checked against. That is the same discipline
+/// <see cref="AacSingleChannelElement"/> follows, and for the same reason: a field that exists
+/// but is never written is indistinguishable from one that is written wrongly.
+///
+/// The two transforms, the scaled-coefficient scratch and the band cost cache live here
+/// because they live on the C's context. Until this type reached the stages that need them
+/// they were passed in by the caller, which is why some signatures still take them directly.
+/// </remarks>
+internal sealed class AacEncContext
+{
+    /// <summary><c>options</c>, plus the handful of AVCodecContext fields the stages read.</summary>
+    public AacEncoderSettings Settings;
+
+    /// <summary><c>pb</c>: the bit writer the whole frame is assembled through.</summary>
+    public PutBitContext? Pb;
+
+    /// <summary><c>mdct1024</c>: the long-block forward transform, 2048 samples to 1024.</summary>
+    public Dsp.Tx.TxMdct? Mdct1024;
+
+    /// <summary><c>mdct128</c>: the short-block transform, run eight times a frame.</summary>
+    public Dsp.Tx.TxMdct? Mdct128;
+
+    /// <summary><c>pce</c>: the program config, written only for a non-standard layout.</summary>
+    public readonly AacProgramConfig Pce = new();
+
+    /// <summary>
+    /// <c>planar_samples[16]</c>: each channel's input, 3072 samples of it - the 1024 the
+    /// previous frame overlapped with, the 1024 it transformed, and the 1024 just handed in.
+    /// </summary>
+    public float[][] PlanarSamples = [];
+
+    /// <summary><c>profile</c>, copied from the caller.</summary>
+    public int Profile;
+
+    /// <summary><c>needs_pce</c>: the layout has no standard configuration number.</summary>
+    public bool NeedsPce;
+
+    /// <summary><c>samplerate_index</c>: the MPEG-4 sample rate index.</summary>
+    public int SamplerateIndex;
+
+    /// <summary><c>channels</c>.</summary>
+    public int Channels;
+
+    /// <summary><c>reorder_map</c>: lavc channel order to AAC channel order.</summary>
+    public byte[] ReorderMap = [];
+}
+
+/// <summary><c>Pulse</c>: up to four spectral corrections coded outside the codebooks.</summary>
+internal struct AacPulse
+{
+    /// <summary><c>num_pulse</c>: zero when the element carries none, which is the usual case.</summary>
+    public int NumPulse;
+
+    /// <summary><c>start</c>: the scalefactor band the positions are measured from.</summary>
+    public int Start;
+
+    /// <summary><c>pos[4]</c>: each pulse's offset from the one before it.</summary>
+    public PulseQuad Pos;
+
+    /// <summary><c>amp[4]</c>: the magnitude added at each position.</summary>
+    public PulseQuad Amp;
+
+    /// <summary>Four ints, inline, in place of the C's <c>int[4]</c>.</summary>
+    [System.Runtime.CompilerServices.InlineArray(4)]
+    internal struct PulseQuad
+    {
+        private int element;
+    }
 }
 
 /// <summary><c>SingleChannelElement</c>: one channel, as the encoder builds it.</summary>
@@ -126,6 +231,12 @@ internal sealed class AacSingleChannelElement
     /// here rather than from the values it is writing, which is what makes it invertible.
     /// </summary>
     public readonly float[] PCoeffs = new float[1024];
+
+    /// <summary>
+    /// <c>ret_buf[2048]</c>: the windowed samples the transform reads. Named for its other
+    /// use - the decoder's output buffer - which the encoder does not have.
+    /// </summary>
+    public readonly float[] RetBuf = new float[2048];
 
     /// <summary><c>sf_idx[128]</c>: the scalefactor of each band.</summary>
     public readonly int[] SfIdx = new int[128];
@@ -153,6 +264,9 @@ internal sealed class AacSingleChannelElement
     public readonly float[] PnsEner = new float[128];
 
     public readonly AacTemporalNoiseShaping Tns = new();
+
+    /// <summary><c>pulse</c>: the pulse data written after the scalefactors.</summary>
+    public AacPulse Pulse;
 }
 
 /// <summary><c>ChannelElement</c>: a pair of channels coded together.</summary>
@@ -160,6 +274,9 @@ internal sealed class AacChannelElement
 {
     /// <summary><c>common_window</c>: set when both channels share a window sequence.</summary>
     public int CommonWindow;
+
+    /// <summary><c>ms_mode</c>: how the mid/side flags are coded - none, per band, or all.</summary>
+    public int MsMode;
 
     /// <summary><c>ms_mask[128]</c>: set where the band is coded mid/side.</summary>
     public readonly byte[] MsMask = new byte[128];
@@ -194,6 +311,28 @@ internal readonly struct AacEncoderSettings
 
     /// <summary><c>flags &amp; AV_CODEC_FLAG_QSCALE</c>: constant quality rather than rate.</summary>
     public required bool QScale { get; init; }
+
+    /// <summary>
+    /// <c>global_quality</c>, which stands in for the lambda's divisor when the caller has
+    /// asked for a quality rather than a rate. Zero means it was never set, and the C's
+    /// default of 120 applies.
+    /// </summary>
+    public int GlobalQuality { get; init; }
+
+    /// <summary><c>options.mid_side</c>.</summary>
+    public bool MidSide { get; init; }
+
+    /// <summary><c>options.pns</c>: perceptual noise substitution.</summary>
+    public bool Pns { get; init; }
+
+    /// <summary><c>options.intensity_stereo</c>.</summary>
+    public bool IntensityStereo { get; init; }
+
+    /// <summary>
+    /// <c>cur_type == TYPE_CPE</c>: the element being coded is a channel pair, not a single
+    /// channel. Mid/side only pays for itself on a pair, so the two are tested together.
+    /// </summary>
+    public bool IsChannelPair { get; init; }
 }
 
 /// <summary>

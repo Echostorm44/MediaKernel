@@ -145,6 +145,13 @@ public sealed class PutBitContext
         PutBits63(n, (ulong)value & ~(ulong.MaxValue << n));
     }
 
+    /// <summary>
+    /// align_put_bits: zero bits up to the next byte boundary, written as bits rather than
+    /// flushed, so the writer carries on afterwards.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void AlignPutBits() => PutBits(bitLeft & 7, 0);
+
     /// <summary>flush_put_bits: pad the pending bits out to a byte boundary with zeros.</summary>
     public void Flush()
     {

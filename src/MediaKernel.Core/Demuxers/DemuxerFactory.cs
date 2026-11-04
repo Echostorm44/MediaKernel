@@ -693,31 +693,93 @@ public static class DemuxerFactory
             };
         }
 
-        // MPEG-4 Part 2, on the one start code that is unambiguous: a Video Object Layer
-        // header, 0x000001 followed by 0x20..0x2F. DIVERGENCE from mpeg4video_probe, which
-        // also counts VOPs and visual objects and requires no reserved start codes; the VOL
-        // is the half that matters, because every other MPEG-4 start code it accepts -
-        // 0x00..0x1F among them - is also a PICTURE start code in MPEG-1 and MPEG-2 video,
-        // and an MPEG-2 elementary stream would be taken for an MPEG-4 one without it.
-        if (Mpeg4VideoDemuxer.Probe(header).HasVideoObjectLayer)
+        // Formats with no magic number - elementary MPEG-4 video and the raw audio streams
+        // Shoutcast/Icecast serve with no container - are told apart only by patterns of start
+        // codes and frame headers, so they are scored against each other the way
+        // av_probe_input_format3 scores demuxers rather than taken first-match. They come last
+        // because three bytes of start code or an 11-bit sync word would otherwise shadow real
+        // container magic.
+        return ProbeInputFormat3Raw(header);
+    }
+
+    private enum NoDat
+    {
+        NoId3,
+        Id3AlmostGreaterProbe,
+        Id3GreaterProbe,
+        Id3GreaterMaxProbe,
+    }
+
+    /// <summary>
+    /// av_probe_input_format3 (libavformat/format.c) over the demuxers with no magic number:
+    /// ID3v2 tags are skipped as FFmpeg skips them before probing, each candidate's read_probe
+    /// scores the rest, the highest score wins and a tie is no answer. Before this the first
+    /// heuristic to match won, and a lone MPEG-4 VOL start code inside MP3 data - about one
+    /// probe window in five of a 320 kbps radio stream - beat a chain of MP3 frames.
+    /// DIVERGENCE: only these candidates take part (the formats with magic numbers are decided
+    /// above, with certainty), there is no filename or MIME bonus, and DTS keeps the frame-chain
+    /// test that was here, scored AVPROBE_SCORE_EXTENSION / 2 when it holds, until dts_probe is
+    /// ported.
+    /// </summary>
+    private static DemuxerProbeResult ProbeInputFormat3Raw(ReadOnlySpan<byte> header)
+    {
+        var lpd = header;
+        var nodat = NoDat.NoId3;
+        while (lpd.Length > 10 && Id3v2.Match(lpd))
         {
-            return new DemuxerProbeResult
+            int id3len = Id3v2.TagLen(lpd);
+            if (lpd.Length > id3len + 16)
             {
-                Success = true,
-                FormatName = "m4v",
-                Confidence = 60,
-                Type = DemuxerType.Mpeg4Video
-            };
+                if (lpd.Length < 2L * id3len + 16)
+                    nodat = NoDat.Id3AlmostGreaterProbe;
+                lpd = lpd[id3len..];
+            }
+            else if (id3len >= MpegAudioDemuxer.ProbeBufMax)
+            {
+                nodat = NoDat.Id3GreaterMaxProbe;
+                break;
+            }
+            else
+            {
+                nodat = NoDat.Id3GreaterProbe;
+                break;
+            }
         }
 
-        // Raw elementary audio streams (Shoutcast/Icecast serve these directly, with no
-        // container at all). Checked last because the sync word is only 11-12 bits and would
-        // otherwise shadow real container magic.
-        var elementary = ProbeElementaryAudio(header);
-        if (elementary.Success)
-            return elementary;
+        int scoreMax = 0;
+        (string Name, DemuxerType Type)? fmt = null;
+        void Consider(int score, string name, DemuxerType type)
+        {
+            if (score > scoreMax)
+            {
+                scoreMax = score;
+                fmt = (name, type);
+            }
+            else if (score == scoreMax)
+            {
+                fmt = null;
+            }
+        }
 
-        return new DemuxerProbeResult { Success = false };
+        Consider(Mpeg4VideoDemuxer.Mpeg4videoProbe(lpd), "m4v", DemuxerType.Mpeg4Video);
+        Consider(AacDemuxer.AdtsAacProbe(lpd), "aac", DemuxerType.Adts);
+        Consider(Ac3Demuxer.Ac3Eac3Probe(lpd, expectEac3: false), "ac3", DemuxerType.Ac3);
+        Consider(Ac3Demuxer.Ac3Eac3Probe(lpd, expectEac3: true), "eac3", DemuxerType.Ac3);
+        Consider(IsFrameChainConvincing(CountDtsFrames(lpd, out bool dtsPastEnd), dtsPastEnd) ? MpegAudioDemuxer.AvprobeScoreExtension / 2 : 0, "dts", DemuxerType.Dts);
+        Consider(MpegAudioDemuxer.Mp3ReadProbe(lpd), "mp3", DemuxerType.Mp3);
+
+        if (nodat == NoDat.Id3GreaterProbe)
+            scoreMax = Math.Min(MpegAudioDemuxer.AvprobeScoreExtension / 2 - 1, scoreMax);
+
+        if (fmt is not { } found || scoreMax <= 0)
+            return new DemuxerProbeResult { Success = false };
+        return new DemuxerProbeResult
+        {
+            Success = true,
+            FormatName = found.Name,
+            Confidence = scoreMax,
+            Type = found.Type
+        };
     }
 
     /// <summary>
@@ -740,89 +802,6 @@ public static class DemuxerFactory
         return true;
     }
 
-    /// <summary>
-    /// Detects a raw MPEG audio (MP3) or ADTS AAC elementary stream, skipping an ID3v2 tag if one
-    /// is present. Both start with an all-ones sync word, so a single header is not enough to tell
-    /// them apart from arbitrary data - a chain of frames is followed, each one landing exactly on
-    /// the next sync word, which is what makes the result trustworthy.
-    /// </summary>
-    private static DemuxerProbeResult ProbeElementaryAudio(ReadOnlySpan<byte> header)
-    {
-        int offset = 0;
-        bool hasId3 = header.Length >= 10 && header[0] == 'I' && header[1] == 'D' && header[2] == '3';
-        if (hasId3)
-        {
-            // ID3v2 size is a syncsafe integer: 7 significant bits per byte.
-            int tagSize = ((header[6] & 0x7F) << 21) | ((header[7] & 0x7F) << 14) |
-                          ((header[8] & 0x7F) << 7) | (header[9] & 0x7F);
-            offset = 10 + tagSize;
-
-            if (offset >= header.Length)
-            {
-                // The tag runs past the probe buffer, so no frame is reachable. An ID3v2 tag is
-                // overwhelmingly MPEG audio, but say so at low confidence rather than pretending
-                // to have verified it - and let the demuxer, which reads the whole tag, decide.
-                return new DemuxerProbeResult
-                {
-                    Success = true,
-                    FormatName = "mp3",
-                    Confidence = 40,
-                    Type = DemuxerType.Mp3
-                };
-            }
-        }
-
-        var body = header[offset..];
-
-        // ADTS first: its layer field is 00, whereas MPEG audio layers are 01..11, so a valid
-        // ADTS header is never a valid MP3 header and the order does not create ambiguity.
-        if (IsFrameChainConvincing(CountAdtsFrames(body, out bool adtsPastEnd), adtsPastEnd))
-        {
-            return new DemuxerProbeResult
-            {
-                Success = true,
-                FormatName = "aac",
-                Confidence = hasId3 ? 90 : 80,
-                Type = DemuxerType.Adts
-            };
-        }
-
-        if (IsFrameChainConvincing(CountAc3Frames(body, out bool ac3PastEnd), ac3PastEnd))
-        {
-            return new DemuxerProbeResult
-            {
-                Success = true,
-                FormatName = "ac3",
-                Confidence = hasId3 ? 90 : 80,
-                Type = DemuxerType.Ac3
-            };
-        }
-
-        if (IsFrameChainConvincing(CountDtsFrames(body, out bool dtsPastEnd), dtsPastEnd))
-        {
-            return new DemuxerProbeResult
-            {
-                Success = true,
-                FormatName = "dts",
-                Confidence = hasId3 ? 90 : 80,
-                Type = DemuxerType.Dts
-            };
-        }
-
-        if (IsFrameChainConvincing(CountMpegAudioFrames(body, out bool mpegPastEnd), mpegPastEnd))
-        {
-            return new DemuxerProbeResult
-            {
-                Success = true,
-                FormatName = "mp3",
-                Confidence = hasId3 ? 90 : 80,
-                Type = DemuxerType.Mp3
-            };
-        }
-
-        return new DemuxerProbeResult { Success = false };
-    }
-
     private const int ElementaryProbeFrames = 4;
 
     /// <summary>
@@ -832,25 +811,6 @@ public static class DemuxerFactory
     /// </summary>
     private static bool IsFrameChainConvincing(int frames, bool ranPastEnd) =>
         frames >= 2 || (frames == 1 && ranPastEnd);
-
-    private static int CountAdtsFrames(ReadOnlySpan<byte> data, out bool ranPastEnd)
-    {
-        ranPastEnd = false;
-        int offset = 0, frames = 0;
-        while (frames < ElementaryProbeFrames && offset + 7 <= data.Length)
-        {
-            if (!AdtsParser.TryParseHeader(data[offset..], out var adts) || adts.FrameLength < 7)
-                break;
-            frames++;
-            offset += adts.FrameLength;
-            if (offset > data.Length)
-            {
-                ranPastEnd = true;
-                break;
-            }
-        }
-        return frames;
-    }
 
     /// <summary>
     /// Count linked DTS core frames at the head of an elementary stream.
@@ -887,44 +847,6 @@ public static class DemuxerFactory
         return frames;
     }
 
-    private static int CountAc3Frames(ReadOnlySpan<byte> data, out bool ranPastEnd)
-    {
-        ranPastEnd = false;
-        int offset = 0, frames = 0;
-        while (frames < ElementaryProbeFrames && offset + 7 <= data.Length)
-        {
-            if (!Ac3FrameParser.TryParseHeader(data[offset..], out var ac3) || ac3.FrameSize < 7)
-                break;
-            frames++;
-            offset += ac3.FrameSize;
-            if (offset > data.Length)
-            {
-                ranPastEnd = true;
-                break;
-            }
-        }
-        return frames;
-    }
-
-    private static int CountMpegAudioFrames(ReadOnlySpan<byte> data, out bool ranPastEnd)
-    {
-        ranPastEnd = false;
-        int offset = 0, frames = 0;
-        while (frames < ElementaryProbeFrames && offset + 4 <= data.Length)
-        {
-            if (!Mp3FrameParser.TryParseHeader(data[offset..], out var mpeg) || mpeg.FrameSize < 4)
-                break;
-            frames++;
-            offset += mpeg.FrameSize;
-            if (offset > data.Length)
-            {
-                ranPastEnd = true;
-                break;
-            }
-        }
-        return frames;
-    }
-    
     /// <summary>
     /// Create a demuxer for the specified type.
     /// </summary>

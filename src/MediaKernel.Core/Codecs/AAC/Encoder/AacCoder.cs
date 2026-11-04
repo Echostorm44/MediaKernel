@@ -173,6 +173,76 @@ internal static class AacCoder
     }
 
     /// <summary>
+    /// <c>AACQuantizeBandCostCacheEntry</c>: what one (scalefactor, band) pair cost the last
+    /// time it was asked for, and which codebook that answer was for.
+    /// </summary>
+    internal struct BandCostCacheEntry
+    {
+        public float Rd;
+        public float Energy;
+        public int Bits;
+        public sbyte Cb;
+        public sbyte Rtz;
+        public ushort Generation;
+    }
+
+    /// <summary>
+    /// <c>quantize_band_cost_cache</c>: the quantiser searches walk the same band at the same
+    /// scalefactor many times over, so each answer is kept against the (scalefactor, band)
+    /// pair that produced it.
+    /// </summary>
+    /// <remarks>
+    /// Invalidated by a generation counter rather than by clearing half a megabyte: each
+    /// entry carries the generation it was written in, and a frame that disagrees with it is
+    /// a miss. Only the wrap back to zero has to clear anything, which is once in 65,535
+    /// frames.
+    /// </remarks>
+    internal sealed class BandCostCache
+    {
+        /// <summary><c>[256][128]</c>, flattened: <c>[scaleIdx * 128 + w * 16 + g]</c>.</summary>
+        public readonly BandCostCacheEntry[] Entries = new BandCostCacheEntry[256 * 128];
+
+        public ushort Generation;
+
+        /// <summary><c>ff_quantize_band_cost_cache_init</c>.</summary>
+        public void Init()
+        {
+            ++Generation;
+            if (Generation == 0)
+            {
+                Array.Clear(Entries);
+                Generation = 1;
+            }
+        }
+    }
+
+    /// <summary>
+    /// <c>quantize_band_cost_cached</c> from <c>aacenc_quantization_misc.h</c>: the cost, from
+    /// the cache if this band was already costed with this codebook in this frame.
+    /// </summary>
+    public static float QuantizeBandCostCached(
+        BandCostScratch scratch, BandCostCache cache, int w, int g, ReadOnlySpan<float> input,
+        ReadOnlySpan<float> scaled, int size, int scaleIdx, int cb, float lambda, float uplim,
+        out int bits, out float energy, bool roundToZero)
+    {
+        ref BandCostCacheEntry entry = ref cache.Entries[scaleIdx * 128 + w * 16 + g];
+        if (entry.Generation != cache.Generation || entry.Cb != (sbyte)cb
+            || entry.Rtz != (roundToZero ? 1 : 0))
+        {
+            entry.Rd = QuantizeAndEncodeBandCost(scratch, null, input, [], scaled, size,
+                                                 scaleIdx, cb, lambda, uplim,
+                                                 out entry.Bits, out entry.Energy,
+                                                 roundToZero);
+            entry.Cb = (sbyte)cb;
+            entry.Rtz = (sbyte)(roundToZero ? 1 : 0);
+            entry.Generation = cache.Generation;
+        }
+        bits = entry.Bits;
+        energy = entry.Energy;
+        return entry.Rd;
+    }
+
+    /// <summary>
     /// <c>quantize_and_encode_band_cost_template</c>: the rate/distortion cost of coding one
     /// band with one codebook, and optionally the quantised values and the bitstream.
     /// </summary>
@@ -710,5 +780,197 @@ internal static class AacCoder
                 start += sce0.Ics.SwbSizes[g];
             }
         }
+    }
+
+    /// <summary>
+    /// <c>search_for_quantizers_fast</c>: choose a scalefactor for every band by bisecting a
+    /// global offset against a bit target, then nudging the bands whose distortion came out
+    /// over the masking threshold.
+    /// </summary>
+    /// <remarks>
+    /// The quick coder. It does not weigh rate against distortion band by band the way the
+    /// two-loop search does - it finds one offset that makes the frame fit, and then spends
+    /// up to nine refinement passes moving individual bands down while keeping every one
+    /// within SCALE_MAX_DIFF of the smallest, which is all the scalefactor delta coding can
+    /// carry.
+    ///
+    /// The bisection is the C's: a step of 32 on the first outer pass and 1 on every one
+    /// after, halved until it reaches zero, then re-armed to 1 if the frame is still more
+    /// than two per cent over budget and there is room left to move.
+    ///
+    /// The C also carries a running band offset through the first loop and never reads it;
+    /// it is left out here, because every later loop assigns the offset before using it.
+    /// </remarks>
+    public static void SearchForQuantizersFast(
+        BandCostScratch scratch, BandCostCache cache, AacSingleChannelElement sce,
+        ReadOnlySpan<AacPsyBand> psy, AacEncoderSettings settings, float lambda)
+    {
+        int destbits = (int)(settings.BitRate * 1024.0 / settings.SampleRate
+                             / settings.Channels * (lambda / 120.0f));
+        Span<float> dists = stackalloc float[128];
+        Span<float> uplims = stackalloc float[128];
+        Span<float> maxvals = stackalloc float[128];
+        dists.Clear();
+        uplims.Clear();
+        float minthr = float.PositiveInfinity;
+        int allz = 0;
+
+        // Above this the DECODER can end up in an endless loop, always having more bits than
+        // it can encode - the limit is a decoder constraint, not an encoder preference.
+        destbits = Math.Min(destbits, 5800);
+
+        // A heuristic for the starting scalefactors, which shortens the search: zero every
+        // band the model says is already masked, and take each surviving band's upper
+        // distortion limit from the sum of its thresholds over the group.
+        for (int w = 0; w < sce.Ics.NumWindows; w += sce.Ics.GroupLen[w])
+        {
+            for (int g = 0; g < sce.Ics.NumSwb; g++)
+            {
+                int nz = 0;
+                float uplim = 0.0f;
+                for (int w2 = 0; w2 < sce.Ics.GroupLen[w]; w2++)
+                {
+                    ref readonly AacPsyBand band = ref psy[(w + w2) * 16 + g];
+                    uplim += band.Threshold;
+                    if (band.Energy <= band.Threshold || band.Threshold == 0.0f)
+                    {
+                        sce.Zeroes[(w + w2) * 16 + g] = 1;
+                        continue;
+                    }
+                    nz = 1;
+                }
+                uplims[w * 16 + g] = uplim * 512;
+                sce.BandType[w * 16 + g] = 0;
+                sce.Zeroes[w * 16 + g] = (byte)(nz != 0 ? 0 : 1);
+                if (nz != 0)
+                    minthr = MathF.Min(minthr, uplim);
+                allz |= nz;
+            }
+        }
+        for (int w = 0; w < sce.Ics.NumWindows; w += sce.Ics.GroupLen[w])
+        {
+            for (int g = 0; g < sce.Ics.NumSwb; g++)
+            {
+                if (sce.Zeroes[w * 16 + g] != 0)
+                {
+                    sce.SfIdx[w * 16 + g] = AacEncUtils.ScaleOnePos;
+                    continue;
+                }
+                sce.SfIdx[w * 16 + g] = AacEncUtils.ScaleOnePos
+                    + (int)MathF.Min(MathF.Log2(uplims[w * 16 + g] / minthr) * 4, 59);
+            }
+        }
+
+        if (allz == 0)
+            return;
+        AacEncDsp.AbsPow34V(scratch.Scoefs, sce.Coeffs, 1024);
+        cache.Init();
+
+        for (int w = 0; w < sce.Ics.NumWindows; w += sce.Ics.GroupLen[w])
+        {
+            int start = w * 128;
+            for (int g = 0; g < sce.Ics.NumSwb; g++)
+            {
+                maxvals[w * 16 + g] = AacEncUtils.FindMaxVal(
+                    sce.Ics.GroupLen[w], sce.Ics.SwbSizes[g], scratch.Scoefs.AsSpan(start));
+                start += sce.Ics.SwbSizes[g];
+            }
+        }
+
+        ReadOnlySpan<byte> scalefactorBits = AacSpectralTables.ScalefactorBits;
+        int its = 0;
+        bool fflag;
+        do
+        {
+            int minscaler = sce.SfIdx[0];
+            // Inner loop: bisect the global scalefactor offset until the frame fits.
+            int qstep = its != 0 ? 1 : 32;
+            int tbits;
+            do
+            {
+                int prev = -1;
+                tbits = 0;
+                for (int w = 0; w < sce.Ics.NumWindows; w += sce.Ics.GroupLen[w])
+                {
+                    int start = w * 128;
+                    for (int g = 0; g < sce.Ics.NumSwb; g++)
+                    {
+                        int bits = 0;
+                        float dist = 0.0f;
+
+                        if (sce.Zeroes[w * 16 + g] != 0 || sce.SfIdx[w * 16 + g] >= 218)
+                        {
+                            start += sce.Ics.SwbSizes[g];
+                            continue;
+                        }
+                        minscaler = Math.Min(minscaler, sce.SfIdx[w * 16 + g]);
+                        int cb = AacEncUtils.FindMinBook(maxvals[w * 16 + g],
+                                                         sce.SfIdx[w * 16 + g]);
+                        for (int w2 = 0; w2 < sce.Ics.GroupLen[w]; w2++)
+                        {
+                            dist += QuantizeBandCostCached(
+                                scratch, cache, w + w2, g,
+                                sce.Coeffs.AsSpan(start + w2 * 128),
+                                scratch.Scoefs.AsSpan(start + w2 * 128),
+                                sce.Ics.SwbSizes[g], sce.SfIdx[w * 16 + g], cb, 1.0f,
+                                float.PositiveInfinity, out int b, out _, false);
+                            bits += b;
+                        }
+                        dists[w * 16 + g] = dist - bits;
+                        if (prev != -1)
+                            bits += scalefactorBits[sce.SfIdx[w * 16 + g] - prev
+                                                    + AacEncUtils.ScaleDiffZero];
+                        tbits += bits;
+                        start += sce.Ics.SwbSizes[g];
+                        prev = sce.SfIdx[w * 16 + g];
+                    }
+                }
+                if (tbits > destbits)
+                {
+                    for (int i = 0; i < 128; i++)
+                        if (sce.SfIdx[i] < 218 - qstep)
+                            sce.SfIdx[i] += qstep;
+                }
+                else
+                {
+                    for (int i = 0; i < 128; i++)
+                        if (sce.SfIdx[i] > 60 - qstep)
+                            sce.SfIdx[i] -= qstep;
+                }
+                qstep >>= 1;
+                if (qstep == 0 && tbits > destbits * 1.02 && sce.SfIdx[0] < 217)
+                    qstep = 1;
+            } while (qstep != 0);
+
+            fflag = false;
+            minscaler = Math.Clamp(minscaler, 60, 255 - AacEncUtils.ScaleMaxDiff);
+
+            for (int w = 0; w < sce.Ics.NumWindows; w += sce.Ics.GroupLen[w])
+            {
+                for (int g = 0; g < sce.Ics.NumSwb; g++)
+                {
+                    int prevsc = sce.SfIdx[w * 16 + g];
+                    if (dists[w * 16 + g] > uplims[w * 16 + g] && sce.SfIdx[w * 16 + g] > 60)
+                    {
+                        if (AacEncUtils.FindMinBook(maxvals[w * 16 + g],
+                                                    sce.SfIdx[w * 16 + g] - 1) != 0)
+                            sce.SfIdx[w * 16 + g]--;
+                        else
+                            // Two steps rather than one, to try to keep some energy in every
+                            // band: one step would land on a scalefactor whose cheapest
+                            // codebook is the zero book, which codes the band as nothing.
+                            sce.SfIdx[w * 16 + g] -= 2;
+                    }
+                    sce.SfIdx[w * 16 + g] = Math.Clamp(sce.SfIdx[w * 16 + g], minscaler,
+                                                       minscaler + AacEncUtils.ScaleMaxDiff);
+                    sce.SfIdx[w * 16 + g] = Math.Min(sce.SfIdx[w * 16 + g], 219);
+                    if (sce.SfIdx[w * 16 + g] != prevsc)
+                        fflag = true;
+                    sce.BandType[w * 16 + g] = (byte)AacEncUtils.FindMinBook(
+                        maxvals[w * 16 + g], sce.SfIdx[w * 16 + g]);
+                }
+            }
+            its++;
+        } while (fflag && its < 10);
     }
 }

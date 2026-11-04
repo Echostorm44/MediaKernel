@@ -86,8 +86,10 @@ public readonly struct Mp3FrameHeader
         // Calculate frame size
         if (sampleRate > 0 && bitRate > 0)
         {
-            int slotSize = layer == MpegLayer.Layer1 ? 4 : 1;
-            int padding = hasPadding ? slotSize : 0;
+            // The padding bit adds one slot: four bytes in Layer I, one in II and III. In Layer I the
+            // slot is added before the multiply by four (avpriv_mpegaudio_decode_header); adding
+            // four there counted sixteen.
+            int padding = hasPadding ? 1 : 0;
             
             FrameSize = layer switch
             {

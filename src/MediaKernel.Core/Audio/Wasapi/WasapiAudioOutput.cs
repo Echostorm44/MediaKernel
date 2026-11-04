@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -43,12 +44,38 @@ namespace MediaKernel.Core.Audio.Wasapi
         // Statistics
         private AudioOutputStatistics statistics;
         
-        // Volume
+        // Volume. `volume` is what the host asked for; `appliedVolume` is the gain the last sample
+        // written was given. A change ramps from one to the other across the next buffer, because
+        // a step in gain is a step in the waveform and is heard as a click - dragging a slider
+        // would otherwise crackle at every buffer.
         private float volume = 1.0f;
+        private float appliedVolume = 1.0f;
+        private bool anyWritten;
         private bool isMuted;
         
         // Device list cache
         private List<AudioOutputDevice> cachedDevices = [];
+
+        // Losing the device. When the endpoint goes away (unplugged, the default device changed, a
+        // Remote Desktop session's audio disconnected) every call fails, or the device simply stops
+        // taking samples. Write then reopens on the current default device instead of reporting
+        // "nothing written" for ever, which left the player blocked in silence.
+        private static readonly long ReopenInterval = Stopwatch.Frequency / 2;
+        private static readonly long StallLimit = Stopwatch.Frequency * 2;
+        private long nextReopen;
+        private long fullSince;
+        private int reopenCount;
+        private volatile bool deviceLost;
+        private bool restartAfterReopen;
+        private bool pauseAfterReopen;
+
+        // The device clock restarts at zero on a new endpoint; this carries the old one's position
+        // across, so the position never runs backwards.
+        private long positionOffsetMicroseconds;
+        private long lastPositionMicroseconds;
+
+        /// <summary>How many times the output has reopened on a new device after losing one.</summary>
+        public int ReopenCount => reopenCount;
 
         /// <summary>
         /// Creates a new WASAPI audio output.
@@ -220,28 +247,47 @@ namespace MediaKernel.Core.Audio.Wasapi
         /// <inheritdoc/>
         public unsafe int Write(in AudioBuffer buffer)
         {
+            // No device since one was lost: keep trying, so the sound comes back when one does.
+            if (deviceLost && !TryReopen())
+                return 0;
+
             if (!isInitialized || !isStarted || isPaused)
                 return 0;
-            
+
             var clientVtable = new AudioClientVtable(audioClient);
             var renderVtable = new AudioRenderClientVtable(renderClient);
-            
+
             // Get current buffer padding (frames already in buffer)
             int hr = clientVtable.GetCurrentPadding(audioClient, out uint paddingFrames);
             if (hr < 0)
+            {
+                TryReopen();
                 return 0;
-            
+            }
+
             // Calculate available frames
             uint availableFrames = bufferFrameCount - paddingFrames;
             uint framesToWrite = Math.Min((uint)buffer.FrameCount, availableFrames);
-            
+
             if (framesToWrite == 0)
+            {
+                // A full buffer that never drains is a device that stopped playing without saying so.
+                long now = Stopwatch.GetTimestamp();
+                if (fullSince == 0)
+                    fullSince = now;
+                else if (now - fullSince > StallLimit)
+                    TryReopen();
                 return 0;
-            
+            }
+            fullSince = 0;
+
             // Get buffer from WASAPI
             hr = renderVtable.GetBuffer(renderClient, framesToWrite, out nint bufferPtr);
             if (hr < 0)
+            {
+                TryReopen();
                 return 0;
+            }
             
             // Copy audio data
             int bytesToCopy = (int)(framesToWrite * bytesPerFrame);
@@ -251,17 +297,16 @@ namespace MediaKernel.Core.Audio.Wasapi
                 bytesToCopy,
                 bytesToCopy);
             
-            // Apply volume scaling if not at 1.0
-            if (Math.Abs(volume - 1.0f) > 0.001f && !isMuted)
+            // Muting ramps to silence like any other change, so it does not click either.
+            float startGain = appliedVolume;
+            float endGain = isMuted ? 0f : volume;
+            if (startGain != 1f || endGain != 1f)
             {
-                ApplyVolume(bufferPtr, framesToWrite);
+                ApplyGain(bufferPtr, framesToWrite, startGain, endGain);
             }
-            else if (isMuted)
-            {
-                // Zero the buffer if muted
-                new Span<byte>((void*)bufferPtr, bytesToCopy).Clear();
-            }
-            
+            appliedVolume = endGain;
+            anyWritten = true;
+
             // Release buffer
             renderVtable.ReleaseBuffer(renderClient, framesToWrite, 0);
             
@@ -273,26 +318,66 @@ namespace MediaKernel.Core.Audio.Wasapi
         }
 
         /// <summary>
-        /// Applies volume scaling to the buffer.
+        /// Scales the buffer from <paramref name="startGain"/> to <paramref name="endGain"/>.
         /// </summary>
-        private unsafe void ApplyVolume(nint bufferPtr, uint frameCount)
+        /// <exception cref="NotSupportedException">
+        /// A sample format the volume is not implemented for. Ignoring the volume silently would
+        /// play at full level, which is the one result a volume control must never give.
+        /// </exception>
+        private unsafe void ApplyGain(nint bufferPtr, uint frameCount, float startGain, float endGain)
         {
-            // Handle based on format
-            if (format.SampleFormat == AudioSampleFormat.Float32)
+            int channels = format.ChannelCount;
+            int sampleCount = (int)frameCount * channels;
+            switch (format.SampleFormat)
             {
-                var samples = new Span<float>((void*)bufferPtr, (int)(frameCount * format.ChannelCount));
-                for (int i = 0; i < samples.Length; i++)
-                {
-                    samples[i] *= volume;
-                }
+                case AudioSampleFormat.Float32:
+                    ApplyGain(new Span<float>((void*)bufferPtr, sampleCount), channels, startGain, endGain);
+                    break;
+                case AudioSampleFormat.Int16:
+                    ApplyGain(new Span<short>((void*)bufferPtr, sampleCount), channels, startGain, endGain);
+                    break;
+                default:
+                    throw new NotSupportedException(
+                        $"Volume is not implemented for {format.SampleFormat} output.");
             }
-            else if (format.SampleFormat == AudioSampleFormat.Int16)
+        }
+
+        /// <summary>
+        /// Scales interleaved float samples by a gain that moves linearly from
+        /// <paramref name="startGain"/> to <paramref name="endGain"/> across the frames, reaching
+        /// <paramref name="endGain"/> on the last one. Every channel of a frame gets the same gain.
+        /// </summary>
+        internal static void ApplyGain(Span<float> samples, int channels, float startGain, float endGain)
+        {
+            int frames = samples.Length / channels;
+            if (startGain == endGain)
             {
-                var samples = new Span<short>((void*)bufferPtr, (int)(frameCount * format.ChannelCount));
                 for (int i = 0; i < samples.Length; i++)
-                {
-                    samples[i] = (short)(samples[i] * volume);
-                }
+                    samples[i] *= endGain;
+                return;
+            }
+
+            float step = (endGain - startGain) / frames;
+            for (int frame = 0; frame < frames; frame++)
+            {
+                float gain = startGain + (step * (frame + 1));
+                int first = frame * channels;
+                for (int c = 0; c < channels; c++)
+                    samples[first + c] *= gain;
+            }
+        }
+
+        /// <inheritdoc cref="ApplyGain(Span{float}, int, float, float)"/>
+        internal static void ApplyGain(Span<short> samples, int channels, float startGain, float endGain)
+        {
+            int frames = samples.Length / channels;
+            float step = startGain == endGain ? 0f : (endGain - startGain) / frames;
+            for (int frame = 0; frame < frames; frame++)
+            {
+                float gain = startGain == endGain ? endGain : startGain + (step * (frame + 1));
+                int first = frame * channels;
+                for (int c = 0; c < channels; c++)
+                    samples[first + c] = (short)(samples[first + c] * gain);
             }
         }
 
@@ -318,16 +403,57 @@ namespace MediaKernel.Core.Audio.Wasapi
         public long GetPositionMicroseconds()
         {
             if (audioClock == 0 || clockFrequency == 0)
-                return 0;
-            
+                return lastPositionMicroseconds;
+
             var clockVtable = new AudioClockVtable(audioClock);
             int hr = clockVtable.GetPosition(audioClock, out ulong position, out _);
-            
+
             if (hr < 0)
-                return 0;
-            
-            // Convert position to microseconds
-            return (long)(position * 1_000_000 / clockFrequency);
+                return lastPositionMicroseconds;
+
+            // Convert position to microseconds, continuing from any device used before this one.
+            lastPositionMicroseconds = positionOffsetMicroseconds + (long)(position * 1_000_000 / clockFrequency);
+            return lastPositionMicroseconds;
+        }
+
+        /// <summary>
+        /// Drops the current device and opens the default one with the same format, volume and
+        /// state, at most twice a second. Returns whether a device is open again. While none can
+        /// be opened the output stays lost and <see cref="Write"/> keeps trying.
+        /// </summary>
+        internal bool TryReopen()
+        {
+            long now = Stopwatch.GetTimestamp();
+            if (now < nextReopen)
+                return false;
+            nextReopen = now + ReopenInterval;
+            fullSince = 0;
+
+            if (!deviceLost)
+            {
+                // First failure: remember what the device was doing, then let it go.
+                restartAfterReopen = isStarted;
+                pauseAfterReopen = isPaused;
+                positionOffsetMicroseconds = GetPositionMicroseconds();
+                Cleanup();
+                deviceLost = true;
+            }
+
+            if (format.SampleRate <= 0 || !Initialize(format))
+                return false;
+
+            deviceLost = false;
+            lastPositionMicroseconds = positionOffsetMicroseconds;
+            // Ramp in from silence rather than starting mid-waveform at full level.
+            appliedVolume = 0f;
+            if (restartAfterReopen)
+            {
+                Start();
+                if (pauseAfterReopen)
+                    Pause();
+            }
+            reopenCount++;
+            return true;
         }
 
         /// <inheritdoc/>
@@ -397,17 +523,36 @@ namespace MediaKernel.Core.Audio.Wasapi
         }
 
         /// <inheritdoc/>
+        /// <remarks>
+        /// Set before the first buffer is written, it applies from the first sample; there is
+        /// nothing playing yet to ramp from, and starting at full level and sliding down to the
+        /// asked-for volume is exactly the burst a host sets the volume early to avoid. After
+        /// that, a change ramps across one buffer.
+        /// </remarks>
         public float Volume
         {
             get => volume;
-            set => volume = Math.Clamp(value, 0.0f, 1.0f);
+            set
+            {
+                volume = Math.Clamp(value, 0.0f, 1.0f);
+                if (!anyWritten)
+                    appliedVolume = isMuted ? 0f : volume;
+            }
         }
+
+        /// <summary>The gain the most recently written sample was given.</summary>
+        internal float AppliedVolume => appliedVolume;
 
         /// <inheritdoc/>
         public bool IsMuted
         {
             get => isMuted;
-            set => isMuted = value;
+            set
+            {
+                isMuted = value;
+                if (!anyWritten)
+                    appliedVolume = isMuted ? 0f : volume;
+            }
         }
 
         /// <summary>

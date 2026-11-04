@@ -23,7 +23,7 @@ namespace MediaKernel.Core.Codecs.AAC.Encoder;
 internal static class AacEncPns
 {
     /// <summary><c>NOISE_LOW_LIMIT</c>: the lowest frequency PNS is allowed at, in Hz.</summary>
-    private const int NoiseLowLimit = 4000;
+    internal const int NoiseLowLimit = 4000;
 
     /// <summary><c>NOISE_SPREAD_THRESHOLD</c>.</summary>
     private const float NoiseSpreadThreshold = 0.9f;
@@ -70,7 +70,7 @@ internal static class AacEncPns
     }
 
     /// <summary><c>AAC_CUTOFF_FROM_BITRATE</c>, which is integer arithmetic throughout.</summary>
-    private static int CutoffFromBitRate(int bitRate, int channels, int sampleRate)
+    internal static int CutoffFromBitRate(int bitRate, int channels, int sampleRate)
     {
         if (bitRate == 0)
             return sampleRate / 2;

@@ -49,6 +49,19 @@ internal static class AacEncUtils
     public const int PowSf2Zero = 200;
 
     /// <summary>
+    /// <c>NOISE_PRE</c>: the preamble the FIRST noise band writes in place of a difference,
+    /// because its reference is the global gain less <see cref="NoiseOffset"/> and the step
+    /// from there is larger than the difference codebook can express.
+    /// </summary>
+    public const int NoisePre = 256;
+
+    /// <summary><c>NOISE_PRE_BITS</c>: the preamble's width.</summary>
+    public const int NoisePreBits = 9;
+
+    /// <summary><c>NOISE_OFFSET</c>: subtracted from the global gain to start the noise run.</summary>
+    public const int NoiseOffset = 90;
+
+    /// <summary>
     /// <c>pos_pow34</c>: a^(3/4) for a &gt;= 0, as two square roots rather than a call to
     /// <c>powf</c>.
     /// </summary>
