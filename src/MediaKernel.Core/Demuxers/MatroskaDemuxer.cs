@@ -26,6 +26,18 @@ public sealed class MatroskaDemuxer : IDisposable
     /// </remarks>
     private readonly List<int> unsupportedCompressionTracks = new();
     private readonly List<SeekEntry> seekIndex = new();
+
+    /// <summary>
+    /// Every cue, with the track its CueTrackPositions names. <c>matroska_add_index_entries</c>
+    /// files each one under its own stream, and a seek searches one stream's entries only.
+    /// </summary>
+    /// <remarks>
+    /// The seek index is the default track's cues alone (see <see cref="SelectSeekCues"/>). Taken
+    /// together, a cue for the audio or subtitle track sends a video seek to a cluster with no
+    /// video keyframe in it: ffmpeg's muxer writes one wherever a subtitle starts, and a clip
+    /// with a single keyframe then seeks past it and decodes nothing at all.
+    /// </remarks>
+    private readonly List<(ulong Track, SeekEntry Entry)> cueEntries = new();
     private readonly Queue<MatroskaPacket> pendingPackets = new();
 
     /// <summary>
@@ -80,8 +92,11 @@ public sealed class MatroskaDemuxer : IDisposable
     /// </summary>
     public IReadOnlyList<int> UnsupportedCompressionTracks => unsupportedCompressionTracks;
 
-    /// <summary>Gets the seek index (cue points) for random access.</summary>
+    /// <summary>Gets the seek index: the cue points of the track seeks are made on.</summary>
     public IReadOnlyList<SeekEntry> SeekIndex => seekIndex;
+
+    /// <summary>Every cue read so far, each with the track number its CueTrackPositions names.</summary>
+    public IReadOnlyList<(ulong Track, SeekEntry Entry)> Cues => cueEntries;
     
     /// <summary>Gets the dynamically built seek index from keyframes encountered during playback.</summary>
     public IReadOnlyList<SeekEntry> DynamicSeekIndex => dynamicSeekIndex;
@@ -268,6 +283,83 @@ public sealed class MatroskaDemuxer : IDisposable
     }
 
     /// <summary>
+    /// The file's start time in ticks, as ffmpeg works it out (<c>AVFormatContext.start_time</c>):
+    /// each track starts at its first packet's timestamp, an audio track's with the priming it
+    /// skips added back, and the file at the earliest of them. Read ahead from the first cluster
+    /// and put back exactly as it was, so the next packet is the same as without this.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <c>update_initial_timestamps</c> sets a stream's start_time from its first packet with a
+    /// timestamp and, for audio, adds <c>skip_samples</c> - which for Matroska is the CodecDelay
+    /// this demuxer has already taken off every block, so the block's own time is added back
+    /// here. <c>update_stream_timings</c> then takes the minimum, with subtitle and data tracks
+    /// counting only when they start less than a second before the rest (an earlier one is an
+    /// "outlier non primary stream").
+    /// </para>
+    /// <para>
+    /// The read stops when every track has shown a packet, or once 5 s of the file have gone by
+    /// with some still silent - <c>max_analyze_duration</c>'s default, the span ffmpeg looks over
+    /// before it starts. A track that first speaks later than that has no start time there
+    /// either, and plays no part in the minimum.
+    /// </para>
+    /// <para>
+    /// Why it matters: <c>-ss</c> counts from this start, not from zero. A clip whose audio and
+    /// subtitles begin at 35 ms and whose video at 83 ms (an ordinary ffmpeg remux) put a seek
+    /// to 6 s one whole frame early against ffmpeg's window.
+    /// </para>
+    /// </remarks>
+    /// <returns>The start in ticks, or null when no track showed a packet.</returns>
+    public long? ProbeStartTicks()
+    {
+        if (!isInitialized)
+            throw new InvalidOperationException("Demuxer not initialized. Call Initialize() first.");
+
+        const long AnalyzeTicks = 5 * TimeSpan.TicksPerSecond;
+        long position = inputStream.Position;
+        long clusterTimestamp = currentClusterTimestamp, clusterPosition = currentClusterPosition;
+        bool indexing = buildDynamicIndex;
+        var pending = pendingPackets.ToArray();
+        var firsts = new Dictionary<int, long>();
+        long? earliestSeen = null;
+        buildDynamicIndex = false;
+        try
+        {
+            while (firsts.Count < tracks.Count && ReadNextPacket(out MatroskaPacket packet))
+            {
+                earliestSeen ??= packet.TimestampTicks;
+                if (packet.TimestampTicks - earliestSeen.Value > AnalyzeTicks)
+                    break;
+                if (!firsts.ContainsKey(packet.TrackNumber))
+                    firsts[packet.TrackNumber] = packet.TimestampTicks + CodecDelayTicksFor((ulong)packet.TrackNumber);
+            }
+        }
+        finally
+        {
+            inputStream.Position = position;
+            currentClusterTimestamp = clusterTimestamp;
+            currentClusterPosition = clusterPosition;
+            pendingPackets.Clear();
+            foreach (var packet in pending)
+                pendingPackets.Enqueue(packet);
+            buildDynamicIndex = indexing;
+        }
+
+        long? primary = null, text = null;
+        foreach ((int trackNumber, long start) in firsts)
+        {
+            MatroskaTrackType type = tracks.First(t => t.TrackNumber == trackNumber).TrackType;
+            if (type is MatroskaTrackType.Subtitle or MatroskaTrackType.Metadata)
+                text = Math.Min(text ?? long.MaxValue, start);
+            else
+                primary = Math.Min(primary ?? long.MaxValue, start);
+        }
+        if (primary is null || (text is { } t2 && primary.Value > t2 && primary.Value - t2 < TimeSpan.TicksPerSecond))
+            return text ?? primary;
+        return primary;
+    }
+
+    /// <summary>
     /// Seeks to the nearest keyframe before the specified timestamp.
     /// Uses cue-based index if available, otherwise dynamic index.
     /// </summary>
@@ -388,6 +480,7 @@ public sealed class MatroskaDemuxer : IDisposable
                     // have read them sat two cases below. The loop still stops at the first
                     // Cluster, so this reads the rest of the header and no media.
                     ParseTracks(child.DataSize);
+                    SelectSeekCues();
                     break;
 
                 case MatroskaElementId.Cues:
@@ -818,13 +911,16 @@ public sealed class MatroskaDemuxer : IDisposable
                 SkipBytes((long)child.DataSize);
             }
         }
+
+        SelectSeekCues();
     }
 
     private void ParseCuePoint(ulong size)
     {
         long endPosition = inputStream.Position + (long)size;
         long cueTime = 0;
-        long clusterPosition = 0;
+        // A CuePoint holds one CueTrackPositions per track it indexes; the time is the point's.
+        var positions = new List<(ulong Track, long ClusterPosition)>();
 
         while (inputStream.Position < endPosition)
         {
@@ -837,7 +933,7 @@ public sealed class MatroskaDemuxer : IDisposable
                     cueTime = (long)ReadUnsignedInteger((int)child.DataSize);
                     break;
                 case MatroskaElementId.CueTrackPositions:
-                    clusterPosition = ParseCueTrackPositions(child.DataSize);
+                    positions.Add(ParseCueTrackPositions(child.DataSize));
                     break;
                 default:
                     SkipBytes((long)child.DataSize);
@@ -845,36 +941,60 @@ public sealed class MatroskaDemuxer : IDisposable
             }
         }
 
-        if (clusterPosition > 0)
+        // Convert timestamp to ticks (timestampScale is in nanoseconds, 100ns per tick)
+        long timestampTicks = (long)((ulong)cueTime * timestampScale / 100);
+        foreach ((ulong track, long clusterPosition) in positions)
         {
-            // Convert timestamp to ticks (timestampScale is in nanoseconds, 100ns per tick)
-            long timestampTicks = (long)((ulong)cueTime * timestampScale / 100);
-            long filePosition = segmentStartPosition + clusterPosition;
-            seekIndex.Add(new SeekEntry(timestampTicks, filePosition));
+            if (clusterPosition > 0)
+                cueEntries.Add((track, new SeekEntry(timestampTicks, segmentStartPosition + clusterPosition)));
         }
     }
 
-    private long ParseCueTrackPositions(ulong size)
+    private (ulong Track, long ClusterPosition) ParseCueTrackPositions(ulong size)
     {
         long endPosition = inputStream.Position + (long)size;
         long clusterPosition = 0;
+        ulong track = 0;
 
         while (inputStream.Position < endPosition)
         {
             if (!TryReadElementHeader(out var child))
                 break;
 
-            if (child.ElementId == MatroskaElementId.CueClusterPosition)
+            switch (child.ElementId)
             {
-                clusterPosition = (long)ReadUnsignedInteger((int)child.DataSize);
-            }
-            else
-            {
-                SkipBytes((long)child.DataSize);
+                case MatroskaElementId.CueTrack:
+                    track = ReadUnsignedInteger((int)child.DataSize);
+                    break;
+                case MatroskaElementId.CueClusterPosition:
+                    clusterPosition = (long)ReadUnsignedInteger((int)child.DataSize);
+                    break;
+                default:
+                    SkipBytes((long)child.DataSize);
+                    break;
             }
         }
 
-        return clusterPosition;
+        return (track, clusterPosition);
+    }
+
+    /// <summary>
+    /// The seek index: the cues of the track a seek is made on, which is ffmpeg's default stream
+    /// (<c>av_find_default_stream_index</c>): the first video track, else the first audio track,
+    /// else the first track. Rebuilt when the cues or the tracks are read, in whichever order the
+    /// file has them; before the tracks are known, every cue stands.
+    /// </summary>
+    private void SelectSeekCues()
+    {
+        seekIndex.Clear();
+        MatroskaTrack? seekTrack = tracks.FirstOrDefault(t => t.TrackType == MatroskaTrackType.Video)
+            ?? tracks.FirstOrDefault(t => t.TrackType == MatroskaTrackType.Audio)
+            ?? tracks.FirstOrDefault();
+        foreach ((ulong track, SeekEntry entry) in cueEntries)
+        {
+            if (seekTrack is null || track == (ulong)seekTrack.TrackNumber)
+                seekIndex.Add(entry);
+        }
     }
 
     private void ParseChapters(ulong size)

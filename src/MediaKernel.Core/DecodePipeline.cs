@@ -2257,6 +2257,12 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
             if (tsDemuxer.StartTimestamp >= 0)
                 earliest = tsDemuxer.StartTimestamp;
         }
+        else if (mkvDemuxer != null)
+        {
+            // Matroska states no start of its own; its first blocks do, and a remux by ffmpeg
+            // commonly starts them at a few tens of milliseconds. Already in ticks.
+            return mkvDemuxer.ProbeStartTicks() ?? 0;
+        }
         else
         {
             return 0;
