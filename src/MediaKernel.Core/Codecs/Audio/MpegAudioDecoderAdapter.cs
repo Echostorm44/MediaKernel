@@ -22,7 +22,7 @@ namespace MediaKernel.Core.Codecs.Audio;
 
 /// <summary>MPEG-1/2 audio layers I-III, framed from a packet stream.</summary>
 [Codec("mp2", CodecType.Audio, DisplayName = "MPEG Audio (Layer I/II/III) Software Decoder", Priority = 5)]
-public sealed class MpegAudioDecoderAdapter : AudioDecoderAdapterBase
+public class MpegAudioDecoderAdapter : AudioDecoderAdapterBase
 {
     /// <summary>
     /// Four bytes of sync word and fields, before any CRC. Enough to decide whether a frame
@@ -170,12 +170,22 @@ public sealed class MpegAudioDecoderAdapter : AudioDecoderAdapterBase
 
             bool decoded = header.Layer switch
             {
+                // Layer I is decoded by Mp2Decoder as well: in FFmpeg both are
+                // mpegaudiodec_template.c, and the two share the scaling and the polyphase
+                // filter. This arm used to DROP the frame and carry on, so a layer I stream
+                // played as silence with nothing reported - zero output presented as success,
+                // reached by valid input rather than by damage.
+                MpegLayer.Layer1 => layer2.DecodeLayer1Frame(frame, SampleBuffer, out _),
                 MpegLayer.Layer2 => layer2.DecodeFrame(frame, SampleBuffer, out _),
                 MpegLayer.Layer3 => layer3.DecodeFrame(frame, SampleBuffer, out _),
-                // Layer I has no decoder in this project yet. Skipping it loudly is wrong for
-                // playback and silently decoding it as layer II is worse, so the frame is
-                // dropped and the stream continues; the track simply has no sound.
-                _ => false,
+
+                // Every layer the header can state is handled above, so this is an unreachable
+                // default rather than a fallback - and it throws, because a fourth value would
+                // mean the parser accepted a layer field this decoder cannot name.
+                _ => throw new InvalidOperationException(
+                    $"MPEG audio: the frame header states layer {header.Layer}, which is not "
+                    + "one of the three this decoder handles. The parser should have rejected "
+                    + "the header."),
             };
 
             Consume(at + available);
@@ -220,4 +230,27 @@ public sealed class MpegAudioDecoderAdapter : AudioDecoderAdapterBase
 
         return pts;
     }
+}
+
+/// <summary>
+/// The same decoder, registered for the codec id a layer I stream is labelled with.
+/// </summary>
+/// <remarks>
+/// <para>
+/// <b>A separate registration rather than a second attribute</b>, because <c>CodecAttribute</c>
+/// is declared <c>AllowMultiple = false</c> and the registry is source-generated from it. FFmpeg
+/// does the same thing for the same reason: <c>mp1</c>, <c>mp2</c> and <c>mp3</c> are three
+/// registered decoders over one template in <c>mpegaudiodec_template.c</c>.
+/// </para>
+/// <para>
+/// <b>Without this the layer I decoder was reachable by nothing.</b> The decode path matched
+/// ffmpeg on ISO conformance data while the CLI answered "no audio track in mp1-sample.mp1
+/// could be decoded" - the demuxer labels the track <c>mp1</c>, and only <c>mp2</c> was
+/// registered. That is the failure this project has hit more than a dozen times: a correct
+/// codec that the pipeline cannot reach.
+/// </para>
+/// </remarks>
+[Codec("mp1", CodecType.Audio, DisplayName = "MPEG Audio Layer I Software Decoder", Priority = 5)]
+public sealed class MpegAudioLayer1DecoderAdapter : MpegAudioDecoderAdapter
+{
 }

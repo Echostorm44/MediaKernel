@@ -114,23 +114,39 @@ public sealed class CeltPvq
     /// Port of celt_normalize_residual().
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void NormalizeResidual(ReadOnlySpan<int> iy, Span<float> X, int N, float g)
+    internal static void NormalizeResidual(ReadOnlySpan<int> iy, Span<float> X, int N, float g)
     {
         for (int i = 0; i < N; i++)
             X[i] = g * iy[i];
     }
 
     /// <summary>
-    /// Apply exponential rotation (decode direction).
-    /// Port of celt_exp_rotation() with encode=0.
+    /// <c>celt_exp_rotation</c>: the spreading rotation, in either direction.
     /// </summary>
-    private static void ExpRotation(Span<float> X, int len, int stride, int K, CeltSpread spread)
+    /// <param name="encode">
+    /// The C's <c>encode</c> parameter. It is not a cosmetic flag: the two directions apply the
+    /// same two rotations in the OPPOSITE ORDER and with the sine negated, because the encoder
+    /// has to undo what the decoder will apply. Reusing the decode direction on the encode side
+    /// produces a plausible spectrum that the decoder then rotates the wrong way twice.
+    /// </param>
+    internal static void ExpRotation(Span<float> X, int len, int stride, int K, CeltSpread spread,
+                                    bool encode)
     {
         if (2 * K >= len || spread == CeltSpread.None)
             return;
 
         float gain = (float)len / (len + (20 - 5 * (int)spread) * K);
-        float theta = MathF.PI * gain * gain / 4;
+
+        // DOUBLE, and narrowed once at the end, because that is what the C does:
+        //
+        //     theta = M_PI * gain * gain / 4;
+        //
+        // M_PI is a double literal, so gain is promoted and the whole expression is evaluated
+        // in double before being assigned to a float. Computing it in float instead - with
+        // MathF.PI, which looks like the natural translation - rounds three times instead of
+        // once and lands one ulp away. That is enough to move cosf/sinf and so every
+        // coefficient of the band.
+        float theta = (float)(Math.PI * gain * gain / 4);
 
         float c = MathF.Cos(theta);
         float s = MathF.Sin(theta);
@@ -147,10 +163,20 @@ public sealed class CeltPvq
         for (int i = 0; i < stride; i++)
         {
             var sub = X.Slice(i * subLen, subLen);
-            // Decode direction: stride2 first, then stride1
-            if (stride2 > 0)
-                ExpRotationImpl(sub, subLen, stride2, s, c);
-            ExpRotationImpl(sub, subLen, 1, c, s);
+
+            if (encode)
+            {
+                // stride 1 FIRST and -s, then stride2 with (s, -c).
+                ExpRotationImpl(sub, subLen, 1, c, -s);
+                if (stride2 > 0)
+                    ExpRotationImpl(sub, subLen, stride2, s, -c);
+            }
+            else
+            {
+                if (stride2 > 0)
+                    ExpRotationImpl(sub, subLen, stride2, s, c);
+                ExpRotationImpl(sub, subLen, 1, c, s);
+            }
         }
     }
 
@@ -181,7 +207,7 @@ public sealed class CeltPvq
     /// Port of celt_extract_collapse_mask().
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint ExtractCollapseMask(ReadOnlySpan<int> iy, int N, int B)
+    internal static uint ExtractCollapseMask(ReadOnlySpan<int> iy, int N, int B)
     {
         if (B <= 1)
             return 1;
@@ -269,7 +295,17 @@ public sealed class CeltPvq
     /// </summary>
     private static void Haar1(Span<float> X, int N0, int stride)
     {
-        float sqrt1_2 = MathF.Sqrt(0.5f);
+        // M_SQRT1_2 IS A DOUBLE LITERAL, so each product is evaluated in double and narrowed
+        // once on assignment to the float array. This read MathF.Sqrt(0.5f) - a float - which
+        // rounds the multiply as well as the store and lands one ulp away.
+        //
+        // The decoder has lived with that since it was written, because it only shows where
+        // Haar1 runs at all: the recombine and time-divide paths, which need tf_change to be
+        // non-zero. The encode-direction comparison reached them and named it immediately.
+        // Same trap as celt_exp_rotation's theta and celt_stereo_ms_decouple, which is three
+        // places in this one file where FFmpeg computes in double what looks like float work.
+        const double SqrtHalf = 0.70710678118654752440;
+
         N0 >>= 1;
         for (int i = 0; i < stride; i++)
         {
@@ -277,8 +313,8 @@ public sealed class CeltPvq
             {
                 float x0 = X[stride * (2 * j + 0) + i];
                 float x1 = X[stride * (2 * j + 1) + i];
-                X[stride * (2 * j + 0) + i] = (x0 + x1) * sqrt1_2;
-                X[stride * (2 * j + 1) + i] = (x0 - x1) * sqrt1_2;
+                X[stride * (2 * j + 0) + i] = (float)((x0 + x1) * SqrtHalf);
+                X[stride * (2 * j + 1) + i] = (float)((x0 - x1) * SqrtHalf);
             }
         }
     }
@@ -405,6 +441,241 @@ public sealed class CeltPvq
     /// Port of celt_decode_pulses().
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    /// <summary>
+    /// <c>celt_icwrsi</c>: the index of a pulse vector, which is <c>celt_cwrsi</c> inverted.
+    /// </summary>
+    /// <remarks>
+    /// The decoder has only <c>cwrsi</c>, so this is new rather than shared. It walks the
+    /// vector from the END, because the combinatorial index is built from the partial sums of
+    /// the magnitudes above each position - reversing the loop gives a different, plausible
+    /// index that decodes to a different vector.
+    /// </remarks>
+    internal static uint Icwrsi(int N, int K, ReadOnlySpan<int> y)
+    {
+        int idx = 0, sum = 0;
+
+        for (int i = N - 1; i >= 0; i--)
+        {
+            uint iS = PvqU(N - i, sum + Math.Abs(y[i]) + 1);
+            idx += (int)PvqU(N - i, sum) + (y[i] < 0 ? 1 : 0) * (int)iS;
+            sum += Math.Abs(y[i]);
+        }
+
+        return (uint)idx;
+    }
+
+    /// <summary><c>celt_encode_pulses</c>: write the vector's index.</summary>
+    private static void EncodePulses(OpusRangeEncoder rc, ReadOnlySpan<int> y, int N, int K) =>
+        rc.EncodeUint(Icwrsi(N, K, y), PvqV(N, K));
+
+    /// <summary>
+    /// <c>ppp_pvq_search_c</c>: choose the pulse vector, and return its squared norm.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The scalar C, which is the reference: the C also has SSE and AVX variants selected
+    /// through <c>pvq_search</c>, and its own comment says they are "slightly worse/better
+    /// depending on N, K and the input vector" - so they are not bit-identical to each other
+    /// and the scalar one is what a port compares against. The shadow is built with
+    /// <c>ARCH_X86 0</c> for the same reason.
+    /// </para>
+    /// <para>
+    /// <b>The projection can overshoot, and the refinement has to be able to go backwards.</b>
+    /// <c>K</c> can end up negative after the first pass, in which case <c>phase</c> is -1 and
+    /// the loop removes pulses. The <c>ca</c> term is what stops it removing a pulse from a
+    /// position that has none - the C's comment says doing so would increase the sum rather
+    /// than decrease it, and without the guard the loop does not terminate.
+    /// </para>
+    /// <para>
+    /// The comparison <c>max_den*xy_new > y_new*max_num</c> is a cross-multiplied ratio test,
+    /// kept as written: dividing instead changes the result at the ties, and the search is
+    /// decided by exactly those.
+    /// </para>
+    /// </remarks>
+    /// <summary>
+    /// How many times the refinement declined to take a pulse off an empty position.
+    /// </summary>
+    /// <remarks>
+    /// Not FFmpeg's - a counter so the <c>ca</c> guard can be ASSERTED as exercised. A control
+    /// that removed the guard entirely changed nothing across every random and pathological
+    /// band tried, because the condition needs the projection to have overshot AND the best
+    /// position to hold no pulses. Without the guard the C's own comment says the sum would
+    /// increase rather than decrease, so the loop would not terminate.
+    /// </remarks>
+    internal static int ZeroPositionsSkipped { get; private set; }
+
+    internal static float PvqSearch(Span<float> X, Span<int> y, int K, int N)
+    {
+        int yNorm = 0;
+        float res = 0.0f, xyNorm = 0.0f;
+
+        for (int i = 0; i < N; i++)
+            res += MathF.Abs(X[i]);
+
+        // FLT_EPSILON, 1.192e-7, NOT float.Epsilon - .NET's is the smallest denormal, 1.4e-45,
+        // and would leave this divide able to overflow on an all-zero band.
+        res = K / (res + FltEpsilon);
+
+        for (int i = 0; i < N; i++)
+        {
+            // lrintf: round half to EVEN, which is MathF.Round's default and not what a cast
+            // or MidpointRounding.AwayFromZero does.
+            y[i] = (int)MathF.Round(res * X[i], MidpointRounding.ToEven);
+            yNorm += y[i] * y[i];
+            xyNorm += y[i] * X[i];
+            K -= Math.Abs(y[i]);
+        }
+
+        while (K != 0)
+        {
+            int maxIdx = 0;
+            int phase = K > 0 ? 1 : -1;
+            float maxNum = 0.0f;
+            float maxDen = 1.0f;
+            yNorm += 1;
+
+            for (int i = 0; i < N; i++)
+            {
+                // Disregard zero positions when decrementing - see the remarks.
+                int ca = 1 ^ ((y[i] == 0 ? 1 : 0) & (phase < 0 ? 1 : 0));
+
+                if (ca == 0)
+                    ZeroPositionsSkipped++;
+                int yNew = yNorm + 2 * phase * Math.Abs(y[i]);
+                float xyNew = xyNorm + 1 * phase * MathF.Abs(X[i]);
+                xyNew *= xyNew;
+
+                if (ca != 0 && maxDen * xyNew > yNew * maxNum)
+                {
+                    maxDen = yNew;
+                    maxNum = xyNew;
+                    maxIdx = i;
+                }
+            }
+
+            K -= phase;
+
+            phase *= X[maxIdx] > 0 ? 1 : -1;
+            xyNorm += 1 * phase * X[maxIdx];
+            yNorm += 2 * phase * y[maxIdx];
+            y[maxIdx] += phase;
+        }
+
+        return yNorm;
+    }
+
+    /// <summary>C's <c>FLT_EPSILON</c>: the difference between 1 and the next float.</summary>
+    /// <remarks>
+    /// 1.19209290e-7f. <c>float.Epsilon</c> in .NET is a different quantity entirely - the
+    /// smallest positive denormal, 1.4e-45 - and the two have been confused in this tree
+    /// before.
+    /// </remarks>
+    private const float FltEpsilon = 1.19209290e-7f;
+
+    /// <summary>
+    /// <c>celt_calc_theta</c>: the stereo angle, in Q15, from the two bands' energies.
+    /// </summary>
+    /// <remarks>
+    /// <b>The energies accumulate in float and the final scaling is in double.</b> The C
+    /// declares <c>float e[2]</c>, so the sums are float however large the band - and then
+    /// writes <c>lrintf(32768.0f*atan2f(...)/M_PI)</c>, where <c>M_PI</c> is a double literal,
+    /// so that division alone promotes to double before <c>lrintf</c> narrows it. Accumulating
+    /// in double would be "more accurate" and wrong; dividing in float would round twice.
+    /// </remarks>
+    internal static int CalcTheta(ReadOnlySpan<float> X, ReadOnlySpan<float> Y, bool coupling,
+                                  int N)
+    {
+        float e0 = 0.0f, e1 = 0.0f;
+
+        if (coupling)
+        {
+            for (int i = 0; i < N; i++)
+            {
+                e0 += (X[i] + Y[i]) * (X[i] + Y[i]);
+                e1 += (X[i] - Y[i]) * (X[i] - Y[i]);
+            }
+        }
+        else
+        {
+            for (int i = 0; i < N; i++)
+            {
+                e0 += X[i] * X[i];
+                e1 += Y[i] * Y[i];
+            }
+        }
+
+        return (int)Math.Round(
+            32768.0f * MathF.Atan2(MathF.Sqrt(e1), MathF.Sqrt(e0)) / Math.PI,
+            MidpointRounding.ToEven);
+    }
+
+    /// <summary>
+    /// <c>celt_stereo_is_decouple</c>: intensity stereo, collapsing the pair into X.
+    /// </summary>
+    /// <remarks>
+    /// <c>FLT_EPSILON</c> in the normalising denominator, not <c>float.Epsilon</c> - the two
+    /// differ by thirty-eight orders of magnitude and this is the term that keeps a silent pair
+    /// from dividing by zero.
+    /// </remarks>
+    internal static void StereoIsDecouple(Span<float> X, ReadOnlySpan<float> Y, float eL,
+                                          float eR, int N)
+    {
+        float energyN = 1.0f / (MathF.Sqrt(eL * eL + eR * eR) + FltEpsilon);
+        eL *= energyN;
+        eR *= energyN;
+
+        for (int i = 0; i < N; i++)
+            X[i] = eL * X[i] + eR * Y[i];
+    }
+
+    /// <summary>
+    /// <c>celt_stereo_ms_decouple</c>: mid/side, in place over both bands.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b><c>M_SQRT1_2</c> is a double literal</b>, so each product is evaluated in double and
+    /// narrowed once on assignment. Using a float constant instead rounds the multiply as well
+    /// as the store, and the pair is the input to the band quantiser.
+    /// </para>
+    /// <para>
+    /// <b>X is saved before it is overwritten.</b> The C keeps <c>Xret</c> because the second
+    /// line needs the ORIGINAL X, not the mid it has just written. Reading X[i] again there is
+    /// the obvious mistranslation and it produces a side channel built from the mid.
+    /// </para>
+    /// </remarks>
+    internal static void StereoMsDecouple(Span<float> X, Span<float> Y, int N)
+    {
+        const double SqrtHalf = 0.70710678118654752440;   // M_SQRT1_2
+
+        for (int i = 0; i < N; i++)
+        {
+            float xret = X[i];
+            X[i] = (float)((X[i] + Y[i]) * SqrtHalf);
+            Y[i] = (float)((Y[i] - xret) * SqrtHalf);
+        }
+    }
+
+    /// <summary>
+    /// <c>celt_alg_quant</c>: search, write and reconstruct one band.
+    /// </summary>
+    /// <remarks>
+    /// The rotation is applied in the ENCODE direction first and the decode direction after, so
+    /// that <paramref name="X"/> is left holding what the decoder will reconstruct - the
+    /// caller's later stages measure against that rather than against the input.
+    /// </remarks>
+    internal uint AlgQuant(OpusRangeEncoder rc, Span<float> X, int N, int K, CeltSpread spread,
+                          int blocks, float gain)
+    {
+        Span<int> y = qcoeff.AsSpan(0, N);
+
+        ExpRotation(X, N, blocks, K, spread, encode: true);
+        gain /= MathF.Sqrt(PvqSearch(X, y, K, N));
+        EncodePulses(rc, y, N, K);
+        NormalizeResidual(y, X, N, gain);
+        ExpRotation(X, N, blocks, K, spread, encode: false);
+        return ExtractCollapseMask(y, N, blocks);
+    }
+
     private float DecodePulses(ref OpusRangeDecoder rc, Span<int> y, int N, int K)
     {
         uint idx = rc.DecUint(PvqV(N, K));
@@ -420,7 +691,7 @@ public sealed class CeltPvq
     {
         gain /= MathF.Sqrt(DecodePulses(ref rc, qcoeff, N, K));
         NormalizeResidual(qcoeff, X, N, gain);
-        ExpRotation(X, N, blocks, K, spread);
+        ExpRotation(X, N, blocks, K, spread, encode: false);
         return ExtractCollapseMask(qcoeff, N, blocks);
     }
 
@@ -443,11 +714,61 @@ public sealed class CeltPvq
     /// Port of quant_band_template() with quant=0.
     /// This is the heart of the CELT PVQ decoder.
     /// </summary>
+    /// <summary><c>pvq_decode_band</c>.</summary>
     public uint QuantBand(ref CeltFrame f, ref OpusRangeDecoder rc, int band,
                           Span<float> X, Span<float> Y, int N, int b,
                           int blocks, Span<float> lowband, int duration,
                           Span<float> lowbandOut, int level, float gain,
-                          Span<float> lowbandScratch, int fill)
+                          Span<float> lowbandScratch, int fill) =>
+        QuantBand<OpusDecodeDirection>(ref f, ref rc, null, band, X, Y, N, b, blocks, lowband,
+                                   duration, lowbandOut, level, gain, lowbandScratch, fill);
+
+    /// <summary><c>pvq_encode_band</c>.</summary>
+    /// <remarks>
+    /// The decoder argument is a throwaway over an empty span. The template reads it only under
+    /// <c>!TDir.Encode</c>, which the JIT folds away entirely for this instantiation, so it is
+    /// never touched - but a <c>ref struct</c> cannot be null and cannot be a field, so it has
+    /// to be a local the caller passes in. That is the cost of this tree having split the C's
+    /// one OpusRangeCoder into two types, and it is paid here rather than in the hot body.
+    /// </remarks>
+    internal uint QuantBandEncode(ref CeltFrame f, OpusRangeEncoder enc, int band,
+                                  Span<float> X, Span<float> Y, int N, int b,
+                                  int blocks, Span<float> lowband, int duration,
+                                  Span<float> lowbandOut, int level, float gain,
+                                  Span<float> lowbandScratch, int fill)
+    {
+        var unused = new OpusRangeDecoder([]);
+        return QuantBand<OpusEncodeDirection>(ref f, ref unused, enc, band, X, Y, N, b, blocks,
+                                          lowband, duration, lowbandOut, level, gain,
+                                          lowbandScratch, fill);
+    }
+
+    /// <summary>
+    /// <c>quant_band_template</c>: one band, in whichever direction <typeparamref name="TDir"/>
+    /// selects.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Recursive, and the recursion is the band splitting: a band that would need more than
+    /// about 1.5 bits per sample more than it can produce is halved, each half coded, and the
+    /// collapse masks combined. <c>level</c> counts the depth, and the time-frequency
+    /// manipulations at the top only run at level 0.
+    /// </para>
+    /// <para>
+    /// <b>The encode side runs the stereo decoupling that the decode side does not.</b> On
+    /// decode, <c>itheta</c> arrives from the bitstream and X/Y are already mid/side; on encode
+    /// the angle is measured from the band and the pair has to be rotated into mid/side before
+    /// anything is written. That asymmetry is in the C and it is the main reason the two
+    /// directions are not mirror images.
+    /// </para>
+    /// </remarks>
+    internal uint QuantBand<TDir>(ref CeltFrame f, ref OpusRangeDecoder rc,
+                                  OpusRangeEncoder? enc, int band,
+                                  Span<float> X, Span<float> Y, int N, int b,
+                                  int blocks, Span<float> lowband, int duration,
+                                  Span<float> lowbandOut, int level, float gain,
+                                  Span<float> lowbandScratch, int fill)
+        where TDir : IOpusCodeDirection
     {
         bool stereo = !Y.IsEmpty;
         bool split = stereo;
@@ -472,7 +793,16 @@ public sealed class CeltPvq
                 int sign = 0;
                 if (f.Remaining2 >= 1 << 3)
                 {
-                    sign = (int)rc.GetRaw(1);
+                    if (TDir.Encode)
+                    {
+                        sign = x[0] < 0 ? 1 : 0;
+                        enc!.PutRaw((uint)sign, 1);
+                    }
+                    else
+                    {
+                        sign = (int)rc.GetRaw(1);
+                    }
+
                     f.Remaining2 -= 1 << 3;
                 }
                 x[0] = 1.0f - 2.0f * sign;
@@ -500,8 +830,10 @@ public sealed class CeltPvq
 
             for (int k = 0; k < recombine; k++)
             {
-                if (!lowband.IsEmpty)
-                    Haar1(lowband, N >> k, 1 << k);
+                // "quant || lowband", and the operand is X when encoding: the encoder has the
+                // real spectrum to recombine, the decoder only has the folded lowband.
+                if (TDir.Encode || !lowband.IsEmpty)
+                    Haar1(TDir.Encode ? X : lowband, N >> k, 1 << k);
                 fill = CeltTables.BitInterleave[fill & 0xF] | (CeltTables.BitInterleave[fill >> 4] << 2);
             }
             blocks >>= recombine;
@@ -510,8 +842,8 @@ public sealed class CeltPvq
             // Increasing time resolution
             while ((N_B & 1) == 0 && tfChange < 0)
             {
-                if (!lowband.IsEmpty)
-                    Haar1(lowband, N_B, blocks);
+                if (TDir.Encode || !lowband.IsEmpty)
+                    Haar1(TDir.Encode ? X : lowband, N_B, blocks);
                 fill |= fill << blocks;
                 blocks <<= 1;
                 N_B >>= 1;
@@ -522,8 +854,11 @@ public sealed class CeltPvq
             N_B0 = N_B;
 
             // Reorganize time→frequency order
-            if (B0 > 1 && !lowband.IsEmpty)
-                DeinterleaveHadamard(lowband, N_B >> recombine, B0 << recombine, longblocks);
+            if (B0 > 1 && (TDir.Encode || !lowband.IsEmpty))
+            {
+                DeinterleaveHadamard(TDir.Encode ? X : lowband, N_B >> recombine,
+                                     B0 << recombine, longblocks);
+            }
         }
 
         // Split the band if needed
@@ -545,7 +880,8 @@ public sealed class CeltPvq
 
         if (split)
         {
-            int itheta = 0;
+            // MEASURED on encode, read from the bitstream on decode.
+            int itheta = TDir.Encode ? CalcTheta(X, Y, stereo, N) : 0;
             int mbits, sbits, delta;
             int qalloc;
             int pulseCap;
@@ -559,27 +895,86 @@ public sealed class CeltPvq
                 ? 1
                 : ComputeQn(N, b, offset, pulseCap, stereo);
 
-            int tell = (int)rc.TellFrac();
+            int tell = (int)(TDir.Encode ? enc!.TellFrac() : rc.TellFrac());
 
             if (qn != 1)
             {
-                // Decode theta
-                if (stereo && N > 2)
-                    itheta = (int)rc.DecUintStep(qn / 2);
-                else if (stereo || B0 > 1)
-                    itheta = (int)rc.DecUint((uint)(qn + 1));
+                if (TDir.Encode)
+                {
+                    // Quantise the measured angle to qn steps BEFORE coding it, and note the
+                    // rounding is "+ 8192 >> 14" rather than a divide.
+                    itheta = (itheta * qn + 8192) >> 14;
+
+                    // A uniform pdf for the time split, a step for stereo, a triangular one
+                    // for the rest - the C's own comment.
+                    if (stereo && N > 2)
+                        enc!.EncodeUintStep((uint)itheta, qn / 2);
+                    else if (stereo || B0 > 1)
+                        enc!.EncodeUint((uint)itheta, (uint)(qn + 1));
+                    else
+                        enc!.EncodeUintTri((uint)itheta, qn);
+
+                    itheta = itheta * 16384 / qn;
+
+                    // THE ENCODE-ONLY STEP: rotate the pair into mid/side, or collapse it,
+                    // because what gets coded below is the rotated pair. On decode these
+                    // arrive already rotated.
+                    if (stereo)
+                    {
+                        if (itheta == 0)
+                        {
+                            StereoIsDecouple(X, Y, f.Block[0].LinEnergy[band],
+                                             f.Block[1].LinEnergy[band], N);
+                        }
+                        else
+                        {
+                            StereoMsDecouple(X, Y, N);
+                        }
+                    }
+                }
                 else
-                    itheta = (int)rc.DecUintTri(qn);
-                itheta = itheta * 16384 / qn;
+                {
+                    if (stereo && N > 2)
+                        itheta = (int)rc.DecUintStep(qn / 2);
+                    else if (stereo || B0 > 1)
+                        itheta = (int)rc.DecUint((uint)(qn + 1));
+                    else
+                        itheta = (int)rc.DecUintTri(qn);
+                    itheta = itheta * 16384 / qn;
+                }
             }
             else if (stereo)
             {
-                inv = (b > 2 << 3 && f.Remaining2 > 2 << 3) ? (int)rc.DecLog(2) : 0;
-                inv = f.ApplyPhaseInv ? inv : 0;
+                if (TDir.Encode)
+                {
+                    // The decision comes FROM the measured angle here, and the bit is only
+                    // written when there is budget for it - so inv is cleared again if not,
+                    // after Y has already been negated. That order is the C's.
+                    inv = f.ApplyPhaseInv && itheta > 8192 ? 1 : 0;
+
+                    if (inv != 0)
+                    {
+                        for (int i = 0; i < N; i++)
+                            Y[i] *= -1;
+                    }
+
+                    StereoIsDecouple(X, Y, f.Block[0].LinEnergy[band], f.Block[1].LinEnergy[band], N);
+
+                    if (b > 2 << 3 && f.Remaining2 > 2 << 3)
+                        enc!.EncodeLog(inv, 2);
+                    else
+                        inv = 0;
+                }
+                else
+                {
+                    inv = (b > 2 << 3 && f.Remaining2 > 2 << 3) ? (int)rc.DecLog(2) : 0;
+                    inv = f.ApplyPhaseInv ? inv : 0;
+                }
+
                 itheta = 0;
             }
 
-            qalloc = (int)rc.TellFrac() - tell;
+            qalloc = (int)(TDir.Encode ? enc!.TellFrac() : rc.TellFrac()) - tell;
             b -= qalloc;
 
             int origFill = fill;
@@ -621,10 +1016,23 @@ public sealed class CeltPvq
                 Span<float> y2 = c != 0 ? X : Y;
 
                 if (sbits != 0)
-                    sign = (int)rc.GetRaw(1);
+                {
+                    if (TDir.Encode)
+                    {
+                        // The cross product's sign IS the side bit - mid and side are
+                        // orthogonal at N=2, which is what lets one bit carry the side.
+                        sign = x2[0] * y2[1] - x2[1] * y2[0] < 0 ? 1 : 0;
+                        enc!.PutRaw((uint)sign, 1);
+                    }
+                    else
+                    {
+                        sign = (int)rc.GetRaw(1);
+                    }
+                }
+
                 sign = 1 - 2 * sign;
 
-                cm = QuantBand(ref f, ref rc, band, x2, Span<float>.Empty, N, mbits, blocks,
+                cm = QuantBand<TDir>(ref f, ref rc, enc, band, x2, Span<float>.Empty, N, mbits, blocks,
                                lowband, duration, lowbandOut, level, gain, lowbandScratch, origFill);
 
                 y2[0] = -sign * x2[1];
@@ -669,21 +1077,21 @@ public sealed class CeltPvq
                 int rebalance = f.Remaining2;
                 if (mbits >= sbits)
                 {
-                    cm = QuantBand(ref f, ref rc, band, X, Span<float>.Empty, N, mbits, blocks,
+                    cm = QuantBand<TDir>(ref f, ref rc, enc, band, X, Span<float>.Empty, N, mbits, blocks,
                                    lowband, duration, nextLowbandOut1, nextLevel,
                                    stereo ? 1.0f : gain * mid, lowbandScratch, fill);
                     rebalance = mbits - (rebalance - f.Remaining2);
                     if (rebalance > 3 << 3 && itheta != 0)
                         sbits += rebalance - (3 << 3);
 
-                    uint cmt = QuantBand(ref f, ref rc, band, Y, Span<float>.Empty, N, sbits, blocks,
+                    uint cmt = QuantBand<TDir>(ref f, ref rc, enc, band, Y, Span<float>.Empty, N, sbits, blocks,
                                          nextLowband2, duration, Span<float>.Empty, nextLevel,
                                          gain * side, Span<float>.Empty, fill >> blocks);
                     cm |= cmt << ((B0 >> 1) & (stereo ? 0 : -1));
                 }
                 else
                 {
-                    cm = QuantBand(ref f, ref rc, band, Y, Span<float>.Empty, N, sbits, blocks,
+                    cm = QuantBand<TDir>(ref f, ref rc, enc, band, Y, Span<float>.Empty, N, sbits, blocks,
                                    nextLowband2, duration, Span<float>.Empty, nextLevel,
                                    gain * side, Span<float>.Empty, fill >> blocks);
                     cm <<= ((B0 >> 1) & (stereo ? 0 : -1));
@@ -691,7 +1099,7 @@ public sealed class CeltPvq
                     if (rebalance > 3 << 3 && itheta != 16384)
                         mbits += rebalance - (3 << 3);
 
-                    cm |= QuantBand(ref f, ref rc, band, X, Span<float>.Empty, N, mbits, blocks,
+                    cm |= QuantBand<TDir>(ref f, ref rc, enc, band, X, Span<float>.Empty, N, mbits, blocks,
                                     lowband, duration, nextLowbandOut1, nextLevel,
                                     stereo ? 1.0f : gain * mid, lowbandScratch, fill);
                 }
@@ -714,7 +1122,10 @@ public sealed class CeltPvq
             if (q != 0)
             {
                 int K = (q < 8) ? q : (8 + (q & 7)) << ((q >> 3) - 1);
-                cm = AlgUnquant(ref rc, X, N, K, f.Spread, blocks, gain);
+
+                cm = TDir.Encode
+                    ? AlgQuant(enc!, X, N, K, f.Spread, blocks, gain)
+                    : AlgUnquant(ref rc, X, N, K, f.Spread, blocks, gain);
             }
             else
             {

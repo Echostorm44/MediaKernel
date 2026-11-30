@@ -52,21 +52,49 @@ public static class AacTnsDecoder
     public const int MaxOrderShort = 7;
     
     /// <summary>
-    /// Decodes TNS data from the bitstream.
+    /// Decodes TNS data from the bitstream. <c>ff_aac_decode_tns</c> (aacdec.c).
     /// </summary>
     /// <param name="reader">Bit reader positioned at TNS data.</param>
     /// <param name="icsInfo">ICS info for window configuration.</param>
     /// <param name="tnsData">Output TNS data structure.</param>
-    public static void DecodeTnsData(ref AacBitReader reader, in IcsInfo icsInfo, out TnsData tnsData)
+    /// <param name="isUsac">
+    /// <b>USAC reads the filter order with one bit fewer.</b> <c>ff_aac_decode_tns</c> takes
+    /// <c>get_bits(gb, 4 - is8)</c> for USAC against <c>get_bits(gb, 5 - 2 * is8)</c> for
+    /// everything else, so a long USAC block spends FOUR bits here and a long AAC-LC block five.
+    /// Reading five for USAC desynchronises the reader for the whole rest of the element, and the
+    /// order it produces can reach 31 - past the end of
+    /// <see cref="TnsFilterData.CodedCoefficients"/>, which holds 21. Fraunhofer's 128 kbps
+    /// xHE-AAC stream crashed on exactly that; neither ISO conformance stream codes TNS, so
+    /// nothing here had ever read this field in a USAC frame.
+    /// </param>
+    /// <param name="maxOrderLong">
+    /// The non-USAC bound for long blocks, which the C applies and this port used to omit: 20 for
+    /// Main and 12 otherwise. An eight-short sequence is always bounded at 7, whatever is passed
+    /// here, exactly as <c>is8 ? 7 : ...</c> does. Over the bound FFmpeg zeroes the order and
+    /// returns <c>AVERROR_INVALIDDATA</c> for the frame rather than filtering with it, so damaged
+    /// input cannot run the coefficient array off its end. USAC is unbounded, as the C says in so
+    /// many words - "USAC doesn't seem to have a limit" - and its four-bit field cannot exceed 15.
+    /// </param>
+    /// <returns>
+    /// False when a filter order exceeded the bound, which is FFmpeg's
+    /// <c>AVERROR_INVALIDDATA</c>: the data read so far is left in place with that order zeroed.
+    /// </returns>
+    public static bool DecodeTnsData(ref AacBitReader reader, in IcsInfo icsInfo,
+                                     out TnsData tnsData, bool isUsac = false,
+                                     int maxOrderLong = int.MaxValue)
     {
         tnsData = new TnsData();
-        
+
         bool isShortBlock = icsInfo.WindowSequence == WindowSequence.EightShortSequence;
         int numWindows = isShortBlock ? 8 : 1;
         int filterCountBits = isShortBlock ? 1 : 2;
         int lengthBits = isShortBlock ? 4 : 6;
-        int orderBits = isShortBlock ? 3 : 5;
-        
+        int orderBits = isUsac
+            ? (isShortBlock ? 3 : 4)
+            : (isShortBlock ? 3 : 5);
+
+        int maxOrder = isUsac ? int.MaxValue : (isShortBlock ? MaxOrderShort : maxOrderLong);
+
         tnsData.WindowCount = numWindows;
         
         for (int window = 0; window < numWindows; window++)
@@ -87,7 +115,13 @@ public static class AacTnsDecoder
                     
                     filterData.Length = reader.ReadBits(lengthBits);
                     filterData.Order = reader.ReadBits(orderBits);
-                    
+
+                    if (filterData.Order > maxOrder)
+                    {
+                        filterData.Order = 0;
+                        return false;
+                    }
+
                     if (filterData.Order > 0)
                     {
                         filterData.Direction = reader.ReadBit();
@@ -105,8 +139,10 @@ public static class AacTnsDecoder
                 }
             }
         }
+
+        return true;
     }
-    
+
     /// <summary>
     /// Applies TNS filtering to spectral coefficients.
     /// Port of FFmpeg's apply_tns() from aacdec_dsp_template.c.

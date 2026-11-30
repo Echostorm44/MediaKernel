@@ -6,6 +6,7 @@ using System.Runtime.CompilerServices;
 
 using MediaKernel.Core.Codecs.Opus;
 using MediaKernel.Core.Codecs.Vorbis;
+using MediaKernel.Core.Metadata;
 
 namespace MediaKernel.Core.Demuxers;
 
@@ -413,6 +414,33 @@ public sealed class OggDemuxer : IDisposable
         return true;
     }
 
+    /// <summary>What one attempt at reading a page found.</summary>
+    private enum PageRead
+    {
+        /// <summary>A page with a matching checksum.</summary>
+        Ok,
+
+        /// <summary>Nothing more to read, or a read that came up short.</summary>
+        EndOfStream,
+
+        /// <summary>
+        /// A page that failed its checksum or declared a version this demuxer does not know.
+        /// </summary>
+        Corrupt,
+    }
+
+    /// <summary>
+    /// The next sound page, skipping any corrupt ones in between.
+    /// </summary>
+    /// <remarks>
+    /// <b>A corrupt page is not the end of the stream, and treating it as one lost the rest of
+    /// the file.</b> That was the second half of the page-checksum fix: with the checksum
+    /// verified but no resync, a byte flipped a third of the way into a six-second Ogg Opus
+    /// file gave two seconds of audio where ffmpeg gives five - it drops the one page the
+    /// damage landed in and carries on to the end. <c>ogg_read_page</c> reports a bad page by
+    /// returning with <c>*sid = -1</c> rather than an error, and its caller loops; this is that
+    /// loop.
+    /// </remarks>
     private bool TryReadPage(out OggPageHeader header, out byte[] pageData)
     {
         if (pendingPageData != null)
@@ -423,6 +451,26 @@ public sealed class OggDemuxer : IDisposable
             return true;
         }
 
+        while (true)
+        {
+            PageRead result = TryReadPageOnce(out header, out pageData);
+
+            if (result == PageRead.Ok)
+                return true;
+            if (result == PageRead.EndOfStream)
+                return false;
+
+            // Corrupt: the read rewound to four bytes past the sync word, so the search below
+            // makes at least that much forward progress and the loop ends at the file's end.
+            // No separate iteration bound for that reason - and a bound would have to be
+            // guessed at, where progress is a property of the code.
+            if (!SyncToNextPage())
+                return false;
+        }
+    }
+
+    private PageRead TryReadPageOnce(out OggPageHeader header, out byte[] pageData)
+    {
         header = default;
         pageData = [];
         currentPosition = inputStream.CanSeek ? inputStream.Position : currentPosition;
@@ -438,15 +486,24 @@ public sealed class OggDemuxer : IDisposable
         // 27-byte header read or the segment table back to Read leaves `live-stream` green,
         // because neither came back short on these streams. They are the same defect in the
         // same function and are fixed together rather than left as two thirds of a fix.
+        long pageStart = inputStream.CanSeek ? inputStream.Position : -1;
+
         if (inputStream.ReadAtLeast(readBuffer.AsSpan(0, 27), 27, throwOnEndOfStream: false) != 27)
-            return false;
+            return PageRead.EndOfStream;
 
         // Verify sync pattern "OggS"
         if (readBuffer[0] != 'O' || readBuffer[1] != 'g' || 
             readBuffer[2] != 'g' || readBuffer[3] != 'S')
         {
-            return false;
+            return PageRead.EndOfStream;
         }
+
+        // THE HEADER IS COPIED because readBuffer is reused for the segment table below, and
+        // the checksum covers the header too. The four checksum bytes are zeroed in the copy,
+        // which is how a page's own CRC is computed over the page that contains it.
+        Span<byte> headerBytes = stackalloc byte[27];
+        readBuffer.AsSpan(0, 27).CopyTo(headerBytes);
+        headerBytes[22] = headerBytes[23] = headerBytes[24] = headerBytes[25] = 0;
 
         byte version = readBuffer[4];
         byte headerType = readBuffer[5];
@@ -456,9 +513,6 @@ public sealed class OggDemuxer : IDisposable
         uint checksum = BinaryPrimitives.ReadUInt32LittleEndian(readBuffer.AsSpan(22));
         byte segmentCount = readBuffer[26];
 
-        if (version != 0)
-            return false;
-
         header = new OggPageHeader(version, headerType, granulePosition,
             serialNumber, pageSequence, checksum, segmentCount);
 
@@ -467,7 +521,7 @@ public sealed class OggDemuxer : IDisposable
         {
             if (inputStream.ReadAtLeast(readBuffer.AsSpan(0, segmentCount), segmentCount,
                                         throwOnEndOfStream: false) != segmentCount)
-                return false;
+                return PageRead.EndOfStream;
         }
 
         // Calculate total page data size
@@ -488,10 +542,65 @@ public sealed class OggDemuxer : IDisposable
             int read = inputStream.ReadAtLeast(pageData.AsSpan(segmentCount, pageSize), pageSize,
                                                throwOnEndOfStream: false);
             if (read != pageSize)
-                return false;
+                return PageRead.EndOfStream;
         }
 
-        return true;
+        // THE PAGE CHECKSUM IS VERIFIED, and until it was this demuxer read the field and
+        // ignored it.
+        //
+        // A damaged-input gate found it. With a byte flipped in the middle of an Ogg Opus file,
+        // ffmpeg emitted five seconds of a six-second stream - it drops the page the damage
+        // landed in - and we emitted all six, because the corrupt page went to the decoder,
+        // which concealed it and handed on audio that is not in the file. For a radio recorder
+        // that is worse than a dropout: a dropout is audible and honest, concealed garbage is
+        // neither.
+        //
+        // ogg_read_page's order is copied exactly, including two things that look incidental.
+        // The CRC is seeded with the checksum of "OggS" - 0x4fa9b05f, which oggdec.c:367 writes
+        // out and which is also this project's test vector for the CRC function itself. And the
+        // VERSION is checked after the checksum rather than before: the C's comment says that
+        // "lets the demuxer be more tolerant", because a corrupt byte in the version field of
+        // an otherwise sound page is then a bad CRC rather than a refusal.
+        uint computed = OggTagWriter.Crc(headerBytes, 0);
+        computed = OggTagWriter.Crc(pageData, computed);
+
+        // THE COMPARISON IS AGAINST THE FIELD BYTE-REVERSED, and that is not a bug being
+        // worked around. OggTagWriter.Crc is av_crc with libavutil’s byte-swapped table, which
+        // returns the CRC in swapped form - its own remarks say a textbook MSB-first loop gives
+        // the byte-reversed value at every input - and FFmpeg compares it against the field
+        // read BIG-endian (avio_rb32 in oggdec.c) for exactly that reason, although every other
+        // field in an Ogg header is little-endian. Measured on a libopus file: the three pages
+        // store 0xd42a0883, 0x9293ae26 and 0x0e0d6ee8 little-endian, and this function returns
+        // 0x83082ad4, 0x26ae9392 and 0xe86e0d0e. The header struct keeps the field as the file
+        // states it; only this comparison swaps.
+        if (computed != BinaryPrimitives.ReverseEndianness(checksum))
+        {
+            // REWIND to just past the sync word rather than skipping the page, which is what
+            // the C does with avio_seek(bc, start_pos). A page whose header was corrupted may
+            // declare a nonsense length, and skipping by it would leave the parser somewhere
+            // arbitrary; from four bytes in, the sync search finds the next real page.
+            if (pageStart >= 0)
+                inputStream.Position = pageStart + 4;
+
+            header = default;
+            pageData = [];
+            return PageRead.Corrupt;
+        }
+
+        // The version is checked here, after the checksum, because the C checks it here: a
+        // corrupt byte in the version field of an otherwise sound page is a bad page to skip,
+        // not a file to give up on.
+        if (version != 0)
+        {
+            if (pageStart >= 0)
+                inputStream.Position = pageStart + 4;
+
+            header = default;
+            pageData = [];
+            return PageRead.Corrupt;
+        }
+
+        return PageRead.Ok;
     }
 
     /// <summary>

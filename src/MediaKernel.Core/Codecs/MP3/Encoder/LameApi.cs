@@ -1135,6 +1135,102 @@ internal static class LameApi
         return mp3count;
     }
 
+    /// <summary>
+    /// <c>lame_encode_flush_nogap</c> - end the bitstream so another file can continue it.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>This is gapless-album encoding, and the difference from <see cref="LameEncodeFlush"/>
+    /// is what it does NOT do.</b> The ordinary flush pads the last granule out to a frame
+    /// boundary, encodes the padding, and writes the LAME/Xing header - all of which make a
+    /// standalone file and all of which insert silence at a join. This one flushes the bit
+    /// buffer where it stands and stops, so the next track's frames continue the same
+    /// bitstream.
+    /// </para>
+    /// <para>
+    /// <b><c>lame_init_bitstream</c> is the companion, and the C says so in a comment</b>:
+    /// "called by lame_init_params. You can also call this after flush_nogap if you want to
+    /// write new id3v2 and Xing VBR tags into the bitstream." A caller writing one file per
+    /// track calls it between tracks; a caller writing one continuous stream does not.
+    /// </para>
+    /// <para>
+    /// A buffer size of zero means "do not check", as in the C - <c>INT_MAX</c> there.
+    /// </para>
+    /// </remarks>
+    public static int LameEncodeFlushNogap(
+        LameGlobalFlags gfp, Span<byte> mp3buffer, int mp3bufferSize)
+    {
+        if (!LameSetGet.IsLameGlobalFlagsValid(gfp)) return -3;
+
+        LameInternalFlags? gfcOrNull = gfp.InternalFlags;
+        if (!LameSetGet.IsLameInternalFlagsValid(gfcOrNull)) return -3;
+
+        LameInternalFlags gfc = gfcOrNull!;
+
+        LameBitstream.FlushBitstream(gfc);
+
+        if (mp3bufferSize == 0)
+            mp3bufferSize = int.MaxValue;
+
+        int rc = LameBitstream.CopyBuffer(gfc, mp3buffer, mp3bufferSize, 1);
+
+        SaveGainValues(gfc);
+
+        return rc;
+    }
+
+    /// <summary>
+    /// <c>save_gain_values</c> - the ReplayGain and no-clip figures, once a flush has seen
+    /// every sample.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>A no-op in this configuration, and translated anyway because the configuration is a
+    /// setting rather than a property of the port.</b> Both <c>findReplayGain</c> and
+    /// <c>findPeakSample</c> are zero here - that is what ffmpeg's wrapper sets - so neither
+    /// branch runs. Leaving the function out would mean a caller that turns either on gets
+    /// silence where the C gives a figure.
+    /// </para>
+    /// <para>
+    /// <b>The ReplayGain branch throws rather than guessing.</b> It needs
+    /// <c>GetTitleGain</c> from gain_analysis.c, which is not ported - that is the whole
+    /// ReplayGain analyser, not a line of arithmetic - and MP3Gain-style levelling in this tree
+    /// is a separate path with its own oracle. A silent zero would read as "no gain needed",
+    /// which is a wrong answer rather than a missing one.
+    /// </para>
+    /// <para>
+    /// The rounding directions in the no-clip branch are the C's and are not interchangeable:
+    /// the gain change is rounded UP so the figure never understates the clipping, and the scale
+    /// is truncated DOWN to two decimals so applying it cannot reintroduce it.
+    /// </para>
+    /// </remarks>
+    private static void SaveGainValues(LameInternalFlags gfc)
+    {
+        ref SessionConfig cfg = ref gfc.Cfg;
+
+        if (cfg.FindReplayGain != 0)
+        {
+            throw new NotSupportedException(
+                "lame: findReplayGain is set, but save_gain_values needs GetTitleGain from "
+                + "gain_analysis.c, which is not translated. Returning zero here would read as "
+                + "'no gain adjustment needed', which is a wrong answer rather than a missing "
+                + "one.");
+        }
+
+        if (cfg.FindPeakSample == 0)
+            return;
+
+        // "round up", so the figure never understates the clipping.
+        gfc.OvRpg.NoclipGainChange =
+            (int)Math.Ceiling(Math.Log10(gfc.OvRpg.PeakSample / 32767.0) * 20.0 * 10.0);
+
+        gfc.OvRpg.NoclipScale = gfc.OvRpg.NoclipGainChange > 0
+            // Clipping occurs. "round down" to two decimals, so applying the scale cannot
+            // reintroduce what it was computed to remove.
+            ? MathF.Floor((32767.0f / gfc.OvRpg.PeakSample) * 100.0f) / 100.0f
+            : -1.0f;
+    }
+
     /// <summary><c>lame_init_internal_flags</c>.</summary>
     private static int LameInitInternalFlags(LameInternalFlags gfc)
     {

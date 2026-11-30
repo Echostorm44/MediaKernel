@@ -75,11 +75,27 @@ public sealed class AviDemuxer : IDisposable
     private const int DefaultBufferSize = 64 * 1024;
     private const uint AviifKeyframe = 0x00000010; // AVIIF_KEYFRAME flag in idx1 entries
 
-    public AviDemuxer(Stream stream)
+    /// <summary>
+    /// Opens an AVI stream, optionally for METADATA ONLY - the idx1 index is skipped.
+    /// </summary>
+    /// <param name="stream">The stream to read.</param>
+    /// <param name="metadataOnly">
+    /// When true, the <c>idx1</c> chunk is left unparsed. The duration and the stream formats come
+    /// from <c>avih</c> and each stream's <c>strh</c>/<c>strf</c>, so a scan loses nothing; what it
+    /// loses is seeking and the keyframe table, which a scan does not read.
+    ///
+    /// Measured: Video-xvid-mp3.avi is 734MB with an idx1 describing every chunk, and parsing it
+    /// cost 33.9MB of allocation to learn a duration that avih states outright.
+    /// </param>
+    public AviDemuxer(Stream stream, bool metadataOnly = false)
     {
         inputStream = stream ?? throw new ArgumentNullException(nameof(stream));
         readBuffer = ArrayPool<byte>.Shared.Rent(DefaultBufferSize);
+        this.metadataOnly = metadataOnly;
     }
+
+    /// <summary>Set at construction; see the constructor's remarks.</summary>
+    private readonly bool metadataOnly;
 
     /// <summary>Gets all discovered tracks.</summary>
     public IReadOnlyList<AviTrack> Tracks => tracks;
@@ -188,8 +204,9 @@ public sealed class AviDemuxer : IDisposable
                 SkipBytes(1);
         }
 
-        // Parse idx1 index if found
-        if (idx1Offset > 0 && idx1Size > 0)
+        // Parse idx1 index if found - but not for a metadata-only open, where it is the single
+        // biggest thing read and nothing that remains will consult it.
+        if (idx1Offset > 0 && idx1Size > 0 && !metadataOnly)
         {
             ParseIdx1Index();
         }

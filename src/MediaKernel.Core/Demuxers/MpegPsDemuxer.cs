@@ -2,6 +2,7 @@
 // Demuxes MPEG PS (Program Stream) files - the container used for DVDs, SVCDs, VCDs
 
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
@@ -750,142 +751,179 @@ public sealed class MpegPsDemuxer : IDisposable
         }
         
         // Read the entire PES packet
-        byte[] pesData = new byte[packetLength];
-        int bytesRead = 0;
-        while (bytesRead < packetLength)
+        // POOLED, AND AS A SPAN OF THE EXACT LENGTH - which is the whole trick. A rented array is
+        // OVERSIZED (Rent(188) hands back 256), and this method reads `pesData.Length` in eight
+        // places to decide where the payload starts and how long it is. Over a bare rented array
+        // every one of those would silently take the array's capacity for the packet's length and
+        // read stale bytes from the previous packet; that exact mistake once fed garbage into
+        // every TS packet here. A span sliced to packetLength makes `.Length` correct by
+        // construction, so there is no per-site reasoning left to get wrong.
+        //
+        // WHY POOL IT AT ALL: this array was allocated per PES packet. `discardData` - the track
+        // scan and the seek's timestamp probe - already declines the payload COPY, but still paid
+        // for this one, and MPEG-PS states its duration nowhere, so a scan must read to the last
+        // timestamp and every packet on the way billed an array. It was the last file over the
+        // scan gate's allocation ceiling: Video-MPG-MPG.mpg, 1,350,552 bytes for an 83MB file.
+        // Playback takes the same path and gets the same saving.
+        byte[] rentedPes = ArrayPool<byte>.Shared.Rent(packetLength);
+        Span<byte> pesData = rentedPes.AsSpan(0, packetLength);
+
+        try
         {
-            int read = inputStream.Read(pesData, bytesRead, packetLength - bytesRead);
-            if (read <= 0)
-                break;
-            bytesRead += read;
-        }
-        
-        if (bytesRead < 3)
-            return null;
-        
-        // Parse PES header
-        long presentationTimestamp = -1;
-        long decodingTimestamp = -1;
-        int dataOffset = 0;
-        int subStreamId = 0;
-        
-        // Check for MPEG-2 PES header
-        if ((pesData[0] & 0xC0) == 0x80)
-        {
-            // MPEG-2 PES
-            int ptsFlag = (pesData[1] >> 7) & 1;
-            int dtsFlag = (pesData[1] >> 6) & 1;
-            int headerDataLength = pesData[2];
-            dataOffset = 3 + headerDataLength;
-            
-            if (ptsFlag != 0 && headerDataLength >= 5)
+            int bytesRead = 0;
+            while (bytesRead < packetLength)
             {
-                presentationTimestamp = ExtractTimestamp(pesData.AsSpan(3, 5));
+                int read = inputStream.Read(pesData.Slice(bytesRead));
+                if (read <= 0)
+                    break;
+                bytesRead += read;
             }
+        
+            if (bytesRead < 3)
+                return null;
+        
+            // Parse PES header
+            long presentationTimestamp = -1;
+            long decodingTimestamp = -1;
+            int dataOffset = 0;
+            int subStreamId = 0;
+        
+            // Check for MPEG-2 PES header
+            if ((pesData[0] & 0xC0) == 0x80)
+            {
+                // MPEG-2 PES
+                int ptsFlag = (pesData[1] >> 7) & 1;
+                int dtsFlag = (pesData[1] >> 6) & 1;
+                int headerDataLength = pesData[2];
+                dataOffset = 3 + headerDataLength;
             
-            if (dtsFlag != 0 && headerDataLength >= 10)
-            {
-                decodingTimestamp = ExtractTimestamp(pesData.AsSpan(8, 5));
-            }
-        }
-        else
-        {
-            // MPEG-1 PES - skip stuffing bytes
-            while (dataOffset < pesData.Length && pesData[dataOffset] == 0xFF)
-            {
-                dataOffset++;
-            }
-            
-            if (dataOffset < pesData.Length)
-            {
-                byte marker = pesData[dataOffset];
-                
-                if ((marker & 0xC0) == 0x40)
+                if (ptsFlag != 0 && headerDataLength >= 5)
                 {
-                    // STD buffer size
-                    dataOffset += 2;
+                    presentationTimestamp = ExtractTimestamp(pesData.Slice(3, 5));
                 }
-                
+            
+                if (dtsFlag != 0 && headerDataLength >= 10)
+                {
+                    decodingTimestamp = ExtractTimestamp(pesData.Slice(8, 5));
+                }
+            }
+            else
+            {
+                // MPEG-1 PES - skip stuffing bytes
+                while (dataOffset < pesData.Length && pesData[dataOffset] == 0xFF)
+                {
+                    dataOffset++;
+                }
+            
                 if (dataOffset < pesData.Length)
                 {
-                    marker = pesData[dataOffset];
+                    byte marker = pesData[dataOffset];
+                
+                    if ((marker & 0xC0) == 0x40)
+                    {
+                        // STD buffer size
+                        dataOffset += 2;
+                    }
+                
+                    if (dataOffset < pesData.Length)
+                    {
+                        marker = pesData[dataOffset];
                     
-                    if ((marker & 0xF0) == 0x20)
-                    {
-                        // PTS only
-                        if (dataOffset + 5 <= pesData.Length)
+                        if ((marker & 0xF0) == 0x20)
                         {
-                            presentationTimestamp = ExtractTimestamp(pesData.AsSpan(dataOffset, 5));
-                            dataOffset += 5;
+                            // PTS only
+                            if (dataOffset + 5 <= pesData.Length)
+                            {
+                                presentationTimestamp = ExtractTimestamp(pesData.Slice(dataOffset, 5));
+                                dataOffset += 5;
+                            }
                         }
-                    }
-                    else if ((marker & 0xF0) == 0x30)
-                    {
-                        // PTS and DTS
-                        if (dataOffset + 10 <= pesData.Length)
+                        else if ((marker & 0xF0) == 0x30)
                         {
-                            presentationTimestamp = ExtractTimestamp(pesData.AsSpan(dataOffset, 5));
-                            decodingTimestamp = ExtractTimestamp(pesData.AsSpan(dataOffset + 5, 5));
-                            dataOffset += 10;
+                            // PTS and DTS
+                            if (dataOffset + 10 <= pesData.Length)
+                            {
+                                presentationTimestamp = ExtractTimestamp(pesData.Slice(dataOffset, 5));
+                                decodingTimestamp = ExtractTimestamp(pesData.Slice(dataOffset + 5, 5));
+                                dataOffset += 10;
+                            }
                         }
-                    }
-                    else if (marker == 0x0F)
-                    {
-                        // No timestamps
-                        dataOffset++;
+                        else if (marker == 0x0F)
+                        {
+                            // No timestamps
+                            dataOffset++;
+                        }
                     }
                 }
             }
-        }
         
-        // Handle private stream 1 (DVD audio/subtitle)
-        if (streamId == 0xBD && dataOffset < pesData.Length)
-        {
-            subStreamId = pesData[dataOffset];
-            dataOffset++;
+            // Handle private stream 1 (DVD audio/subtitle)
+            if (streamId == 0xBD && dataOffset < pesData.Length)
+            {
+                subStreamId = pesData[dataOffset];
+                dataOffset++;
             
-            // Handle different substream types
-            if (subStreamId >= Ac3SubstreamBase && subStreamId <= 0x87)
-            {
-                // AC-3: skip 3 bytes (frame count, first access unit offset)
-                dataOffset += 3;
+                // Handle different substream types
+                if (subStreamId >= Ac3SubstreamBase && subStreamId <= 0x87)
+                {
+                    // AC-3: skip 3 bytes (frame count, first access unit offset)
+                    dataOffset += 3;
+                }
+                else if (subStreamId >= DtsSubstreamBase && subStreamId <= 0x8F)
+                {
+                    // DTS: skip 3 bytes
+                    dataOffset += 3;
+                }
+                else if (subStreamId >= LpcmSubstreamBase && subStreamId <= 0xAF)
+                {
+                    // LPCM: skip 6 bytes (audio header)
+                    dataOffset += 6;
+                }
             }
-            else if (subStreamId >= DtsSubstreamBase && subStreamId <= 0x8F)
+        
+            // Create or update track
+            int trackId = (streamId == 0xBD) ? (0xBD00 | subStreamId) : streamId;
+        
+            if (!tracks.TryGetValue(trackId, out var track))
             {
-                // DTS: skip 3 bytes
-                dataOffset += 3;
+                track = CreateTrack(streamId, subStreamId);
+                tracks[trackId] = track;
             }
-            else if (subStreamId >= LpcmSubstreamBase && subStreamId <= 0xAF)
+        
+            // Update track timestamps
+            if (presentationTimestamp >= 0)
             {
-                // LPCM: skip 6 bytes (audio header)
-                dataOffset += 6;
+                if (track.FirstPresentationTimestamp < 0)
+                    track.FirstPresentationTimestamp = presentationTimestamp;
+                track.LastPresentationTimestamp = presentationTimestamp;
             }
-        }
         
-        // Create or update track
-        int trackId = (streamId == 0xBD) ? (0xBD00 | subStreamId) : streamId;
+            // The header, with no payload: the track scan and the seek's timestamp probe both want
+            // what the PES header says and not the bytes behind it, which is the split
+            // mpegps_read_pes_header makes. This used to return null, so a caller could not tell
+            // "no packet" from "a packet whose data you asked me not to keep" - and the seek's
+            // probe read the first "no packet" as "no timestamp anywhere in this file" and gave up.
+            if (discardData)
+            {
+                return new MpegPsPacket
+                {
+                    TrackId = trackId,
+                    StreamId = streamId,
+                    SubStreamId = subStreamId,
+                    PresentationTimestamp = presentationTimestamp,
+                    DecodingTimestamp = decodingTimestamp,
+                    Data = [],
+                };
+            }
+
+            // Extract payload
+            if (dataOffset >= pesData.Length)
+                return null;
         
-        if (!tracks.TryGetValue(trackId, out var track))
-        {
-            track = CreateTrack(streamId, subStreamId);
-            tracks[trackId] = track;
-        }
+            int payloadLength = pesData.Length - dataOffset;
+            byte[] payload = new byte[payloadLength];
+            pesData.Slice(dataOffset, payloadLength).CopyTo(payload);
         
-        // Update track timestamps
-        if (presentationTimestamp >= 0)
-        {
-            if (track.FirstPresentationTimestamp < 0)
-                track.FirstPresentationTimestamp = presentationTimestamp;
-            track.LastPresentationTimestamp = presentationTimestamp;
-        }
-        
-        // The header, with no payload: the track scan and the seek's timestamp probe both want
-        // what the PES header says and not the bytes behind it, which is the split
-        // mpegps_read_pes_header makes. This used to return null, so a caller could not tell
-        // "no packet" from "a packet whose data you asked me not to keep" - and the seek's
-        // probe read the first "no packet" as "no timestamp anywhere in this file" and gave up.
-        if (discardData)
-        {
             return new MpegPsPacket
             {
                 TrackId = trackId,
@@ -893,27 +931,13 @@ public sealed class MpegPsDemuxer : IDisposable
                 SubStreamId = subStreamId,
                 PresentationTimestamp = presentationTimestamp,
                 DecodingTimestamp = decodingTimestamp,
-                Data = [],
+                Data = payload
             };
         }
-
-        // Extract payload
-        if (dataOffset >= pesData.Length)
-            return null;
-        
-        int payloadLength = pesData.Length - dataOffset;
-        byte[] payload = new byte[payloadLength];
-        Array.Copy(pesData, dataOffset, payload, 0, payloadLength);
-        
-        return new MpegPsPacket
+        finally
         {
-            TrackId = trackId,
-            StreamId = streamId,
-            SubStreamId = subStreamId,
-            PresentationTimestamp = presentationTimestamp,
-            DecodingTimestamp = decodingTimestamp,
-            Data = payload
-        };
+            ArrayPool<byte>.Shared.Return(rentedPes);
+        }
     }
     
     private static long ExtractTimestamp(ReadOnlySpan<byte> data)

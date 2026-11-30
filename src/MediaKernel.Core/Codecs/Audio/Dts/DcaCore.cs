@@ -1310,7 +1310,7 @@ internal sealed class DcaCore
     /// an XXCH header of a dozen bytes or so, while a table would be 512 bytes of cache for a
     /// loop that touches it eleven times.
     /// </remarks>
-    private static int Crc16Ccitt(byte[] data, int at, int length)
+    internal static int Crc16Ccitt(byte[] data, int at, int length)
     {
         int crc = 0xFFFF;
         for (int i = 0; i < length; i++)

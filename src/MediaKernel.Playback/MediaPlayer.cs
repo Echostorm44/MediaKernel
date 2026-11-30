@@ -201,6 +201,21 @@ public sealed class MediaPlayer : IDisposable
     /// <inheritdoc cref="VideoWidth"/>
     public int SampleRate { get; private set; }
 
+    /// <summary>
+    /// The format the device was actually opened with, which may differ from the file's.
+    /// </summary>
+    /// <remarks>
+    /// Reported because the difference is otherwise invisible and matters: <see cref="SampleRate"/>
+    /// and <see cref="Channels"/> describe the decoded audio, and when a sink states a preference
+    /// the samples it receives have been resampled and rematrixed to this instead. Null until the
+    /// first frame opens the device.
+    /// </remarks>
+    public AudioFormat? OutputFormat { get; private set; }
+
+    /// <summary>Whether a conversion chain sits between the decoder and the device.</summary>
+    public bool OutputConverted =>
+        OutputFormat is { } f && (f.SampleRate != SampleRate || f.ChannelCount != Channels);
+
     /// <inheritdoc cref="VideoWidth"/>
     public int Channels { get; private set; }
 
@@ -265,6 +280,29 @@ public sealed class MediaPlayer : IDisposable
 
     /// <summary>The decode fault that stopped playback, if one did.</summary>
     public Exception? Fault => fault;
+
+    /// <summary>
+    /// Whether volume levelling is actually being applied to this file's audio.
+    /// </summary>
+    /// <remarks>
+    /// Not the same as having asked for it. Levelling needs figures, and a file with no
+    /// ReplayGain tags gives none — so a caller that set a mode and supplied an empty
+    /// <see cref="MediaPlayerOptions.ReplayGain"/> gets no gain, and this is how it finds out
+    /// rather than assuming. A levelling feature that silently does nothing is the complaint it
+    /// was meant to answer.
+    /// </remarks>
+    public bool ReplayGainApplied { get; private set; }
+
+    /// <summary>
+    /// The gain levelling is applying, in dB, including the preamp and any reduction peak
+    /// protection imposed. Zero when none is applied.
+    /// </summary>
+    /// <remarks>
+    /// The APPLIED figure, not the requested one: peak protection can hold the gain back from
+    /// what the tag asked for, and a caller showing a listener "+6 dB" while applying +2 dB is
+    /// reporting its intent rather than what happened.
+    /// </remarks>
+    public float ReplayGainGainDb { get; private set; }
 
     /// <summary>Playback volume, 0 to 1, applied to the device as it changes.</summary>
     public float Volume
@@ -400,7 +438,7 @@ public sealed class MediaPlayer : IDisposable
             return (supplied, false);
 
         if (OperatingSystem.IsWindows())
-            return (new Core.Audio.Wasapi.WasapiAudioOutput(), true);
+            return (new Core.Audio.Wasapi.WasapiAudioOutput(options.ExclusiveAudio), true);
 
         return (null, false);
     }
@@ -1027,6 +1065,29 @@ public sealed class MediaPlayer : IDisposable
             bool initialized = false;
             long writtenSamples = 0;
 
+            // Built on the first frame, once the decoded format is known and the sink has said
+            // what it wants. Null means the two agreed and nothing is converted.
+            AudioOutputChain? chain = null;
+            float[]? chainBuffer = null;
+
+            // Volume levelling, when the caller supplied the file's figures. Built once here
+            // rather than per frame: the normalizer carries the smoothing state that stops a
+            // gain change from stepping the waveform.
+            ReplayGainNormalizer? normalizer = null;
+            if (player.options.ReplayGain is { } replayGain &&
+                player.options.ReplayGainMode != ReplayGainMode.None)
+            {
+                normalizer = new ReplayGainNormalizer
+                {
+                    Mode = player.options.ReplayGainMode,
+                    PreampGainDb = player.options.ReplayGainPreampDb,
+                    EnablePeakProtection = player.options.ReplayGainPeakProtection
+                };
+                normalizer.SetReplayGainInfo(replayGain);
+                player.ReplayGainApplied = normalizer.HasReplayGainData;
+                player.ReplayGainGainDb = normalizer.EffectiveGainDb;
+            }
+
             while (!ct.IsCancellationRequested)
             {
                 if (player.paused)
@@ -1056,12 +1117,42 @@ public sealed class MediaPlayer : IDisposable
 
                     if (!initialized && frame.SampleCount > 0)
                     {
-                        var format = new AudioFormat(frame.SampleRate, frame.Channels,
-                                                     AudioSampleFormat.Float32);
-                        initialized = output.Initialize(format);
+                        var decoded = new AudioFormat(frame.SampleRate, frame.Channels,
+                                                      AudioSampleFormat.Float32,
+                                                      (AudioChannelLayout)frame.Channels);
+
+                        // A sink that states a preference gets it, with a conversion chain in
+                        // front. One that states none is opened with the decoded format, exactly
+                        // as before. This is not an optimisation: exclusive-mode WASAPI has no
+                        // internal converter, so a 44.1 kHz file on a device opened at 48 kHz is
+                        // silent rather than wrong, and nothing in the old path could tell.
+                        var preferred = output.PreferredFormat;
+                        var opening = preferred ?? decoded;
+
+                        initialized = output.Initialize(opening);
+
+                        // If the preferred format is refused, fall back to the decoded one rather
+                        // than giving up: a stated preference is a preference, not a requirement,
+                        // and a silent player is the worse failure.
+                        if (!initialized && preferred is not null)
+                        {
+                            opening = decoded;
+                            initialized = output.Initialize(decoded);
+                        }
 
                         if (initialized)
                         {
+                            if (opening.SampleRate != decoded.SampleRate
+                                || opening.ChannelCount != decoded.ChannelCount)
+                            {
+                                // The buffer is sized where a frame's length is known rather than
+                                // guessed here, and reused after that: a per-frame allocation in
+                                // the audio path is a defect in this project, not an
+                                // inefficiency.
+                                chain = new AudioOutputChain(decoded, opening);
+                            }
+
+                            player.OutputFormat = opening;
                             output.Volume = player.Volume;
                             output.Start();
                         }
@@ -1074,17 +1165,81 @@ public sealed class MediaPlayer : IDisposable
                     // what has been handed over: the samples already in the device's buffer play
                     // before this frame does, so the sound being heard now is this frame's
                     // timestamp minus everything queued ahead of it.
+                    // writtenSamples counts frames that reached the SINK, so the rate it is
+                    // divided by has to be the sink's too. With a chain in place those differ,
+                    // and using the decoded rate would skew the clock by the whole rate ratio —
+                    // 8.8% between 44.1 and 48 kHz, which is lip-sync drift rather than a
+                    // rounding error.
+                    int sinkRate = chain?.DestinationFormat.SampleRate ?? frame.SampleRate;
                     player.clock.SetReference(
-                        frame.Pts - BufferedTicks(output, writtenSamples, frame.SampleRate));
+                        frame.Pts - BufferedTicks(output, writtenSamples, sinkRate));
 
-                    writtenSamples += frame.SampleCount;
-                    Write(output, ref frame, ct);
+                    // The first stage of the output chain: levelling is applied to the decoded
+                    // samples before they reach the sink, in place. It has to be here rather than
+                    // on the device's volume control, because the device's gain is the listener's
+                    // volume slider and the two are different things — a listener turning the
+                    // volume down must not undo the levelling, or change it.
+                    normalizer?.Process(frame.Samples.Span);
+
+                    if (chain is null)
+                    {
+                        writtenSamples += frame.SampleCount;
+                        Write(output, ref frame, ct);
+                    }
+                    else
+                    {
+                        // The second stage: rematrix and resample into what the device was
+                        // actually opened with. writtenSamples counts what reached the SINK, not
+                        // what was decoded, because it is what BufferedTicks turns into a clock
+                        // reference — counting decoded samples would put the clock out by the
+                        // rate ratio.
+                        // SampleCount is per channel, so it IS the frame count — the existing
+                        // Write relies on that too, in `(SampleCount - remaining) * Channels`.
+                        // Dividing by Channels here would have fed the chain a sixth of a 5.1
+                        // frame and played it at a sixth of the length.
+                        int sourceFrames = frame.SampleCount;
+                        if (sourceFrames > 0)
+                        {
+                            int needed = ChainCapacityFor(sourceFrames, chain);
+                            if (chainBuffer is null || chainBuffer.Length < needed)
+                                chainBuffer = new float[needed];
+
+                            int producedFrames = chain.Process(frame.Samples.Span, sourceFrames,
+                                                               chainBuffer);
+                            if (producedFrames > 0)
+                            {
+                                writtenSamples += producedFrames;
+                                WriteConverted(output, chainBuffer, producedFrames,
+                                               chain.DestinationFormat, frame.Pts, ct);
+                            }
+                        }
+                    }
                 }
                 finally
                 {
                     frame.Dispose();
                 }
             }
+
+            // The resampler holds (filter_length-1)/2 samples of context, so without this the
+            // stream ends short by the filter's delay — 16 samples at 44.1 into 8 kHz, 69 at
+            // 44.1 into 192 kHz. Short enough to be taken for rounding and long enough to hear
+            // as a click where one track meets the next.
+            if (chain is not null && initialized)
+            {
+                int needed = ChainCapacityFor(0, chain);
+                if (chainBuffer is null || chainBuffer.Length < needed)
+                    chainBuffer = new float[needed];
+
+                int tail = chain.Flush(chainBuffer);
+                if (tail > 0)
+                {
+                    writtenSamples += tail;
+                    WriteConverted(output, chainBuffer, tail, chain.DestinationFormat, 0, ct);
+                }
+            }
+
+            chain?.Dispose();
         }
 
         /// <summary>
@@ -1106,6 +1261,55 @@ public sealed class MediaPlayer : IDisposable
             long buffered = Math.Clamp(writtenSamples - playedSamples, 0, sampleRate / 4);
 
             return buffered * TimeSpan.TicksPerSecond / sampleRate;
+        }
+
+        /// <summary>
+        /// How many interleaved floats the chain can produce from <paramref name="sourceFrames"/>.
+        /// </summary>
+        /// <remarks>
+        /// Generous on purpose, and it has to cover more than the rate ratio: the resampler
+        /// releases its buffered tail on a later call than the one that fed it, so a block can
+        /// come back longer than the ratio alone predicts. Sized once and reused — a per-frame
+        /// allocation in the audio path is a defect here, not an inefficiency.
+        /// </remarks>
+        private static int ChainCapacityFor(int sourceFrames, AudioOutputChain chain)
+        {
+            long frames = (long)sourceFrames * chain.DestinationFormat.SampleRate
+                        / Math.Max(1, chain.SourceFormat.SampleRate) + 4096;
+            return (int)Math.Min(int.MaxValue, frames * chain.DestinationFormat.ChannelCount);
+        }
+
+        /// <summary>
+        /// Hands the chain's output to the sink, draining partial writes.
+        /// </summary>
+        /// <remarks>
+        /// Separate from <see cref="Write(IAudioOutput, ref AudioFrame, CancellationToken)"/>
+        /// because the samples are no longer in a frame: the format is the device's, not the
+        /// file's, and the timestamp is the frame the block came from. Re-offering what the sink
+        /// only partly accepted is the same rule the gapless queue follows — dropping the
+        /// remainder would leave a gap at every full buffer.
+        /// </remarks>
+        private static unsafe void WriteConverted(IAudioOutput output, float[] interleaved,
+                                                  int frames, AudioFormat format, long pts,
+                                                  CancellationToken ct)
+        {
+            fixed (float* samples = interleaved)
+            {
+                int remaining = frames;
+
+                while (remaining > 0 && !ct.IsCancellationRequested)
+                {
+                    int offset = (frames - remaining) * format.ChannelCount;
+                    var buffer = new MediaKernel.Core.Audio.AudioBuffer(
+                        (nint)(samples + offset), remaining, pts, format);
+
+                    int written = output.Write(in buffer);
+                    remaining -= written;
+
+                    if (remaining > 0)
+                        Thread.Sleep(5);
+                }
+            }
         }
 
         private static unsafe void Write(IAudioOutput output, ref AudioFrame frame,

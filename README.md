@@ -19,6 +19,9 @@ exact version, or wait.
 
 ## Licence
 
-**LGPL-2.1-or-later.** MediaKernel is a translation of FFmpeg's C, FFmpeg is
-LGPL-2.1-or-later, and a translation is a derivative work — so this is inherited rather than
-chosen, and it is the right outcome. See [NOTICE](NOTICE) for whose work this is built on.
+**GPL-3.0-or-later.** MediaKernel is a translation of FFmpeg's C, and a translation is a
+derivative work, so the licence is inherited rather than chosen. FFmpeg's LGPL-2.1-or-later
+permits it; Apache-2.0 in SharpImage, which does every image operation here, requires version 3
+rather than 2 of the GPL; and the x265 translation inside SharpImage makes the whole GPL rather
+than LGPL. **An application that links MediaKernel is covered by the GPL too.**
+See [NOTICE](NOTICE) for the full reasoning and for whose work this is built on.

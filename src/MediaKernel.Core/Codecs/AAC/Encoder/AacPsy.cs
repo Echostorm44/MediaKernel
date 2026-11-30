@@ -39,6 +39,17 @@ internal struct AacPsyCoeffs
 /// <summary><c>AacPsyChannel</c>: one channel's running state.</summary>
 internal sealed class AacPsyChannel
 {
+    /// <summary>
+    /// <c>FFPsyChannel.psy_bands[PSY_MAX_BANDS]</c>: what the model publishes to the coder -
+    /// each band's threshold, energy, spread and bit estimate.
+    /// </summary>
+    /// <remarks>
+    /// This is the generic half's per-channel output, where <see cref="Band"/> below is the 3GPP
+    /// model's own working state. They are different arrays holding different types in the C
+    /// too, and the distinction matters: the quantiser searches read these, never those.
+    /// </remarks>
+    public readonly AacPsyBand[] PsyBands = new AacPsyBand[PsyModel.MaxBands];
+
     /// <summary><c>band[128]</c>.</summary>
     public readonly AacPsyBandState[] Band = new AacPsyBandState[128];
 
@@ -352,8 +363,19 @@ internal sealed class AacPsy
             }
         }
 
-        Ch = new AacPsyChannel[channels];
-        for (int i = 0; i < channels; i++) Ch[i] = new AacPsyChannel();
+        // TWICE THE CHANNEL COUNT, which is what the C allocates and not an overestimate:
+        // ff_psy_init does av_calloc(nb_channels, 2 * sizeof(ch[0])) "with virtual channels for
+        // coupling", and a group then fills ch[j] for j < num_ch * 2 - so a stereo CPE group
+        // reaches ch[3]. Allocating one per real channel is exactly half of what the group
+        // builder indexes. Nothing read past the end before this, only because nothing had
+        // built the groups yet; PsyModel.Init is what does, and it would have overrun on its
+        // first stereo frame.
+        //
+        // The allocation sits here rather than in PsyModel.Init because this class is the merge
+        // of FFPsyContext and the 3GPP model's private data - see PsyModel's own remarks - and
+        // psy_3gpp_init is the half of that pair which owns per-channel state.
+        Ch = new AacPsyChannel[channels * 2];
+        for (int i = 0; i < channels * 2; i++) Ch[i] = new AacPsyChannel();
         Entropy = new float[channels];
 
         LameWindowInit(channels, (int)bitRate, constantQuality, globalQuality);
@@ -650,6 +672,54 @@ internal sealed class AacPsy
     /// <summary>Per-channel perceptual entropy, published to the coder.</summary>
     public float[] Entropy = [];
 
+    // ── the generic FFPsyContext half, which PsyModel.Init fills ─────────────
+    //
+    // These are psymodel.c's fields rather than aacpsy.c's. They live on this class because it
+    // is the merge of FFPsyContext and the 3GPP model's private data, which the C keeps apart
+    // only so that a second model could exist - and none does. See PsyModel's remarks.
+
+    /// <summary><c>group</c>: the channel groups, one per element the layout declares.</summary>
+    public AacPsyChannelGroup[] Group = [];
+
+    /// <summary><c>num_groups</c>.</summary>
+    public int NumGroups;
+
+    /// <summary>
+    /// <c>bands</c>: scalefactor band sizes per frame size - [0] the long block's, [1] the
+    /// short block's. The C stores pointers into static tables and frees the array of pointers,
+    /// never the tables; here the rows are the tables.
+    /// </summary>
+    public byte[][] Bands = [];
+
+    /// <summary><c>num_bands</c>: how many bands each of those rows has.</summary>
+    public int[] NumBandsPerLen = [];
+
+    /// <summary>
+    /// <c>cutoff</c>: the analysis lowpass in Hz, as the caller asked for it. Zero means the
+    /// model derives one from the bitrate, which is what <c>AAC_CUTOFF</c> does in the C.
+    /// </summary>
+    /// <remarks>
+    /// <b>This is not the bandwidth the analysis uses.</b> It starts at zero for every caller
+    /// who does not ask for an explicit cutoff, and it is <b>twoloop</b> that later writes the
+    /// bandwidth it derived into it. Everything that reads it must fall back to
+    /// <see cref="FallbackCutoff"/> while it is zero - see <see cref="AnalyzeChannel"/>.
+    /// </remarks>
+    public int Cutoff;
+
+    /// <summary>
+    /// <c>AAC_CUTOFF(avctx)</c>: the bandwidth to analyse at until <see cref="Cutoff"/> holds
+    /// one.
+    /// </summary>
+    /// <remarks>
+    /// A pure function of the stream - the QSCALE flag, the sample rate, the bit rate and the
+    /// channel count - so it is computed once at init rather than per frame. The C writes it
+    /// out at both of its use sites as <c>ctx->cutoff ? ctx->cutoff : AAC_CUTOFF(ctx->avctx)</c>
+    /// (<c>psy_3gpp_init</c> and <c>psy_3gpp_analyze</c>), and the two must agree: using the
+    /// derived value at init and a raw zero at analyze is exactly the bug this field exists to
+    /// prevent.
+    /// </remarks>
+    public int FallbackCutoff;
+
     /// <summary>
     /// <c>calc_bit_demand</c>: how many bits this frame gets, from the reservoir's level and
     /// the perceptual entropy. 5.6.1.2.
@@ -831,7 +901,20 @@ internal sealed class AacPsy
         ReadOnlySpan<byte> bandSizes = isShort ? bandSizesShort : bandSizesLong;
         Span<AacPsyCoeffs> coeffs = PsyCoef.AsSpan(isShort ? 64 : 0, 64);
         float avoidHoleThr = isShort ? AhThrShort : AhThrLong;
-        int cutoff = bandwidth * 2048 / wi.NumWindows / sampleRate;
+        // THE FALLBACK IS APPLIED HERE, NOT AT INIT, because Cutoff is zero until twoloop
+        // writes it and the C re-evaluates the same conditional on every call:
+        //
+        //     const int bandwidth = ctx->cutoff ? ctx->cutoff : AAC_CUTOFF(ctx->avctx);
+        //
+        // Passing a raw zero through gives a cutoff index of zero, so "wstart < cutoff" is
+        // never true, NO BAND ACCUMULATES ANY ENERGY, and every threshold collapses to the
+        // absolute threshold of hearing. Under ABR that only spoils the first rate-control
+        // iteration - twoloop stores a bandwidth and the later iterations are correct - which
+        // sends lambda chasing a frame that measured nearly empty. Under a constant Q-scale
+        // there is only one iteration, so the empty frame is what gets emitted: a 4-byte
+        // packet of silence.
+        int effectiveBandwidth = bandwidth != 0 ? bandwidth : FallbackCutoff;
+        int cutoff = effectiveBandwidth * 2048 / wi.NumWindows / sampleRate;
 
         // Energies, initial thresholds and the values derived from them. 5.4.2.
         CalcThr3gpp(wi, numBands, pch, bandSizes, coefs, cutoff);

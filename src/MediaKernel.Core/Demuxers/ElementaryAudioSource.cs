@@ -63,6 +63,23 @@ public interface IElementaryAudioSource : IDisposable
     /// every frame header.
     /// </summary>
     byte[]? CodecPrivate => null;
+
+    /// <summary>
+    /// Samples per channel of encoder priming to discard at the start of the stream, which is
+    /// what makes the join between two tracks gapless. Zero when the format carries no such
+    /// statement, or when this file does not make it.
+    /// </summary>
+    /// <remarks>
+    /// This is the elementary-stream counterpart of an MP4 edit list: the container equivalent
+    /// reaches <see cref="DecodePipeline"/> through its own route, and both end up in the same
+    /// discard path. MP3 is the only elementary format here that states it - in the LAME
+    /// extension of its Xing tag - so every other source keeps the zero.
+    ///
+    /// Zero is also a legitimate padding, so a source that has the field but found it absent
+    /// must return zero rather than something sentinel; there is nothing for a caller to do
+    /// differently in the two cases.
+    /// </remarks>
+    long StartSkipSamples => 0;
 }
 
 internal sealed class MpegAudioSource(MpegAudioDemuxer demuxer) : IElementaryAudioSource
@@ -73,9 +90,26 @@ internal sealed class MpegAudioSource(MpegAudioDemuxer demuxer) : IElementaryAud
     public TimeSpan Duration => demuxer.Duration;
     public DemuxerPacket? ReadFrame() => demuxer.ReadFrame();
     public void Dispose() => demuxer.Dispose();
+
+    /// <summary>The LAME tag's encoder priming plus the MP3 decoder's own delay.</summary>
+    public long StartSkipSamples => demuxer.StartSkipSamples;
 }
 
 internal sealed class AdtsAudioSource(AacDemuxer demuxer) : IElementaryAudioSource
+{
+    public string CodecId => demuxer.Codec;
+    public int SampleRate => demuxer.SampleRate;
+    public int ChannelCount => demuxer.ChannelCount;
+    public TimeSpan Duration => demuxer.Duration;
+    public DemuxerPacket? ReadFrame() => demuxer.ReadFrame();
+    public void Dispose() => demuxer.Dispose();
+}
+
+/// <summary>
+/// A raw Shorten stream. The rate and channel count come from the header the demuxer parsed;
+/// the packets are slices of one continuous bitstream, so the decoder frames its own input.
+/// </summary>
+internal sealed class ShortenAudioSource(ShortenDemuxer demuxer) : IElementaryAudioSource
 {
     public string CodecId => demuxer.Codec;
     public int SampleRate => demuxer.SampleRate;
@@ -1190,6 +1224,323 @@ internal sealed class TtaAudioSource : IElementaryAudioSource
             ? duration * TimeSpan.TicksPerSecond / tta.SampleRate
             : 0;
 
+        return new DemuxerPacket(
+            0, ptsTicks, ptsTicks, durationTicks, true, buffer.AsMemory(0, size));
+    }
+
+    public void Dispose() { }
+}
+
+/// <summary>
+/// WavPack as an elementary audio source.
+/// </summary>
+/// <remarks>
+/// A WavPack packet is the run of blocks from the one flagged initial to the one flagged final,
+/// and it is handed over whole, headers included, because the decoder reads each block's header
+/// to find its metadata sub-blocks. There is no codec private data: every block states its own
+/// rate, width and channel count, which is why <see cref="CodecPrivate"/> is null rather than
+/// a header slice.
+/// </remarks>
+internal sealed class WavPackAudioSource : IElementaryAudioSource
+{
+    private readonly WvDec wv;
+
+    /// <summary>
+    /// Reused across packets. The demuxer grows this and never replaces it, so a
+    /// steady-state stream settles on one array. It allocated a fresh array per packet until
+    /// the allocation gate measured 20,964 bytes a read on the day the codec landed - and a
+    /// demuxer that allocates per packet drops frames exactly as readily as a decoder that
+    /// allocates per frame.
+    /// </summary>
+    private byte[] buffer = [];
+
+    public WavPackAudioSource(WvDec wv) => this.wv = wv;
+
+    public string CodecId => "wavpack";
+
+    public int SampleRate => wv.SampleRate;
+
+    public int ChannelCount => wv.ChannelCount;
+
+    public int BitsPerCodedSample => wv.BitsPerCodedSample;
+
+    /// <summary>
+    /// None. A WavPack block is self-describing, unlike TTA where the file header IS the
+    /// extradata.
+    /// </summary>
+    public byte[]? CodecPrivate => null;
+
+    public TimeSpan Duration => wv.SampleRate > 0 && wv.TotalSamples > 0
+        ? TimeSpan.FromSeconds(wv.TotalSamples / (double)wv.SampleRate)
+        : TimeSpan.Zero;
+
+    public DemuxerPacket? ReadFrame()
+    {
+        if (!wv.ReadPacket(ref buffer, out int size, out long pts, out int duration))
+            return null;
+
+        long ptsTicks = wv.SampleRate > 0
+            ? pts * TimeSpan.TicksPerSecond / wv.SampleRate
+            : 0;
+        long durationTicks = wv.SampleRate > 0
+            ? duration * TimeSpan.TicksPerSecond / wv.SampleRate
+            : 0;
+
+        // Every WavPack block is independently decodable - the parser clears the decorrelation
+        // and entropy state before reading each one - so every packet is a seek point.
+        return new DemuxerPacket(
+            0, ptsTicks, ptsTicks, durationTicks, true, buffer.AsMemory(0, size));
+    }
+
+    public void Dispose() { }
+}
+/// <summary>
+/// Monkey's Audio frames from <see cref="ApeDemuxer"/>.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The packet is handed over with the demuxer's eight-byte prefix still on the front - the block
+/// count and bit offset - because <c>ApeDec</c> reads them back off it, exactly as ffmpeg's
+/// decoder does. Stripping them here would look tidier and would feed the decoder a block count
+/// taken from the audio.
+/// </para>
+/// <para>
+/// <see cref="CodecPrivate"/> is the six-byte ALACSpecificConfig equivalent: version, compression
+/// level and format flags. Unlike WavPack, where every block is self-describing, APE cannot be
+/// decoded without it - the version alone selects between five different entropy coders and three
+/// predictors.
+/// </para>
+/// </remarks>
+internal sealed class ApeAudioSource : IElementaryAudioSource
+{
+    private readonly ApeDemuxer ape;
+
+    /// <summary>
+    /// Reused across packets, grown by the demuxer and never replaced, so a steady-state stream
+    /// settles on one array. An APE frame is large - 294,912 blocks at v3.95 and later - so a
+    /// fresh array per packet would be the worst kind of per-read allocation.
+    /// </summary>
+    private byte[] buffer = [];
+
+    public ApeAudioSource(ApeDemuxer ape) => this.ape = ape;
+
+    public string CodecId => "ape";
+
+    public int SampleRate => ape.SampleRate;
+
+    public int ChannelCount => ape.Channels;
+
+    public int BitsPerCodedSample => ape.BitsPerCodedSample;
+
+    /// <summary>Version, compression level and format flags. The decoder refuses without it.</summary>
+    public byte[]? CodecPrivate => ape.Extradata;
+
+    public TimeSpan Duration => ape.SampleRate > 0 && ape.Duration > 0
+        ? TimeSpan.FromSeconds(ape.Duration / (double)ape.SampleRate)
+        : TimeSpan.Zero;
+
+    public DemuxerPacket? ReadFrame()
+    {
+        if (!ape.ReadPacket(ref buffer, out int size, out long pts, out int duration))
+            return null;
+
+        long ptsTicks = ape.SampleRate > 0
+            ? pts * TimeSpan.TicksPerSecond / ape.SampleRate
+            : 0;
+        long durationTicks = ape.SampleRate > 0
+            ? duration * TimeSpan.TicksPerSecond / ape.SampleRate
+            : 0;
+
+        // Every APE frame restarts the range coder, the predictors and the filters, so each one
+        // is independently decodable and every packet is a keyframe.
+        return new DemuxerPacket(
+            0, ptsTicks, ptsTicks, durationTicks, true, buffer.AsMemory(0, size));
+    }
+
+    public void Dispose() { }
+}
+
+/// <summary>
+/// Musepack SV7 frames from <see cref="MpcDemuxer"/>.
+/// </summary>
+/// <remarks>
+/// <para>
+/// <see cref="CodecPrivate"/> is the sixteen bytes of extradata and is <b>not</b> optional: it
+/// carries the band count and the mid-side flag, and the decoder refuses without it. There is no
+/// in-band configuration to fall back on.
+/// </para>
+/// <para>
+/// Every packet is marked a keyframe, which is true of where the stream can be <i>started</i>
+/// from and not of what a packet decodes to on its own: SV7 scale factors are delta coded against
+/// the previous frame and the filterbank carries sixteen blocks of history, so the decoder
+/// discards thirty-two frames after a seek rather than emitting wrong ones. The seekability
+/// belongs here; the history belongs to the decoder.
+/// </para>
+/// </remarks>
+internal sealed class MpcAudioSource : IElementaryAudioSource
+{
+    private readonly MpcDemuxer mpc;
+
+    /// <summary>
+    /// Reused across packets and grown by the demuxer, never replaced, so a steady-state stream
+    /// settles on one array rather than allocating per read.
+    /// </summary>
+    private byte[] buffer = [];
+
+    public MpcAudioSource(MpcDemuxer mpc) => this.mpc = mpc;
+
+    public string CodecId => mpc.CodecId;
+
+    public int SampleRate => mpc.SampleRate;
+
+    public int ChannelCount => mpc.Channels;
+
+    public int BitsPerCodedSample => mpc.BitsPerCodedSample;
+
+    public byte[]? CodecPrivate => mpc.Extradata;
+
+    public TimeSpan Duration => mpc.SampleRate > 0 && mpc.Duration > 0
+        ? TimeSpan.FromSeconds(mpc.Duration / (double)mpc.SampleRate)
+        : TimeSpan.Zero;
+
+    public DemuxerPacket? ReadFrame()
+    {
+        if (!mpc.ReadPacket(ref buffer, out int size, out long pts, out int duration))
+            return null;
+
+        long ptsTicks = mpc.SampleRate > 0
+            ? pts * TimeSpan.TicksPerSecond / mpc.SampleRate
+            : 0;
+        long durationTicks = mpc.SampleRate > 0
+            ? duration * TimeSpan.TicksPerSecond / mpc.SampleRate
+            : 0;
+
+        return new DemuxerPacket(
+            0, ptsTicks, ptsTicks, durationTicks, true, buffer.AsMemory(0, size));
+    }
+
+    public void Dispose() { }
+}
+
+/// <summary>
+/// Musepack SV8 frames from <see cref="Mpc8Demuxer"/>.
+/// </summary>
+/// <remarks>
+/// <para>
+/// <see cref="CodecPrivate"/> is two bytes and is not optional: it carries the rate index, the
+/// band count, the channel count and how many frames a packet holds. Unlike SV7 it is read
+/// MSB-first without a byte swap.
+/// </para>
+/// <para>
+/// Each packet is a keyframe and here that is literally true, not an approximation of where the
+/// stream can be started: SV8 resets its coefficients and scale-factor flags on the first frame
+/// of every packet, which is what makes a packet boundary a valid seek point at all.
+/// </para>
+/// </remarks>
+internal sealed class Mpc8AudioSource : IElementaryAudioSource
+{
+    private readonly Mpc8Demuxer mpc8;
+
+    /// <summary>Reused across packets and grown by the demuxer, never replaced.</summary>
+    private byte[] buffer = [];
+
+    public Mpc8AudioSource(Mpc8Demuxer mpc8) => this.mpc8 = mpc8;
+
+    public string CodecId => mpc8.CodecId;
+
+    public int SampleRate => mpc8.SampleRate;
+
+    public int ChannelCount => mpc8.Channels;
+
+    public int BitsPerCodedSample => mpc8.BitsPerCodedSample;
+
+    public byte[]? CodecPrivate => mpc8.Extradata;
+
+    public TimeSpan Duration => mpc8.SampleRate > 0 && mpc8.Duration > 0
+        ? TimeSpan.FromSeconds(mpc8.Duration / (double)mpc8.SampleRate)
+        : TimeSpan.Zero;
+
+    public DemuxerPacket? ReadFrame()
+    {
+        if (!mpc8.ReadPacket(ref buffer, out int size, out long pts, out int duration))
+            return null;
+
+        long ptsTicks = mpc8.SampleRate > 0
+            ? pts * TimeSpan.TicksPerSecond / mpc8.SampleRate
+            : 0;
+        long durationTicks = mpc8.SampleRate > 0
+            ? duration * TimeSpan.TicksPerSecond / mpc8.SampleRate
+            : 0;
+
+        return new DemuxerPacket(
+            0, ptsTicks, ptsTicks, durationTicks, true, buffer.AsMemory(0, size));
+    }
+
+    public void Dispose() { }
+}
+
+/// <summary>
+/// DSD frames from <see cref="DsfDemuxer"/>.
+/// </summary>
+/// <remarks>
+/// <para>
+/// A DSD packet is undifferentiated bits - nothing in it states a rate, a channel count or a bit
+/// order - so all three come from the container and reach the decoder through
+/// <c>ConfigureAudio</c>. <see cref="CodecPrivate"/> is null because there genuinely is none:
+/// unlike APE, where the version selects between five entropy coders, DSD's only variable is the
+/// bit order, and the demuxer encodes that in the codec id it reports.
+/// </para>
+/// <para>
+/// The sample rate here is already the OUTPUT rate: the DSF header states a DSD bit rate and the
+/// demuxer divides it by eight, because one byte of the stream is eight 1-bit samples and the
+/// decoder's filter downsamples by exactly that factor as it converts.
+/// </para>
+/// </remarks>
+internal sealed class DsfAudioSource : IElementaryAudioSource
+{
+    private readonly DsfDemuxer dsf;
+
+    /// <summary>
+    /// Reused across packets, grown by the demuxer and never replaced. A DSD packet is one block
+    /// alignment - 8,192 bytes on the files here - and a 300-second DSD64 stream is 25,799 of
+    /// them, so a fresh array per packet would be 25,799 allocations for one track.
+    /// </summary>
+    private byte[] buffer = [];
+
+    public DsfAudioSource(DsfDemuxer dsf) => this.dsf = dsf;
+
+    /// <summary>Either <c>dsd_lsbf_planar</c> or <c>dsd_msbf_planar</c>, from the header.</summary>
+    public string CodecId => dsf.CodecId;
+
+    public int SampleRate => dsf.SampleRate;
+
+    public int ChannelCount => dsf.Channels;
+
+    /// <summary>Not meaningful: DSD is one bit per sample.</summary>
+    public int BitsPerCodedSample => 1;
+
+    /// <summary>None. The bit order is carried by the codec id instead.</summary>
+    public byte[]? CodecPrivate => null;
+
+    public TimeSpan Duration => dsf.SampleRate > 0 && dsf.Duration > 0
+        ? TimeSpan.FromSeconds(dsf.Duration / (double)dsf.SampleRate)
+        : TimeSpan.Zero;
+
+    public DemuxerPacket? ReadFrame()
+    {
+        if (!dsf.ReadPacket(ref buffer, out int size, out long pts, out int duration))
+            return null;
+
+        long ptsTicks = dsf.SampleRate > 0
+            ? pts * TimeSpan.TicksPerSecond / dsf.SampleRate
+            : 0;
+        long durationTicks = dsf.SampleRate > 0
+            ? duration * TimeSpan.TicksPerSecond / dsf.SampleRate
+            : 0;
+
+        // Every packet is independently decodable in the sense that matters for seeking - there
+        // is no entropy state - but the filter carries 96 taps of history, so a seek still wants
+        // a Flush. The decoder provides one.
         return new DemuxerPacket(
             0, ptsTicks, ptsTicks, durationTicks, true, buffer.AsMemory(0, size));
     }

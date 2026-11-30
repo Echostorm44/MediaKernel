@@ -20,6 +20,11 @@ public sealed class Mp4Demuxer : IDisposable
     private readonly List<MovieFragment> fragments = new();
     private int currentTrackFragmentIndex;
     private readonly ChapterList chapters = new();
+
+    /// <summary>
+    /// The track ids named by every `tref`/`chap` reference: the QuickTime chapter tracks.
+    /// </summary>
+    private readonly List<uint> chapterTrackIds = new();
     
     private long movieBoxPosition;
     private long mediaDataPosition;
@@ -37,11 +42,32 @@ public sealed class Mp4Demuxer : IDisposable
 
     private const int DefaultBufferSize = 64 * 1024;
 
-    public Mp4Demuxer(Stream stream)
+    /// <summary>
+    /// Opens an MP4/MOV stream, optionally for METADATA ONLY - no sample tables, no index.
+    /// </summary>
+    /// <param name="stream">The stream to read.</param>
+    /// <param name="metadataOnly">
+    /// When true, the sample tables (stsz, stco, co64, stts, ctts, stsc, stss) are skipped rather
+    /// than read, and no sample index is built. A duration comes from mvhd and mdhd and a codec
+    /// from stsd, so everything a library scan asks for survives; what does NOT survive is
+    /// reading packets, seeking, and QuickTime chapter tracks, whose chapters ARE their samples.
+    ///
+    /// WHAT THIS IS WORTH, measured. Scanning catfight-cvid-pal8-partial.mov allocated 48MB - for
+    /// a 393KB file, which looks like a file lying about its contents until you read its moov: it
+    /// is intact and declares 571 video samples and 420,105 PCM audio frames for a 38.1 second
+    /// movie, and only the mdat is truncated. The tables are honest and the index is the right
+    /// size for them. It is simply 48MB spent to learn a duration that was in the mvhd all along,
+    /// and at fifty thousand files a per-file cost is the whole cost.
+    /// </param>
+    public Mp4Demuxer(Stream stream, bool metadataOnly = false)
     {
         inputStream = stream ?? throw new ArgumentNullException(nameof(stream));
         readBuffer = ArrayPool<byte>.Shared.Rent(DefaultBufferSize);
+        this.metadataOnly = metadataOnly;
     }
+
+    /// <summary>Set at construction; see the constructor's remarks for what it costs and saves.</summary>
+    private readonly bool metadataOnly;
 
     /// <summary>Gets all discovered tracks after initialization.</summary>
     public IReadOnlyList<Mp4Track> Tracks => tracks;
@@ -171,11 +197,24 @@ public sealed class Mp4Demuxer : IDisposable
                 break;
         }
 
-        // Build sample indices for each track
-        foreach (var track in tracks)
+        // Build sample indices for each track - unless this is a metadata-only open, where the
+        // tables were skipped above and there is nothing to index. These three steps are where the
+        // allocation actually goes: BuildSampleIndex takes long[SampleCount], BuildPreEditIndex
+        // takes Mp4IndexEntry[SampleCount], and the edit list builds a List of the same order.
+        if (!metadataOnly)
         {
-            BuildSampleIndex(track);
-            MovFixIndex(track);
+            foreach (var track in tracks)
+            {
+                BuildSampleIndex(track);
+                MovFixIndex(track);
+            }
+
+            // AFTER the sample indices exist, because a QuickTime chapter track's chapters ARE its
+            // samples - one per chapter, with the timestamps and file offsets that only the sample
+            // tables know. ffmpeg runs mov_read_chapters at the end of mov_read_header for the same
+            // reason. It follows that a metadata-only open cannot report those chapters, which is
+            // why MediaScanner reads tags through MetadataReader and not through here.
+            MovReadChapters();
         }
 
         isInitialized = true;
@@ -594,7 +633,11 @@ public sealed class Mp4Demuxer : IDisposable
 
             if (child.BoxType == Mp4BoxType.ChapterList)
             {
-                ParseChapterList(child);
+                MovReadChpl(child);
+            }
+            else if (child.BoxType == Mp4BoxType.Highlights)
+            {
+                MovReadHmmt(child);
             }
             else
             {
@@ -603,102 +646,406 @@ public sealed class Mp4Demuxer : IDisposable
         }
     }
 
-    private void ParseChapterList(Mp4BoxHeader header)
+    /// <summary>
+    /// mov_read_chpl: the Nero chapter list.
+    /// </summary>
+    /// <remarks>
+    /// Translated from libavformat/mov.c, replacing a reconstruction that read the chapter count
+    /// as a four-byte field at a fixed offset. It is not: the count is ALWAYS A SINGLE BYTE, and
+    /// a non-zero version means four extra bytes are skipped BEFORE it. That single byte is why
+    /// this atom cannot express more than 255 chapters, and why a file with more than that needs
+    /// the QuickTime chapter track read instead - see <see cref="MovReadChapters"/>.
+    ///
+    /// The times are in 100-nanosecond units, which is a .NET tick exactly, so TimeSpan takes
+    /// them unconverted. There is no end time here at all: ffmpeg passes AV_NOPTS_VALUE, so a
+    /// file carrying only a chpl has chapter starts and no durations, in ffmpeg as much as here.
+    /// </remarks>
+    private void MovReadChpl(Mp4BoxHeader header)
     {
-        // Nero chapter list format:
-        // 1 byte version (usually 1)
-        // 3 bytes flags (usually 0)
-        // 1 byte reserved (0)
-        // 4 bytes chapter count (for version 1) or
-        // For older version: 1 byte chapter count
-        
-        if (header.DataSize < 6)
-        {
-            SkipBytes((long)header.DataSize);
-            return;
-        }
+        long size = (long)header.DataSize;
+        long endPosition = inputStream.Position + size;
 
-        long startPosition = inputStream.Position;
-        long endPosition = startPosition + (long)header.DataSize;
-        
-        Span<byte> headerBytes = stackalloc byte[9];
-        int headerRead = inputStream.Read(headerBytes);
-        if (headerRead < 5)
-            return;
-
-        byte version = headerBytes[0];
-        // Skip flags (3 bytes) and reserved (1 byte)
-        int chapterCount;
-        int dataOffset;
-
-        if (version >= 1 && headerRead >= 9)
-        {
-            // Version 1: 4-byte chapter count at offset 5
-            chapterCount = BinaryPrimitives.ReadInt32BigEndian(headerBytes.Slice(5, 4));
-            dataOffset = 9;
-        }
-        else
-        {
-            // Older format: 1-byte chapter count at offset 4
-            chapterCount = headerBytes[4];
-            dataOffset = 5;
-        }
-
-        if (chapterCount <= 0 || chapterCount > 256)
+        if ((size -= 5) < 0)
         {
             SkipBytes(endPosition - inputStream.Position);
             return;
         }
 
-        var chapterList = new List<Chapter>();
-        
-        // Read chapter entries
-        for (int i = 0; i < chapterCount && inputStream.Position < endPosition; i++)
+        Span<byte> head = stackalloc byte[8];
+        if (inputStream.Read(head.Slice(0, 4)) < 4)
+            return;
+
+        byte version = head[0];
+        // head[1..4] are the flags, read and unused, exactly as avio_rb24 does.
+
+        if (version != 0)
         {
-            // Each entry: 8 bytes timestamp (100ns units) + 1 byte name length + name
-            Span<byte> entryHeader = stackalloc byte[9];
-            if (inputStream.Read(entryHeader) < 9)
+            if (inputStream.Read(head.Slice(0, 4)) < 4)
+                return;
+        }
+
+        int chapterCount = inputStream.ReadByte();
+        if (chapterCount < 0)
+            return;
+
+        var chapterList = new List<Chapter>();
+
+        for (int i = 0; i < chapterCount; i++)
+        {
+            if (size < 9)
                 break;
 
-            // Timestamp is in 100-nanosecond units
-            long timestampTicks = BinaryPrimitives.ReadInt64BigEndian(entryHeader.Slice(0, 8));
-            int nameLength = entryHeader[8];
+            Span<byte> entry = stackalloc byte[9];
+            if (inputStream.Read(entry) < 9)
+                break;
+
+            long start = BinaryPrimitives.ReadInt64BigEndian(entry.Slice(0, 8));
+            int titleLength = entry[8];
+
+            if ((size -= 9 + titleLength) < 0)
+                break;
 
             string title = string.Empty;
-            if (nameLength > 0)
+            if (titleLength > 0)
             {
-                byte[] nameBuffer = new byte[nameLength];
-                int nameRead = inputStream.Read(nameBuffer, 0, nameLength);
-                if (nameRead == nameLength)
-                {
-                    title = System.Text.Encoding.UTF8.GetString(nameBuffer);
-                }
+                byte[] titleBytes = new byte[titleLength];
+                if (inputStream.Read(titleBytes, 0, titleLength) != titleLength)
+                    break;
+                title = System.Text.Encoding.UTF8.GetString(titleBytes);
             }
 
             chapterList.Add(new Chapter
             {
-                Id = (ulong)(i + 1),
-                StartTime = new TimeSpan(timestampTicks),
+                // The id is the index, as avpriv_new_chapter is called with - and it matters,
+                // because the QuickTime track's chapters are added with the same ids and
+                // OVERWRITE these, which is how ffmpeg ends up reporting the better of the two.
+                Id = (ulong)i,
+                StartTime = new TimeSpan(start),
                 Title = title,
-                IsEnabled = true
+                IsEnabled = true,
             });
         }
 
-        // Skip any remaining data
         long remaining = endPosition - inputStream.Position;
         if (remaining > 0)
             SkipBytes(remaining);
 
-        // Create edition with parsed chapters
         if (chapterList.Count > 0)
+            SetChapters(chapterList);
+    }
+
+    /// <summary>
+    /// mov_metadata_hmmt (mov.c:324): QuickTime's highlight moments, which are chapters.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A count followed by that many 32-bit times in MILLISECONDS - <c>av_make_q(1, 1000)</c> is
+    /// the time base ffmpeg records them with - and no titles and no ends at all. A file carrying
+    /// only these has chapter starts and nothing else, which <c>ComputeChaptersEnd</c> then fills
+    /// in exactly as it does for a chpl-only file.
+    /// </para>
+    /// <para>
+    /// Three details are the whole function. The length guard is <c>len &lt; 2</c>, which is
+    /// SHORTER THAN THE COUNT IT IS ABOUT TO READ - a four-byte field behind a two-byte check -
+    /// and is translated as it stands rather than corrected, because the bound that does the work
+    /// is the next one. That next one is <c>n_hmmt &gt; len / 4</c>, which rejects a count larger
+    /// than the atom could hold and is what stops a corrupt file asking for a billion chapters.
+    /// And the loop stops at end of file as well as at the count, then treats having reached it as
+    /// an error: a truncated list is not a short list.
+    /// </para>
+    /// <para>
+    /// This lives here rather than beside the other udta atoms in the tag reader because what it
+    /// produces is a chapter list, and the chapter list belongs to the demuxer. ffmpeg has the
+    /// same split for the same reason - the atom is dispatched from mov_read_udta_string's switch
+    /// but writes to the format's chapters, not its metadata.
+    /// </para>
+    /// </remarks>
+    private void MovReadHmmt(Mp4BoxHeader header)
+    {
+        long size = (long)header.DataSize;
+        long endPosition = inputStream.Position + size;
+
+        if (size < 2)
         {
-            chapters.AddEdition(new ChapterEdition
+            SkipBytes(endPosition - inputStream.Position);
+            return;
+        }
+
+        Span<byte> field = stackalloc byte[4];
+
+        if (inputStream.Read(field) < 4)
+            return;
+
+        long count = BinaryPrimitives.ReadUInt32BigEndian(field);
+
+        if (count > size / 4)
+        {
+            // AVERROR_INVALIDDATA: a count the atom cannot hold. Nothing is recorded, rather than
+            // the entries that happen to fit - a partial read of a structure whose length field is
+            // wrong is a guess.
+            SkipBytes(endPosition - inputStream.Position);
+            return;
+        }
+
+        var chapterList = new List<Chapter>();
+        bool truncated = false;
+
+        for (long i = 0; i < count; i++)
+        {
+            if (inputStream.Position >= inputStream.Length || inputStream.Read(field) < 4)
             {
-                Id = 1,
-                IsDefault = true,
-                Chapters = chapterList
+                truncated = true;
+                break;
+            }
+
+            uint momentTime = BinaryPrimitives.ReadUInt32BigEndian(field);
+
+            chapterList.Add(new Chapter
+            {
+                Id = (ulong)i,
+                StartTime = TimeSpan.FromMilliseconds(momentTime),
+                Title = string.Empty,
+                IsEnabled = true,
             });
         }
+
+        long remaining = endPosition - inputStream.Position;
+        if (remaining > 0)
+            SkipBytes(remaining);
+
+        // `if (avio_feof(pb)) return AVERROR_INVALIDDATA` - the chapters read so far are
+        // abandoned, not kept.
+        if (!truncated && chapterList.Count > 0)
+            SetChapters(chapterList);
+    }
+
+    /// <summary>
+    /// mov_read_chap: the track ids of the chapter tracks this track refers to.
+    /// </summary>
+    /// <remarks>
+    /// Inside a `tref` box, a `chap` entry is a list of four-byte track ids. Nothing read this
+    /// before, which is why a 300-chapter file read 255 chapters: the Nero list was all there was.
+    /// </remarks>
+    private void MovReadTref(Mp4BoxHeader header)
+    {
+        long endPosition = inputStream.Position + (long)header.DataSize;
+
+        while (inputStream.Position + 8 <= endPosition)
+        {
+            if (!TryReadBoxHeader(out var child))
+                break;
+
+            if (child.BoxType == Mp4BoxType.ChapterReference)
+            {
+                long count = (long)child.DataSize / 4;
+                for (long i = 0; i < count; i++)
+                {
+                    Span<byte> id = stackalloc byte[4];
+                    if (inputStream.Read(id) < 4)
+                        break;
+                    chapterTrackIds.Add(BinaryPrimitives.ReadUInt32BigEndian(id));
+                }
+
+                long leftover = (long)child.DataSize - count * 4;
+                if (leftover > 0)
+                    SkipBytes(leftover);
+            }
+            else
+            {
+                SkipBytes((long)child.DataSize);
+            }
+        }
+
+        long remaining = endPosition - inputStream.Position;
+        if (remaining > 0)
+            SkipBytes(remaining);
+    }
+
+    /// <summary>
+    /// mov_read_chapters: a QuickTime chapter track, whose chapters are its samples.
+    /// </summary>
+    /// <remarks>
+    /// One sample per chapter. The sample's decode time is the chapter's start, and the NEXT
+    /// sample's time is its end - the last one ending at the track's duration. The payload is a
+    /// two-byte length followed by the title, and the encoding is decided by a byte-order mark
+    /// rather than declared: UTF-16BE for 0xFEFF, UTF-16LE for 0xFFFE, and otherwise UTF-8, in
+    /// which case the two bytes already read are part of the text and are put back. ffmpeg's
+    /// comment notes that an `encd` atom could in principle declare something else and that in
+    /// practice only these occur.
+    ///
+    /// These chapters are stored under the same ids the Nero list uses, so they overwrite it
+    /// where both exist. That is ffmpeg's behaviour - avpriv_new_chapter updates an existing
+    /// chapter of the same id - and it is the reason ffprobe reports the QuickTime track's values
+    /// for a file carrying both. The two disagree in the wild, because editing one does not
+    /// update the other, and preferring the one without a 255-chapter ceiling is the right way
+    /// round.
+    /// </remarks>
+    private void MovReadChapters()
+    {
+        if (chapterTrackIds.Count == 0)
+            return;
+
+        long savedPosition = inputStream.Position;
+
+        try
+        {
+            foreach (uint chapterTrackId in chapterTrackIds)
+            {
+                Mp4Track? track = null;
+                foreach (Mp4Track candidate in tracks)
+                {
+                    if (candidate.TrackId == chapterTrackId)
+                    {
+                        track = candidate;
+                        break;
+                    }
+                }
+
+                // ffmpeg logs "Referenced QT chapter track not found" and carries on, rather than
+                // failing the file: a dangling reference is a damaged file, not an unreadable one.
+                if (track is null || track.SampleOffsets is null || track.Timescale == 0)
+                    continue;
+
+                List<long> times = SampleDecodeTimes(track);
+                if (times.Count == 0)
+                    continue;
+
+                var chapterList = new List<Chapter>();
+
+                for (int i = 0; i < times.Count && i < track.SampleOffsets.Length; i++)
+                {
+                    long sampleOffset = track.SampleOffsets[i];
+                    long sampleSize = track.SampleSizes is not null && i < track.SampleSizes.Length
+                        ? track.SampleSizes[i]
+                        : track.FixedSampleSize;
+
+                    if (sampleSize < 2 || sampleOffset < 0 || sampleOffset + sampleSize > inputStream.Length)
+                        continue;
+
+                    long end = i + 1 < times.Count ? times[i + 1] : (long)track.MediaDuration;
+
+                    // ffmpeg warns and drops the end rather than emitting a negative duration
+                    // when the declared track duration is shorter than the chapters.
+                    if (end < times[i])
+                        end = times[i];
+
+                    inputStream.Position = sampleOffset;
+
+                    byte[] sample = new byte[sampleSize];
+                    int read = 0;
+                    while (read < sampleSize)
+                    {
+                        int got = inputStream.Read(sample, read, (int)sampleSize - read);
+                        if (got <= 0) break;
+                        read += got;
+                    }
+                    if (read < sampleSize)
+                        continue;
+
+                    int length = BinaryPrimitives.ReadUInt16BigEndian(sample);
+                    if (length > sampleSize - 2)
+                        continue;
+
+                    string title = DecodeChapterTitle(sample.AsSpan(2), length);
+
+                    chapterList.Add(new Chapter
+                    {
+                        Id = (ulong)i,
+                        StartTime = TimeSpan.FromTicks(
+                            (long)(times[i] * (double)TimeSpan.TicksPerSecond / track.Timescale)),
+                        EndTime = TimeSpan.FromTicks(
+                            (long)(end * (double)TimeSpan.TicksPerSecond / track.Timescale)),
+                        Title = title,
+                        IsEnabled = true,
+                    });
+                }
+
+                if (chapterList.Count > 0)
+                    SetChapters(chapterList);
+            }
+        }
+        finally
+        {
+            inputStream.Position = savedPosition;
+        }
+    }
+
+    /// <summary>
+    /// The decode time of every sample, accumulated from the time-to-sample table.
+    /// </summary>
+    /// <remarks>
+    /// `stts` is run-length coded - a count and a delta per entry - so the times are a running
+    /// sum rather than a lookup. A chapter track's entries usually all differ, which is exactly
+    /// the case where a reader that assumed one entry per sample, or a constant delta, would place
+    /// every chapter after the first at the wrong time.
+    /// </remarks>
+    private static List<long> SampleDecodeTimes(Mp4Track track)
+    {
+        var times = new List<long>(track.SampleCount > 0 ? track.SampleCount : 16);
+
+        if (track.TimeToSampleEntries is null)
+            return times;
+
+        long time = 0;
+        foreach ((uint sampleCount, uint sampleDelta) in track.TimeToSampleEntries)
+        {
+            for (uint i = 0; i < sampleCount; i++)
+            {
+                times.Add(time);
+                time += sampleDelta;
+            }
+        }
+
+        return times;
+    }
+
+    /// <summary>
+    /// A chapter title from a QuickTime text sample: UTF-16 with a byte-order mark, or UTF-8.
+    /// </summary>
+    private static string DecodeChapterTitle(ReadOnlySpan<byte> text, int length)
+    {
+        if (length == 0)
+            return string.Empty;
+
+        if (length >= 2 && text.Length >= 2)
+        {
+            ushort mark = BinaryPrimitives.ReadUInt16BigEndian(text);
+
+            if (mark == 0xFEFF)
+                return System.Text.Encoding.BigEndianUnicode.GetString(
+                    text.Slice(2, Math.Min(length - 2, text.Length - 2)));
+
+            if (mark == 0xFFFE)
+                return System.Text.Encoding.Unicode.GetString(
+                    text.Slice(2, Math.Min(length - 2, text.Length - 2)));
+        }
+
+        // No mark, so the bytes are UTF-8 and the two already examined are part of the text.
+        return System.Text.Encoding.UTF8.GetString(text.Slice(0, Math.Min(length, text.Length)));
+    }
+
+    /// <summary>
+    /// Stores a chapter list, replacing any earlier one that came from a weaker source.
+    /// </summary>
+    /// <remarks>
+    /// Nero's list is parsed first, while walking `udta`, and the QuickTime track afterwards. The
+    /// later list wins when it has at least as many chapters, which reproduces what ffmpeg gets
+    /// from adding both under the same ids - and keeps the Nero list for a file that has only
+    /// that, rather than discarding chapters because a chapter track existed and was empty.
+    /// </remarks>
+    private void SetChapters(List<Chapter> chapterList)
+    {
+        if (chapters.HasChapters &&
+            chapters.Editions[0].Chapters.Count > chapterList.Count)
+            return;
+
+        chapters.Clear();
+        chapters.AddEdition(new ChapterEdition
+        {
+            Id = 1,
+            IsDefault = true,
+            Chapters = chapterList,
+        });
     }
 
     private Mp4Track? ParseTrack(Mp4BoxHeader header)
@@ -728,6 +1075,10 @@ public sealed class Mp4Demuxer : IDisposable
 
                 case Mp4BoxType.Edit:
                     ParseEdit(child, track);
+                    break;
+
+                case Mp4BoxType.TrackReference:
+                    MovReadTref(child);
                     break;
 
                 default:
@@ -918,6 +1269,21 @@ public sealed class Mp4Demuxer : IDisposable
                 break;
                 
             string boxName = Mp4BoxType.FourCCToString(child.BoxType);
+
+            // THE SAMPLE TABLES ARE SKIPPED WHOLE for a metadata-only open, in one place rather
+            // than six, so there is no chance of one parser being taught to skip and another not.
+            // stsd stays: it names the codec and the track type, which a scan does want.
+            if (metadataOnly && child.BoxType is Mp4BoxType.TimeToSample
+                                              or Mp4BoxType.CompositionOffset
+                                              or Mp4BoxType.SampleToChunk
+                                              or Mp4BoxType.SampleSize
+                                              or Mp4BoxType.ChunkOffset
+                                              or Mp4BoxType.ChunkOffset64
+                                              or Mp4BoxType.SyncSample)
+            {
+                SkipBytes((long)child.DataSize);
+                continue;
+            }
 
             switch (child.BoxType)
             {
@@ -2853,6 +3219,119 @@ public sealed class Mp4Track
     // Playback state
     public int CurrentSampleIndex { get; set; }
 
+    /// <summary>
+    /// <c>ff_mp4_read_dec_config_descr</c>'s first byte: the objectTypeIndication of the
+    /// DecoderConfigDescriptor inside an <c>esds</c> payload (version and flags, then the
+    /// ES_Descriptor), or -1 when the payload is not one.
+    /// </summary>
+    internal static int EsdsObjectType(byte[]? esds)
+    {
+        if (esds is null || esds.Length < 5)
+            return -1;
+        int pos = 4;
+        if (!SkipDescriptorHeader(esds, ref pos, 0x03) || pos + 3 > esds.Length)
+            return -1;
+        // ES_ID (2) and flags (1), then what the flags say follows: mp4_read_es_descr.
+        byte flags = esds[pos + 2];
+        pos += 3;
+        if ((flags & 0x80) != 0)
+            pos += 2;
+        if ((flags & 0x40) != 0)
+        {
+            if (pos >= esds.Length)
+                return -1;
+            pos += 1 + esds[pos];
+        }
+        if ((flags & 0x20) != 0)
+            pos += 2;
+        if (!SkipDescriptorHeader(esds, ref pos, 0x04) || pos >= esds.Length)
+            return -1;
+        return esds[pos];
+    }
+
+    /// <summary>
+    /// The AudioObjectType inside an <c>esds</c>'s AudioSpecificConfig, or -1.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>objectTypeIndication 0x40 does not say which MPEG-4 audio codec it is.</b> AAC, MPEG-4
+    /// ALS and mp3on4 all share it, and the distinction is the AudioObjectType in the
+    /// DecoderSpecificInfo that follows - which is what <c>ff_mp4_read_dec_config_descr</c> reads
+    /// before looking it up in <c>mp4_audio_types</c>.
+    /// </para>
+    /// <para>
+    /// Five bits, with 31 as an escape meaning "add 32 to the next six" - the same encoding
+    /// <c>ff_mpeg4audio_get_config</c> reads. Only the first field is needed here, so this reads
+    /// those bits rather than pulling in the whole AAC config parser.
+    /// </para>
+    /// </remarks>
+    internal static int EsdsAudioObjectType(byte[]? esds)
+    {
+        if (esds is null || esds.Length < 5)
+            return -1;
+
+        int pos = 4;
+
+        if (!SkipDescriptorHeader(esds, ref pos, 0x03) || pos + 3 > esds.Length)
+            return -1;
+
+        byte flags = esds[pos + 2];
+        pos += 3;
+
+        if ((flags & 0x80) != 0)
+            pos += 2;
+
+        if ((flags & 0x40) != 0)
+        {
+            if (pos >= esds.Length)
+                return -1;
+            pos += 1 + esds[pos];
+        }
+
+        if ((flags & 0x20) != 0)
+            pos += 2;
+
+        // DecoderConfigDescriptor: objectTypeIndication, streamType, bufferSize (3), max and
+        // average bitrate (4 each) - thirteen bytes before the DecoderSpecificInfo.
+        if (!SkipDescriptorHeader(esds, ref pos, 0x04))
+            return -1;
+
+        pos += 13;
+
+        if (!SkipDescriptorHeader(esds, ref pos, 0x05) || pos >= esds.Length)
+            return -1;
+
+        int objectType = esds[pos] >> 3;
+
+        if (objectType == 31)
+        {
+            if (pos + 1 >= esds.Length)
+                return -1;
+
+            // The escape: six more bits, straddling the byte boundary.
+            int extended = ((esds[pos] & 0x07) << 3) | (esds[pos + 1] >> 5);
+            objectType = 32 + extended;
+        }
+
+        return objectType;
+    }
+
+    // A descriptor's tag and its length in 7-bit groups (mp4_read_descr), leaving pos at its payload.
+    private static bool SkipDescriptorHeader(byte[] data, ref int pos, byte tag)
+    {
+        if (pos >= data.Length || data[pos] != tag)
+            return false;
+        pos++;
+        for (int i = 0; i < 4; i++)
+        {
+            if (pos >= data.Length)
+                return false;
+            if ((data[pos++] & 0x80) == 0)
+                return true;
+        }
+        return true;
+    }
+
     public string GetCodecName()
     {
         // 'raw ' is in BOTH of isom_tags.c's tables - AV_CODEC_ID_RAWVIDEO in
@@ -2886,7 +3365,39 @@ public sealed class Mp4Track
             Mp4BoxType.M100_601N or Mp4BoxType.M100_601P or Mp4BoxType.M100_dtnt
                 or Mp4BoxType.M100_dtNT or Mp4BoxType.M100_dtpa or Mp4BoxType.M100_dtPA
                 => "media100",
-            Mp4BoxType.Mp4a => "aac",
+            // mov_read_esds: the decoder config's objectTypeIndication names the codec, looked up in
+            // ff_mp4_obj_type, and only a type that table does not know leaves 'mp4a' as AAC. An
+            // MP3 in an .mp4 is an 'mp4a' entry of type 0x6B (or 0x69), and read as AAC it fails
+            // in the AAC decoder's header parse with object type 0.
+            Mp4BoxType.Mp4a => EsdsObjectType(CodecPrivate) switch
+            {
+                0x69 or 0x6B => "mp3",
+                0xA5 => "ac3",
+                0xA6 => "eac3",
+                0xA9 => "dts",
+                0xAD => "opus",
+                0xDD => "vorbis",
+                0xE1 => "qcelp",
+
+                // 0x40 is "MPEG-4 Audio" and is shared by AAC, MPEG-4 ALS and mp3on4, so the
+                // objectTypeIndication alone cannot name the codec: ffmpeg reads the
+                // AudioObjectType out of the DecoderSpecificInfo and looks it up in
+                // mp4_audio_types (isom.c), falling back to AAC. Without this an ALS file is
+                // called 'aac', which the container-naming sweep caught against ffprobe - and a
+                // track named something ffprobe does not name is a track that may find the wrong
+                // decoder or no decoder, with no sample test able to see it.
+                // ONLY ALS IS RESOLVED HERE, deliberately. ffmpeg's mp4_audio_types also maps
+                // AOT_PS and the three layer types to mp3on4, and translating that table whole
+                // was wrong: ffmpeg looks up the object type its ASC parser REPORTS, which for an
+                // explicit SBR or PS config is the resolved base type rather than the raw five
+                // bits. Mapping AOT_PS from the raw bits renamed fate-suite's sbr_i-ps_bic.mp4
+                // from 'aac' to 'mp3on4' and the naming sweep caught it against ffprobe at once.
+                //
+                // mp3on4 in an MP4 is the "old mp3on4 draft" per ffmpeg's own comment and there is
+                // no sample of it here, so resolving it would be a claim no test could check.
+                // ALS has a sample (luckynight-als.mp4) and is verified against ffprobe.
+                _ => EsdsAudioObjectType(CodecPrivate) == 36 ? "mp4als" : "aac",
+            },
             Mp4BoxType.Ac3 => "ac3",
             Mp4BoxType.Ec3 => "eac3",
             Mp4BoxType.Opus => "opus",

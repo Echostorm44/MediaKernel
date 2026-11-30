@@ -124,6 +124,18 @@ public sealed class WavDemuxer : IDisposable
     /// <summary>Gets whether this is an RF64 extended file.</summary>
     public bool IsRf64 => isRf64;
 
+    /// <summary>Where the sample bytes begin in the file.</summary>
+    /// <remarks>
+    /// Exposed for an in-place editor, which has to write to the samples and to nothing else. The
+    /// alternative was a second RIFF chunk walk inside the editor, and the one thing this codebase
+    /// has learned repeatedly is that two readers of the same structure eventually disagree about
+    /// a file neither was tested on.
+    /// </remarks>
+    public long DataChunkOffset => dataChunkOffset;
+
+    /// <summary>How many bytes of samples the data chunk holds.</summary>
+    public long DataChunkSize => dataChunkSize;
+
     /// <summary>Gets the current position as a sample index.</summary>
     public long CurrentSamplePosition => currentPosition / format.BlockAlign;
 

@@ -104,6 +104,66 @@ public readonly struct FlacFrameHeader
 }
 
 /// <summary>
+/// How often each 33-bit subframe path ran. See <see cref="FlacDecoder.WidePaths"/>.
+/// </summary>
+public struct FlacWidePathCounters
+{
+    /// <summary>Constant subframes at 33 bits.</summary>
+    public int Constant33;
+
+    /// <summary>Verbatim subframes at 33 bits.</summary>
+    public int Verbatim33;
+
+    /// <summary><c>decode_subframe_fixed_33bps</c>.</summary>
+    public int Fixed33;
+
+    /// <summary><c>decode_subframe_lpc_33bps</c>.</summary>
+    public int Lpc33;
+
+    /// <summary><c>flac_wasted_33_c</c>: a narrow subframe shifted into the wide buffer.</summary>
+    public int Wasted33;
+
+    /// <summary><c>decorrelate_33bps</c>, by stereo mode.</summary>
+    public int LeftSide33;
+
+    /// <summary><c>decorrelate_33bps</c>, right-side.</summary>
+    public int RightSide33;
+
+    /// <summary><c>decorrelate_33bps</c>, mid-side.</summary>
+    public int MidSide33;
+
+    /// <summary>Subframes decoded at 32 bits, which take the wide FIXED arithmetic.</summary>
+    public int Narrow32;
+
+    /// <summary>
+    /// Which fixed predictor orders a 33-bit subframe used, as a bitmask over 0..4.
+    /// </summary>
+    /// <remarks>
+    /// A MASK RATHER THAN COUNTERS, so this stays one OR per subframe and no array. It exists
+    /// because a control that changed the order-2 coefficient of the 33-bit fixed decoder
+    /// survived every fixture: the encoder was choosing other orders and nothing said so.
+    /// </remarks>
+    public int Fixed33Orders;
+
+    /// <summary>Which LPC orders a 33-bit subframe used, as a bitmask over 1..32.</summary>
+    public uint Lpc33Orders;
+
+    /// <summary>
+    /// How many subframes took the selection that calls <c>lpc_analyze_remodulate</c>, and how
+    /// many of those got past its early return.
+    /// </summary>
+    /// <remarks>
+    /// Two counters rather than one, because a control that removed the early return changed
+    /// nothing and the two possible reasons - never called, or called and a no-op - needed
+    /// telling apart.
+    /// </remarks>
+    public int RemodulateCalled;
+
+    /// <summary>Subframes the remodulate pass actually rewrote.</summary>
+    public int RemodulateApplied;
+}
+
+/// <summary>
 /// Full FLAC decoder supporting all subframe types.
 /// </summary>
 public sealed class FlacDecoder
@@ -172,6 +232,20 @@ public sealed class FlacDecoder
     private FlacStreamInfo? streamInfo;
     private readonly int[][] sampleBuffers;
     private readonly int[] lpcResidual;
+
+    /// <summary><c>decoded_33bps</c>: the one channel that needs 33 bits.</summary>
+    private readonly long[] sampleBuffer33;
+
+    /// <summary>
+    /// How many times each of the 33-bit paths has run, so a gate can assert they did.
+    /// </summary>
+    /// <remarks>
+    /// <b>One increment per SUBFRAME, never per sample</b>, so this is not diagnostics in a hot
+    /// path: a subframe is at least sixteen samples and usually thousands. It exists because
+    /// these paths are selected by the bitstream, and a green row on a file that never reached
+    /// them would say nothing - the same reason the PVQ gate counts its guard's firings.
+    /// </remarks>
+    public FlacWidePathCounters WidePaths;
     private int currentBlockSize;
 
     /// <summary>
@@ -190,6 +264,11 @@ public sealed class FlacDecoder
             sampleBuffers[i] = new int[65536];
         
         lpcResidual = new int[65536];
+
+        // decoded_33bps. A 32-bit stream's side channel does not fit in an int, and the C keeps
+        // it in a buffer of its own rather than widening everything: the other channel, the
+        // residuals and the LPC coefficients all stay 32-bit.
+        sampleBuffer33 = new long[65536];
     }
 
     /// <summary>
@@ -274,18 +353,21 @@ public sealed class FlacDecoder
 
         byte[] md5 = data.Slice(18, 16).ToArray();
 
-        // Everything in this decoder - the residuals, the LPC accumulator, the side channel -
-        // is int, which is what FFmpeg's ordinary paths use too. Above 24 bits it needs the
-        // wide and 33bps variants (decode_subframe_fixed_wide, decode_subframe_lpc_33bps,
-        // decorrelate_33bps), which are not ported: a stereo side channel at 32 bits per sample
-        // needs 33 bits and would overflow silently, so the output would be noise rather than an
-        // error. There is no stream to gate it with either - ffmpeg's own FLAC encoder caps at
-        // 24 bits, reporting "s32 (24 bit)" - so this fails loudly instead of guessing.
-        if (bitsPerSample > 24)
+        // UP TO 32 BITS PER SAMPLE, which needed the 33-bit subframe paths: a stereo side
+        // channel at 32 bits per sample needs 33, so the C carries that one channel in an
+        // int64 buffer and has a second set of decoders for it. They are ported now.
+        //
+        // This used to refuse anything above 24 bits, and the comment gave as one reason that
+        // "ffmpeg's own FLAC encoder caps at 24 bits, reporting s32 (24 bit), so there is no
+        // stream to gate it with". That was wrong, and worth recording as wrong: flacenc.c
+        // writes 32 bits when bits_per_raw_sample says so and -strict experimental is given,
+        // and says exactly that in the warning it prints otherwise. The gate generates its
+        // fixtures that way.
+        if (bitsPerSample > 32)
         {
             throw new NotSupportedException(
-                $"FLAC: {bitsPerSample} bits per sample needs the 33-bit subframe paths, which "
-              + "are not implemented. Up to 24 bits is supported.");
+                $"FLAC: {bitsPerSample} bits per sample is beyond the format - STREAMINFO's "
+              + "field is five bits plus one, so 32 is the maximum.");
         }
 
         streamInfo = new FlacStreamInfo(minBlockSize, maxBlockSize, minFrameSize, maxFrameSize,
@@ -328,7 +410,20 @@ public sealed class FlacDecoder
         }
 
         // Apply channel decorrelation
-        ApplyChannelDecorrelation(frameHeader.ChannelAssignment, frameHeader.ChannelCount, currentBlockSize);
+        // THE 33-BIT PATH RUNS FIRST AND SEPARATELY, as it does in the C: decorrelate_33bps
+        // writes the missing channel into the ordinary 32-bit buffers, and then the INDEPENDENT
+        // decorrelation runs - flac_decode_frame calls s->dsp.decorrelate[0], not
+        // decorrelate[ch_mode], once it has done that. Running both would undo it.
+        if (frameHeader.BitsPerSample == 32
+            && frameHeader.ChannelAssignment != FlacChannelAssignment.Independent)
+        {
+            ApplyChannelDecorrelation33(frameHeader.ChannelAssignment, currentBlockSize);
+        }
+        else
+        {
+            ApplyChannelDecorrelation(frameHeader.ChannelAssignment, frameHeader.ChannelCount,
+                                      currentBlockSize);
+        }
 
         // Align to byte boundary
         reader.AlignToByte();
@@ -534,49 +629,235 @@ public sealed class FlacDecoder
 
         int effectiveBits = bitsPerSample - wastedBits;
 
+        // THIRTY-THREE BITS IS A DIFFERENT SET OF DECODERS, not a wider accumulator in these
+        // ones. A 32-bit stream's side channel needs 33 bits, so the C carries that channel in
+        // an int64 buffer with its own constant, verbatim, fixed and LPC paths, and leaves
+        // everything else - the other channel, the residuals, the coefficients - 32-bit.
+        //
+        // The test is on the bits AFTER the wasted ones come off, exactly as the C's "bps < 33"
+        // is: a subframe that declares wasted bits is decoded narrow and shifted up into the
+        // wide buffer afterwards.
+        bool wide = effectiveBits >= 33;
+
         // Determine subframe type and decode
         if (typeCode == 0)
         {
             // Constant subframe
-            int value = reader.ReadSignedBits(effectiveBits);
-            for (int i = 0; i < blockSize; i++)
-                output[i] = value << wastedBits;
+            if (wide)
+            {
+                WidePaths.Constant33++;
+                long value64 = reader.ReadSignedBits64(33);
+                for (int i = 0; i < blockSize; i++)
+                    sampleBuffer33[i] = value64;
+            }
+            else
+            {
+                int value = reader.ReadSignedBits(effectiveBits);
+                for (int i = 0; i < blockSize; i++)
+                    output[i] = value;
+            }
         }
         else if (typeCode == 1)
         {
             // Verbatim subframe
-            for (int i = 0; i < blockSize; i++)
-                output[i] = reader.ReadSignedBits(effectiveBits) << wastedBits;
+            if (wide)
+            {
+                WidePaths.Verbatim33++;
+                for (int i = 0; i < blockSize; i++)
+                    sampleBuffer33[i] = reader.ReadSignedBits64(33);
+            }
+            else
+            {
+                for (int i = 0; i < blockSize; i++)
+                    output[i] = reader.ReadSignedBits(effectiveBits);
+            }
         }
         else if (typeCode >= 8 && typeCode <= 12)
         {
             // Fixed predictor (order 0-4)
             int order = typeCode - 8;
-            if (!DecodeFixedSubframe(ref reader, output, blockSize, effectiveBits, order))
-                return false;
-            
-            if (wastedBits > 0)
+
+            if (wide)
             {
-                for (int i = 0; i < blockSize; i++)
-                    output[i] <<= wastedBits;
+                WidePaths.Fixed33++;
+                WidePaths.Fixed33Orders |= 1 << order;
+                if (!DecodeFixedSubframe33(ref reader, blockSize, order))
+                    return false;
+            }
+            else
+            {
+                if (effectiveBits == 32)
+                    WidePaths.Narrow32++;
+
+                if (!DecodeFixedSubframe(ref reader, output, blockSize, effectiveBits, order))
+                    return false;
             }
         }
         else if (typeCode >= 32 && typeCode <= 63)
         {
             // LPC predictor (order 1-32)
             int order = typeCode - 31;
-            if (!DecodeLpcSubframe(ref reader, output, blockSize, effectiveBits, order))
-                return false;
-            
-            if (wastedBits > 0)
+
+            if (wide)
             {
-                for (int i = 0; i < blockSize; i++)
-                    output[i] <<= wastedBits;
+                WidePaths.Lpc33++;
+                WidePaths.Lpc33Orders |= 1u << (order - 1);
+                if (!DecodeLpcSubframe33(ref reader, blockSize, order))
+                    return false;
+            }
+            else
+            {
+                if (effectiveBits == 32)
+                    WidePaths.Narrow32++;
+
+                if (!DecodeLpcSubframe(ref reader, output, blockSize, effectiveBits, order))
+                    return false;
             }
         }
         else
         {
             return false; // Reserved or invalid
+        }
+
+        // THE WASTED-BIT SHIFT HAPPENS ONCE, HERE, which is where the C does it -
+        // s->dsp.wasted32 or s->dsp.wasted33, after the subframe has been decoded unshifted.
+        // The four branches above used to shift as they wrote and this block shifted again for
+        // the 33-bit case, so a 32-bit stereo stream whose side channel declared wasted bits
+        // was shifted TWICE: both output channels came out identical because the side channel
+        // had overflowed, and position 3 of the first frame was already past 2^31. The
+        // wasted33 counter is what made it visible - the fixtures reached that path only once
+        // the stereo sources were made genuinely different.
+        //
+        // THE WIDE CASE MOVES BUFFERS: flac_wasted_33_c reads the NARROW buffer and writes the
+        // WIDE one. A subframe of a 32-bit stream declaring wasted bits was decoded at
+        // 33 - wasted bits, which fits an int, and this shift is what makes it 33-bit again.
+        if (wastedBits > 0)
+        {
+            if (wastedBits + effectiveBits == 33)
+            {
+                WidePaths.Wasted33++;
+                for (int i = 0; i < blockSize; i++)
+                    sampleBuffer33[i] = (long)output[i] << wastedBits;
+            }
+            else if (wastedBits < 32)
+            {
+                // The C's own guard. A shift of 32 or more is undefined in C and silently
+                // becomes a shift of zero in C#, so neither language does the obvious thing;
+                // the subframe is left as decoded, which is what the C leaves it as.
+                for (int i = 0; i < blockSize; i++)
+                    output[i] <<= wastedBits;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// <c>decode_subframe_fixed_33bps</c>: the fixed predictor with a 64-bit output.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The residuals stay 32-bit - they are the same Rice-coded values as any other subframe -
+    /// and only the running reconstruction is wide. The warmup samples are read at 33 bits.
+    /// </para>
+    /// <para>
+    /// <b>This is the C's <c>DECODER_SUBFRAME_FIXED_WIDE</c> macro, which it instantiates twice:
+    /// once over an int32 buffer (<c>decode_subframe_fixed_wide</c>) and once over an int64 one
+    /// (this).</b> The arithmetic is an explicit polynomial rather than the chain of running
+    /// sums <c>decode_subframe_fixed</c> uses, because that chain relies on 32-bit wraparound at
+    /// every step. <see cref="DecodeFixedSubframe"/> is the int32 instantiation and accumulates
+    /// in <c>long</c> for the same reason.
+    /// </para>
+    /// </remarks>
+    private bool DecodeFixedSubframe33(ref FlacBitReader reader, int blockSize, int order)
+    {
+        for (int i = 0; i < order; i++)
+            sampleBuffer33[i] = reader.ReadSignedBits64(33);
+
+        if (!DecodeResidual(ref reader, lpcResidual, blockSize, order))
+            return false;
+
+        long[] decoded = sampleBuffer33;
+
+        switch (order)
+        {
+            case 0:
+                for (int i = order; i < blockSize; i++)
+                    decoded[i] = lpcResidual[i - order];
+                break;
+            case 1:
+                for (int i = order; i < blockSize; i++)
+                    decoded[i] = lpcResidual[i - order] + decoded[i - 1];
+                break;
+            case 2:
+                for (int i = order; i < blockSize; i++)
+                    decoded[i] = lpcResidual[i - order] + (2 * decoded[i - 1]) - decoded[i - 2];
+                break;
+            case 3:
+                for (int i = order; i < blockSize; i++)
+                {
+                    decoded[i] = lpcResidual[i - order] + (3 * decoded[i - 1])
+                                 - (3 * decoded[i - 2]) + decoded[i - 3];
+                }
+                break;
+            case 4:
+                for (int i = order; i < blockSize; i++)
+                {
+                    decoded[i] = lpcResidual[i - order] + (4 * decoded[i - 1])
+                                 - (6 * decoded[i - 2]) + (4 * decoded[i - 3]) - decoded[i - 4];
+                }
+                break;
+            default:
+                return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// <c>decode_subframe_lpc_33bps</c> with <c>flac_lpc_33_c</c>: the LPC predictor with a
+    /// 64-bit output.
+    /// </summary>
+    /// <remarks>
+    /// <b>The sum is shifted before it is added, and in 64 bits.</b> The C writes
+    /// <c>decoded[j] = residual[i] + (sum &gt;&gt; qlevel)</c> with <c>sum</c> an
+    /// <c>int64_t</c>, where the 16-bit path shifts a 32-bit accumulator and the ordinary
+    /// 32-bit path shifts a 64-bit one and then truncates. Nothing is truncated here: the
+    /// result is what the 33-bit channel carries.
+    /// </remarks>
+    private bool DecodeLpcSubframe33(ref FlacBitReader reader, int blockSize, int order)
+    {
+        for (int i = 0; i < order; i++)
+            sampleBuffer33[i] = reader.ReadSignedBits64(33);
+
+        int precision = (int)reader.ReadBits(4) + 1;
+        if (precision == 16)
+            return false;
+
+        int shift = reader.ReadSignedBits(5);
+        if (shift < 0)
+            return false;
+
+        Span<int> coefficients = stackalloc int[order];
+        for (int i = 0; i < order; i++)
+            coefficients[i] = reader.ReadSignedBits(precision);
+
+        if (!DecodeResidual(ref reader, lpcResidual, blockSize, order))
+            return false;
+
+        long[] decoded = sampleBuffer33;
+
+        for (int i = order; i < blockSize; i++)
+        {
+            // INDEXED FROM THE MOST RECENT SAMPLE, because this file reads the coefficients in
+            // the order the bitstream gives them while the C reverses them at read time
+            // (coeffs[pred_order - i - 1]) and then indexes forward. Same product; mixing the
+            // two conventions would silently reverse the filter.
+            long sum = 0;
+            for (int j = 0; j < order; j++)
+                sum += (long)coefficients[j] * decoded[i - 1 - j];
+
+            decoded[i] = lpcResidual[i - order] + (sum >> shift);
         }
 
         return true;
@@ -635,18 +916,102 @@ public sealed class FlacDecoder
         if (!DecodeResidual(ref reader, lpcResidual, blockSize, order))
             return false;
 
-        // Apply LPC prediction
+        // Apply LPC prediction. The accumulator is 64-bit, which is flac_lpc_32_c; the C also
+        // has a 32-bit one (flac_lpc_16_c) and picks it when the sum provably cannot overflow -
+        // bps + coeff_prec + log2(order) <= 32 - so the two agree wherever that holds, which is
+        // why this one path serves both.
         for (int i = order; i < blockSize; i++)
         {
             long prediction = 0;
             for (int j = 0; j < order; j++)
                 prediction += (long)lpcCoefficients[j] * output[i - 1 - j];
-            
+
             output[i] = (int)(prediction >> shift) + lpcResidual[i - order];
+        }
+
+        // AND WHERE IT DOES NOT HOLD, the C reproduces the 32-bit wraparound afterwards, for a
+        // stream of 16 bits or fewer.
+        if (bitsPerSample <= 16 && bitsPerSample + precision + Log2(order) > 32)
+        {
+            WidePaths.RemodulateCalled++;
+            if (LpcAnalyzeRemodulate(output, lpcCoefficients, order, shift, blockSize,
+                                     bitsPerSample))
+            {
+                WidePaths.RemodulateApplied++;
+            }
         }
 
         return true;
     }
+
+    /// <summary>
+    /// <c>lpc_analyze_remodulate</c>: redo a 16-bit subframe's filter with 32-bit wraparound.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>It exists for files an old lavc wrote.</b> That encoder's LPC relied on a 32-bit
+    /// accumulator wrapping, so a stream it produced can decode to samples outside its own
+    /// declared bit depth, and decoding it with a 64-bit accumulator gives different audio. The
+    /// C keeps a <c>use_buggy_lpc</c> option for the same files, and runs this pass whenever it
+    /// used the wide accumulator on a stream of 16 bits or fewer. It demodulates with the wide
+    /// arithmetic and remodulates with narrow, which is what reproduces the wrap.
+    /// </para>
+    /// <para>
+    /// <b>The first loop is the test, and it is why a valid stream passes straight through.</b>
+    /// <c>sigma</c> ORs every sample with half the range added, so it stays below the full range
+    /// exactly while every sample is inside the declared bit depth - which a well-formed stream
+    /// guarantees. <b>Nothing in this tree can currently reach past that early return</b>: a
+    /// 16-bit stream with a 15-bit coefficient precision and order 32 was generated to force the
+    /// wide accumulator, and our decode of it already matched ffmpeg sample for sample. It is
+    /// ported because the files it is for exist in the world, and recorded as unexercised rather
+    /// than claimed - there is no FLAC shadow DLL to compare the function against directly.
+    /// </para>
+    /// <para>
+    /// The C's second loop walks a pointer and writes <c>decoded[j]</c> with <c>j == order</c>
+    /// after the inner loop, which is the sample being reconstructed; here the walk is an index,
+    /// so it writes <c>decoded[i]</c>.
+    /// </para>
+    /// </remarks>
+    private static bool LpcAnalyzeRemodulate(int[] decoded, ReadOnlySpan<int> coefficients,
+                                             int order, int qlevel, int length,
+                                             int bitsPerSample)
+    {
+        int halfRange = 1 << (bitsPerSample - 1);
+        uint sigma = 0;
+
+        for (int i = order; i < length; i++)
+            sigma |= (uint)(decoded[i] + halfRange);
+
+        if (sigma < (uint)(2 * halfRange))
+            return false;
+
+        // Demodulate with the wide accumulator...
+        for (int i = length - 1; i >= order; i--)
+        {
+            long p = 0;
+            for (int j = 0; j < order; j++)
+                p += (long)coefficients[j] * decoded[i - 1 - j];
+
+            decoded[i] -= (int)(p >> qlevel);
+        }
+
+        // ...and remodulate with a narrow one, which is where the wraparound comes back.
+        for (int i = order; i < length; i++)
+        {
+            int p = 0;
+            for (int j = 0; j < order; j++)
+                p += coefficients[j] * decoded[i - 1 - j];
+
+            decoded[i] += p >> qlevel;
+        }
+
+        return true;
+    }
+
+    /// <summary><c>av_log2</c>: the index of the highest set bit, and 0 for 0.</summary>
+    private static int Log2(int value) =>
+        value <= 0 ? 0 : 31 - System.Numerics.BitOperations.LeadingZeroCount((uint)value);
+
 
     /// <summary>
     /// Decodes residual using Rice coding.
@@ -701,11 +1066,22 @@ public sealed class FlacDecoder
                         quotient++;
 
                     // Read binary remainder
-                    int remainder = (riceParameter > 0) ? (int)reader.ReadBits(riceParameter) : 0;
+                    uint remainder = (riceParameter > 0) ? reader.ReadBits(riceParameter) : 0;
 
-                    // Reconstruct and convert from unsigned zig-zag to signed
-                    int unsignedValue = (quotient << riceParameter) | remainder;
-                    residual[residualIndex++] = (unsignedValue >> 1) ^ (-(unsignedValue & 1));
+                    // UNSIGNED, AND THE SHIFT IS WHY. The zigzag is (v >> 1) ^ -(v & 1) over an
+                    // UNSIGNED v in the C (get_sr_golomb_flac), so the shift is logical. Held in
+                    // an int, a residual above 2^31 - which a 32-bit stream produces constantly -
+                    // goes negative, the shift keeps the sign bit, and the sample comes out
+                    // exactly 2^31 wrong. Everything after it in the subframe is then wrong too,
+                    // because the predictor feeds on it.
+                    //
+                    // No stream below 25 bits per sample can reach that magnitude, which is why
+                    // nine FLAC conformance streams and the whole FATE set never showed it. It
+                    // appeared on the first 32-bit file, at the first PREDICTED sample of the
+                    // first frame - the warmup samples are read raw and were right, which is
+                    // what pointed at the residual rather than the reader.
+                    uint value = ((uint)quotient << riceParameter) | remainder;
+                    residual[residualIndex++] = (int)((value >> 1) ^ (0u - (value & 1)));
                 }
             }
 
@@ -794,6 +1170,59 @@ public sealed class FlacDecoder
 
         value = val & (((ulong)top << 1) - 1);
         return true;
+    }
+
+    /// <summary>
+    /// <c>decorrelate_33bps</c>: the stereo modes when the side channel needs 33 bits.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// One channel of the pair was decoded into the 64-bit buffer and the other into the
+    /// ordinary 32-bit one; this writes the missing channel back into 32 bits, after which the
+    /// pair is an ordinary independent stereo frame. Which channel is wide follows from the
+    /// mode: it is the SIDE channel, which is the second for left-side and mid-side and the
+    /// first for right-side.
+    /// </para>
+    /// <para>
+    /// <b>The arithmetic is unsigned in the C and the wraparound is the point.</b> The side
+    /// channel can hold values no int can, and the result of the subtraction is defined to be
+    /// the 32-bit truncation of it; that is what makes a 32-bit stream decodable into 32-bit
+    /// samples at all. The mid-side case takes the low bit off the side before halving it, in
+    /// that order, exactly as the 16- and 24-bit path does.
+    /// </para>
+    /// </remarks>
+    private void ApplyChannelDecorrelation33(FlacChannelAssignment assignment, int blockSize)
+    {
+        int[] left = sampleBuffers[0];
+        int[] right = sampleBuffers[1];
+        long[] side = sampleBuffer33;
+
+        switch (assignment)
+        {
+            case FlacChannelAssignment.LeftSide:
+                WidePaths.LeftSide33++;
+                for (int i = 0; i < blockSize; i++)
+                    right[i] = (int)((ulong)(long)left[i] - (ulong)side[i]);
+                break;
+
+            case FlacChannelAssignment.RightSide:
+                WidePaths.RightSide33++;
+                for (int i = 0; i < blockSize; i++)
+                    left[i] = (int)((ulong)(long)right[i] + (ulong)side[i]);
+                break;
+
+            case FlacChannelAssignment.MidSide:
+                WidePaths.MidSide33++;
+                for (int i = 0; i < blockSize; i++)
+                {
+                    ulong a = (ulong)(long)left[i];
+                    long b = side[i];
+                    a -= (ulong)(b >> 1);
+                    left[i] = (int)(a + (ulong)b);
+                    right[i] = (int)a;
+                }
+                break;
+        }
     }
 
     /// <summary>
@@ -941,14 +1370,46 @@ internal ref struct FlacBitReader
     /// <summary>
     /// Reads signed bits using two's complement.
     /// </summary>
+    /// <remarks>
+    /// <b>A count of 32 took a different path and it used to be wrong.</b> C# masks a shift
+    /// count on a 32-bit operand to five bits, so <c>uint.MaxValue &lt;&lt; 32</c> is
+    /// <c>uint.MaxValue &lt;&lt; 0</c> - every value with its top bit set came back as -1
+    /// rather than itself. Nothing noticed while the decoder refused anything above 24 bits per
+    /// sample; a 32-bit stream's warmup samples are read at exactly this width. At 32 bits the
+    /// value already fills the result and no extension is wanted, which is what the guard says
+    /// now.
+    /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int ReadSignedBits(int count)
     {
         uint value = ReadBits(count);
-        // Sign extension
-        if ((value & (1u << (count - 1))) != 0)
+
+        if (count < 32 && (value & (1u << (count - 1))) != 0)
             value |= uint.MaxValue << count;
+
         return (int)value;
+    }
+
+    /// <summary>
+    /// <c>get_sbits64</c>: a signed read wider than 32 bits, for FLAC's 33-bit side channel.
+    /// </summary>
+    /// <remarks>
+    /// A 32-bit stream's side channel needs 33 bits, which is the whole reason the C has a
+    /// second set of subframe decoders. Read in two halves because <see cref="ReadBits"/>
+    /// returns a <c>uint</c>.
+    /// </remarks>
+    public long ReadSignedBits64(int count)
+    {
+        if (count <= 32)
+            return ReadSignedBits(count);
+
+        int high = count - 32;
+        ulong value = ((ulong)ReadBits(high) << 32) | ReadBits(32);
+
+        if ((value & (1UL << (count - 1))) != 0)
+            value |= ulong.MaxValue << count;
+
+        return (long)value;
     }
 
     /// <summary>

@@ -156,7 +156,7 @@ public sealed class AacDecoderAdapter : AudioDecoderAdapterBase
         if (codecPrivate.Length == 0)
             return true;
 
-        ReadOnlySpan<byte> asc = TryExtractAudioSpecificConfig(codecPrivate, out var extracted)
+        ReadOnlySpan<byte> asc = AdtsParser.TryExtractAudioSpecificConfig(codecPrivate, out var extracted)
             ? extracted
             : codecPrivate;
 
@@ -164,75 +164,30 @@ public sealed class AacDecoderAdapter : AudioDecoderAdapterBase
         if (config is null)
             return false;
 
-        decoder.Initialize(config);
+        try
+        {
+            decoder.Initialize(config);
+        }
+        catch (NotSupportedException)
+        {
+            // AN UNIMPLEMENTED AAC OBJECT TYPE IS A REFUSAL, NOT AN EXCEPTION OUT OF HERE.
+            //
+            // The decoder is right to throw - unknown input fails loudly - but this method's
+            // contract is to return false, and the pipeline's CreateAudioDecoder reads that as
+            // "no decoder for this track". Letting the throw escape breaks the CONTAINER rather
+            // than the track: an MPEG-4 ALS file (object type 36) in an MP4 made both the
+            // container-naming sweep and the playability sweep fail while merely opening it,
+            // because the esds is parsed during stream enumeration.
+            //
+            // An unimplemented codec is meant to behave the way adpcm_thp already does: the
+            // container opens, the stream is listed with its real codec name, and nothing
+            // decodes it. Only NotSupportedException is caught, so a genuinely malformed config
+            // still propagates.
+            return false;
+        }
+
         configured = true;
         return true;
-    }
-
-    /// <summary>
-    /// Walks an MP4 <c>esds</c> box (ES_Descriptor → DecoderConfigDescriptor →
-    /// DecoderSpecificInfo) and returns the AudioSpecificConfig payload.
-    /// Returns false when the data is not an esds, in which case it is already a bare config.
-    /// </summary>
-    private static bool TryExtractAudioSpecificConfig(ReadOnlySpan<byte> esds, out ReadOnlySpan<byte> config)
-    {
-        config = default;
-
-        // esds is a FullBox: 1 byte version + 3 bytes flags, then the ES_Descriptor.
-        int pos = 0;
-        if (esds.Length >= 5 && esds[0] == 0 && esds[4] == 0x03) pos = 4;
-        else if (esds.Length >= 1 && esds[0] == 0x03) pos = 0;
-        else return false;
-
-        if (!TryReadDescriptor(esds, ref pos, 0x03, out int esEnd)) return false;
-
-        // ES_ID (2) + flags (1), then optional dependency / URL / OCR fields.
-        if (pos + 3 > esEnd) return false;
-        byte flags = esds[pos + 2];
-        pos += 3;
-        if ((flags & 0x80) != 0) pos += 2;                        // streamDependenceFlag
-        if ((flags & 0x40) != 0)                                   // URL_Flag
-        {
-            if (pos >= esEnd) return false;
-            pos += 1 + esds[pos];
-        }
-        if ((flags & 0x20) != 0) pos += 2;                          // OCRstreamFlag
-
-        if (!TryReadDescriptor(esds, ref pos, 0x04, out int dcEnd)) return false;
-
-        // objectTypeIndication(1) + streamType(1) + bufferSizeDB(3) + maxBitrate(4) + avgBitrate(4)
-        pos += 13;
-        if (pos > dcEnd) return false;
-
-        if (!TryReadDescriptor(esds, ref pos, 0x05, out int dsiEnd)) return false;
-        if (dsiEnd > esds.Length || dsiEnd <= pos) return false;
-
-        config = esds[pos..dsiEnd];
-        return true;
-    }
-
-    /// <summary>
-    /// Reads an MPEG-4 descriptor header with the expandable 7-bit length encoding, verifying
-    /// the tag. On success <paramref name="pos"/> points at the payload and
-    /// <paramref name="end"/> is the exclusive payload end.
-    /// </summary>
-    private static bool TryReadDescriptor(ReadOnlySpan<byte> data, ref int pos, byte expectedTag, out int end)
-    {
-        end = 0;
-        if (pos >= data.Length || data[pos] != expectedTag) return false;
-        pos++;
-
-        int length = 0;
-        for (int i = 0; i < 4; i++)
-        {
-            if (pos >= data.Length) return false;
-            byte b = data[pos++];
-            length = (length << 7) | (b & 0x7F);
-            if ((b & 0x80) == 0) break;
-        }
-
-        end = pos + length;
-        return end <= data.Length;
     }
 
     public override DecodedAudioFrame? Decode(ReadOnlySpan<byte> data, long presentationTimeTicks)
@@ -261,6 +216,18 @@ public sealed class AacDecoderAdapter : AudioDecoderAdapterBase
         int decodedChannels = decoder.DecodeFrameMultiChannel(payload, channelBuffers, out int channelCount);
         if (decodedChannels <= 0 || channelCount <= 0)
             return null;
+
+        // DO NOT TRUST THE COUNTS FROM A FRAME THAT MAY BE DAMAGED. The decoder's own concealment
+        // path once reported 15 channels after writing 8, and this loop indexed channelBuffers[8]
+        // - an IndexOutOfRangeException out of the pipeline on a corrupt stream that ffmpeg
+        // decodes without complaint. That is fixed at the source too; this check stays because
+        // the decoder is the thing being tested, and a decoder under test is exactly what should
+        // not be taken at its word about the size of a buffer this method owns.
+        if (channelCount > channelBuffers.Length
+            || decodedChannels > channelBuffers[0].Length)
+        {
+            return null;
+        }
 
         channels = channelCount;
 

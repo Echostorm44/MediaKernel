@@ -29,11 +29,76 @@ public sealed class MediaMetadata
     public string? Lyrics { get; set; }
     public string? Copyright { get; set; }
     public string? Encoder { get; set; }
+
+    /// <summary>The label or publisher - ffmpeg's canonical <c>publisher</c>, ID3v2's TPUB.</summary>
+    /// <remarks>
+    /// These four exist because <see cref="CanonicalTags"/> mapped 12 of the 21 generic tag names
+    /// libavformat documents and left the rest in <see cref="CustomTags"/>, reachable only by
+    /// looking the name up by hand. A scan of the two corpora (15,508 files, read-only) found
+    /// 1,899 carrying <c>publisher</c>, 1,430 <c>encoded_by</c> and 284 <c>language</c> - real
+    /// values in real files, kept but not surfaced.
+    ///
+    /// The five generic names still NOT promoted are deliberate: <c>creation_time</c> and
+    /// <c>filename</c> describe the file rather than the work, and <c>service_name</c>,
+    /// <c>service_provider</c> and <c>variant_bitrate</c> are broadcast facts about a stream - a
+    /// radio station's name arrives over ICY, not out of a tag. They stay in
+    /// <see cref="CustomTags"/>, which keeps them rather than dropping them.
+    /// </remarks>
+    public string? Publisher { get; set; }
+
+    /// <summary>
+    /// The performer, where it differs from the artist - libavformat's own example is artist
+    /// "Richard Strauss", performer "London Philharmonic Orchestra".
+    /// </summary>
+    public string? Performer { get; set; }
+
+    /// <summary>Who or what produced the file, as distinct from the encoder's name and settings.</summary>
+    public string? EncodedBy { get; set; }
+
+    /// <summary>The language the work is performed in, preferably ISO 639-2.</summary>
+    public string? Language { get; set; }
     public double? ReplayGainTrack { get; set; }
     public double? ReplayGainAlbum { get; set; }
+
+    /// <summary>
+    /// ReplayGain track peak, as a linear sample value where 1.0 is full scale.
+    /// </summary>
+    /// <remarks>
+    /// The gains were read and the peaks were not, so <c>ReplayGainNormalizer</c>'s
+    /// <c>EnablePeakProtection</c> had nothing to protect with: it could apply a +6 dB gain to a
+    /// track already peaking at 0.95 and clip it, which is the complaint levelling exists to
+    /// avoid. Stored as written — a linear ratio, not dB, and legitimately above 1.0 for a file
+    /// whose true peak exceeds full scale.
+    /// </remarks>
+    public double? ReplayGainTrackPeak { get; set; }
+
+    /// <summary>ReplayGain album peak, linear, as above.</summary>
+    public double? ReplayGainAlbumPeak { get; set; }
     public byte[]? AlbumArt { get; set; }
     public string? AlbumArtMimeType { get; set; }
     public long DurationMilliseconds { get; set; }
+
+    /// <summary>
+    /// Every picture attached to the file, with its type, description and MIME type.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="AlbumArt"/> and <see cref="AlbumArtMimeType"/> ARE KEPT AND ARE NOT DEPRECATED.
+    /// They are the front-cover view of this list - one image, no type, no description - and they
+    /// are what the scanner and its callers already read. A single front cover is the overwhelming
+    /// case and should not need a list to get at.
+    ///
+    /// This exists because the formats carry more than that and the write side has to be able to
+    /// say so: ID3v2's APIC, FLAC's METADATA_BLOCK_PICTURE and ASF's WM/Picture all carry a type
+    /// from <see cref="PictureType"/>, so a file can hold a front cover, a back cover and an artist
+    /// photograph at once and name each. MP4's `covr` cannot - it holds a bare list - so writing
+    /// these to an MP4 flattens them.
+    ///
+    /// On the write side, a non-empty list wins over <see cref="AlbumArt"/>; if the list is empty
+    /// and <see cref="AlbumArt"/> is set, it is written as a single front cover. Both being set
+    /// does not merge them, because a caller that set both and meant the union would get a
+    /// duplicate front cover and no way to tell which one a player picked.
+    /// </remarks>
+    public List<EmbeddedPicture> Pictures { get; } = new();
 
     /// <summary>Raw tag frames for advanced access.</summary>
     public Dictionary<string, string> CustomTags { get; } = new();
@@ -303,6 +368,24 @@ public sealed class Id3TagParser
             {
                 if (TryParseReplayGain(value, out double gain))
                     metadata.ReplayGainAlbum = gain;
+            }
+            else if (description.Equals("REPLAYGAIN_TRACK_PEAK", StringComparison.OrdinalIgnoreCase))
+            {
+                // A peak is a bare linear number, not a dB figure with a unit, so it does not go
+                // through TryParseReplayGain.
+                if (double.TryParse(value, System.Globalization.NumberStyles.Float,
+                                    System.Globalization.CultureInfo.InvariantCulture, out double peak))
+                {
+                    metadata.ReplayGainTrackPeak = peak;
+                }
+            }
+            else if (description.Equals("REPLAYGAIN_ALBUM_PEAK", StringComparison.OrdinalIgnoreCase))
+            {
+                if (double.TryParse(value, System.Globalization.NumberStyles.Float,
+                                    System.Globalization.CultureInfo.InvariantCulture, out double peak))
+                {
+                    metadata.ReplayGainAlbumPeak = peak;
+                }
             }
 
             metadata.CustomTags.TryAdd($"TXXX:{description}", value);

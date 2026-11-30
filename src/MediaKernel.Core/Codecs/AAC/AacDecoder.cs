@@ -62,6 +62,20 @@ public struct AacPredictorState
 }
 
 /// <summary>
+/// A frame the AAC bitstream itself declares impossible, which is <b>rejected rather than
+/// concealed</b>.
+/// </summary>
+/// <remarks>
+/// This exists to separate the two kinds of bad frame, because ffmpeg treats them differently and
+/// so must this. An element decoder that returns <c>AVERROR_INVALIDDATA</c> - a section run past
+/// <c>max_sfb</c>, an impossible band type - makes <c>aac_decode_frame</c> return the error with
+/// <c>got_frame_ptr</c> still 0, so <b>no frame is output</b>. Anything else is concealed with
+/// silence and emitted. Collapsing the two into one catch is what put the stream a frame out of
+/// step on damaged input: the frame was emitted where the reference had dropped it.
+/// </remarks>
+internal sealed class AacInvalidFrameException(string message) : Exception(message);
+
+/// <summary>
 /// AAC-LC (Low Complexity) software decoder.
 /// Implements ISO/IEC 14496-3 (MPEG-4 Audio) AAC decoding.
 /// </summary>
@@ -72,7 +86,17 @@ public sealed class AacDecoder : IDisposable
     private readonly float[] spectralCoefficientsRight;  // Second buffer for CPE right channel
     private readonly float[] imdctBuffer;    // half-IMDCT temporary buffer (1024 samples)
     private readonly int[] scalefactors;
-    
+
+    /// <summary>
+    /// Collects one record per individual channel stream when a caller is surveying gains.
+    /// </summary>
+    /// <remarks>
+    /// Null in normal decoding, which is the whole point: the decoder is the only thing in the
+    /// tree that can say where a <c>global_gain</c> field sits, so levelling borrows its parse
+    /// rather than reimplementing the syntax, and pays one null check per channel stream for it.
+    /// </remarks>
+    private List<AacGlobalGainSite>? gainSurvey;
+
     // Band type and section data, indexed as [group * maxSfb + sfb]
     // Matches FFmpeg's sce->band_type[] flat 2D indexing.
     private readonly int[] bandType;
@@ -202,6 +226,15 @@ public sealed class AacDecoder : IDisposable
     /// Whether the configured object type is one of the two low-delay ones, which share a frame
     /// length, a band table set and a windowing shape distinct from every other profile.
     /// </summary>
+    /// <summary>
+    /// <c>ff_aac_decode_tns</c>'s bound on a long block's TNS filter order: 20 for Main, 12 for
+    /// everything else. Eight-short sequences are bounded at 7 regardless, inside the decoder.
+    /// </summary>
+    private int TnsMaxOrderLong =>
+        config is not null && config.ObjectType == AudioObjectType.AacMain
+            ? AacTnsDecoder.MaxOrderLong
+            : 12;
+
     private bool IsLowDelayObjectType =>
         config is not null &&
         (config.ObjectType == AudioObjectType.ErrorResilientAacLd ||
@@ -617,18 +650,42 @@ public sealed class AacDecoder : IDisposable
                 }
             }
         }
+        catch (AacInvalidFrameException ex)
+        {
+            // THE FRAME IS REJECTED, NOT CONCEALED. ffmpeg's element decoders return
+            // AVERROR_INVALIDDATA for these, aac_decode_frame passes it up, and got_frame_ptr
+            // stays 0 - so no frame reaches the output at all. Emitting a concealed frame here
+            // instead puts the stream one frame out of step from the damage onward, which for a
+            // recorder is a permanent offset rather than a glitch.
+            System.Diagnostics.Debug.WriteLine(
+                $"[AAC] Frame {frameCount} rejected: {ex.Message}");
+
+            channelCount = 0;
+            return 0;
+        }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine($"[AAC] Frame {frameCount} decode error: {ex.GetType().Name}: {ex.Message}");
-            Console.WriteLine($"[AAC] Frame {frameCount} decode error: {ex.GetType().Name}: {ex.Message}");
-            if (frameCount < 3) // Stack trace for first few errors only
-                Console.WriteLine($"  Stack: {ex.StackTrace}");
-            // Clear all output channels (with routing, channels are non-sequential)
+            // THIS IS THE DAMAGED-INPUT CONCEALMENT PATH, and it is reached per frame on a
+            // corrupt stream - which for a radio player is the normal case, not the exception.
+            // It used to Console.WriteLine here (plus a stack trace for the first three frames),
+            // which floods stdout from inside a library and costs real time on exactly the input
+            // that can least afford it. Debug.WriteLine only.
+            System.Diagnostics.Debug.WriteLine(
+                $"[AAC] Frame {frameCount} decode error: {ex.GetType().Name}: {ex.Message}");
+
+            // Clear all output channels (with routing, channels are non-sequential).
             int expectedChannels = config?.ChannelCount ?? totalChannels;
             if (expectedChannels <= 0) expectedChannels = totalChannels;
-            for (int ch = 0; ch < Math.Min(expectedChannels, channelBuffers.Length); ch++)
-                channelBuffers[ch].AsSpan(0, SamplesPerFrame).Clear();
-            channelCount = Math.Max(totalChannels, expectedChannels);
+
+            // THE REPORTED COUNT MUST NOT EXCEED WHAT WAS ACTUALLY WRITTEN. The clear loop above
+            // is bounded by channelBuffers.Length and the count below was not, so a damaged frame
+            // whose header claimed 15 channels cleared 8 buffers and then told the caller 15.
+            // AacDecoderAdapter believed it and indexed channelBuffers[8..14]: an
+            // IndexOutOfRangeException out of a decoder, on a file ffmpeg conceals without
+            // complaint. A bound applied in one place and not the other beside it.
+            channelCount = Math.Min(
+                Math.Max(totalChannels, expectedChannels), channelBuffers.Length);
+
             return SamplesPerFrame;
         }
         
@@ -1263,9 +1320,15 @@ public sealed class AacDecoder : IDisposable
         bool scaleFlag,
         IcsInfo sharedIcsInfo = default)
     {
-        // global_gain (8 bits)
+        // global_gain (8 bits). Its bit position is captured before the read, because levelling
+        // an AAC file means rewriting exactly this field and there is no way to find it again
+        // afterwards: everything that locates it — the element tags, ics_info, section_data, and
+        // the Huffman-coded spectrum whose length is only known once decoded — has to be walked
+        // to get here. A second parser that re-derived the position would be the same bitstream
+        // syntax implemented twice, which is the divergence this codebase keeps paying for.
+        int globalGainBitOffset = reader.BitsRead;
         int globalGain = reader.ReadBits(8);
-        
+
         IcsInfo icsInfo;
         if (!commonWindow && !scaleFlag)
         {
@@ -1285,7 +1348,15 @@ public sealed class AacDecoder : IDisposable
         
         // scale_factor_data — populates scalefactors[] using bandType[]
         DecodeScaleFactorData(ref reader, globalGain, in icsInfo);
-        
+
+        // One null check per individual channel stream — two per frame in stereo — and nothing
+        // at all inside the band loops. The ranges a levelling tool needs are derived from the
+        // scalefactors that were just stored rather than tracked while storing them, so the hot
+        // path keeps its shape: tracking a running min and max would have put four comparisons
+        // on every scalefactor band, which is the "no diagnostics in hot methods" rule.
+        if (gainSurvey is not null)
+            RecordGainSurvey(globalGain, globalGainBitOffset, in icsInfo);
+
         // pulse_data (optional — only for long blocks per spec). Absent from ELD's syntax.
         bool eldSyntax = IsEldSyntax;
         bool erSyntax = IsErSyntax;
@@ -1301,7 +1372,8 @@ public sealed class AacDecoder : IDisposable
         TnsData tnsData = default;
         if (tnsPresent && !erSyntax)
         {
-            AacTnsDecoder.DecodeTnsData(ref reader, in icsInfo, out tnsData);
+            AacTnsDecoder.DecodeTnsData(ref reader, in icsInfo, out tnsData,
+                                        maxOrderLong: TnsMaxOrderLong);
         }
 
         // gain_control_data (optional, SSR profile only). Absent from ELD's syntax.
@@ -1317,7 +1389,8 @@ public sealed class AacDecoder : IDisposable
         // decoder and real implementations do it, so a conformant decoder must too.
         if (tnsPresent && erSyntax)
         {
-            AacTnsDecoder.DecodeTnsData(ref reader, in icsInfo, out tnsData);
+            AacTnsDecoder.DecodeTnsData(ref reader, in icsInfo, out tnsData,
+                                        maxOrderLong: TnsMaxOrderLong);
         }
 
 // spectral_data — uses bandType[], scalefactors[], correct SWB offsets
@@ -1774,11 +1847,31 @@ if (info.WindowSequence == WindowSequence.EightShortSequence)
                 {
                     sectLenIncr = reader.ReadBits(sectionBits);
                     sectEnd += sectLenIncr;
-                } while (sectLenIncr == sectionEscapeValue && !reader.IsEmpty);
+
+                    // The C checks get_bits_left inside this loop, not only the escape
+                    // condition: an escape run on truncated input would otherwise keep
+                    // accumulating from bits that are not there.
+                    if (reader.IsEmpty)
+                        break;
+                } while (sectLenIncr == sectionEscapeValue);
                 
+                // A SECTION RUN PAST max_sfb MEANS THE FRAME IS CORRUPT, and ffmpeg rejects
+                // it: decode_band_types logs "Number of bands (%d) exceeds limit (%d)" and
+                // returns AVERROR_INVALIDDATA, so the frame is never output. This used to CLAMP
+                // sectEnd to maxSfb instead - a silent repair, with the comment below as evidence
+                // that corrupt data was known to arrive here and repair was chosen over refusal.
+                //
+                // The cost was not the clamped band. It was that the frame then decoded to
+                // plausible garbage and was emitted, where ffmpeg had dropped it: one frame too
+                // many, so every sample after the damage ran a frame late. Measured on a file
+                // with one byte flipped in frame 116's payload, where ffmpeg rejects 1 of 355
+                // packets and we rejected none.
                 if (sectEnd > maxSfb)
-                    sectEnd = maxSfb;
-                
+                {
+                    throw new AacInvalidFrameException(
+                        $"Number of bands ({sectEnd}) exceeds limit ({maxSfb}).");
+                }
+
                 // Prevent infinite loop if section length is 0 (corrupt data)
                 if (sectEnd <= k)
                 {
@@ -1801,6 +1894,99 @@ if (info.WindowSequence == WindowSequence.EightShortSequence)
     /// Uses separate accumulators for normal/noise/intensity scalefactors.
     /// Populates scalefactors[g * maxSfb + sfb] for all (group, sfb) pairs.
     /// </summary>
+    /// <summary>
+    /// Records where this channel stream's <c>global_gain</c> sits and how far it can move.
+    /// </summary>
+    /// <remarks>
+    /// Derived from the scalefactors <see cref="DecodeScaleFactorData"/> has just stored, not
+    /// tracked while storing them. For an ordinary band the stored value <i>is</i> the running
+    /// accumulator, so its extremes over the stream are its extremes over the accumulation — the
+    /// two are the same sequence read in a different order. That equivalence is what keeps the
+    /// band loops free of this.
+    /// </remarks>
+    private void RecordGainSurvey(int globalGain, int bitOffset, in IcsInfo icsInfo)
+    {
+        int maxSfb = icsInfo.MaxScalefactorBand;
+        int minSf = 256, maxSf = -1;
+        int minNoise = 256, maxNoise = -1;
+        bool noiseMayBeClamped = false;
+
+        for (int g = 0; g < icsInfo.NumWindowGroups; g++)
+        {
+            for (int sfb = 0; sfb < maxSfb; sfb++)
+            {
+                int idx = g * maxSfb + sfb;
+                int value = scalefactors[idx];
+
+                switch (bandType[idx])
+                {
+                    case AacCodebooks.ZeroHcb:
+                    case AacCodebooks.IntensityHcb:
+                    case AacCodebooks.IntensityHcb2:
+                        // Zero bands carry no scalefactor, and intensity positions accumulate
+                        // from zero rather than from global_gain, so neither constrains a shift.
+                        break;
+
+                    case AacCodebooks.NoiseHcb:
+                        if (value < minNoise) minNoise = value;
+                        if (value > maxNoise) maxNoise = value;
+                        if (value is -100 or 155) noiseMayBeClamped = true;
+                        break;
+
+                    default:
+                        if (value < minSf) minSf = value;
+                        if (value > maxSf) maxSf = value;
+                        break;
+                }
+            }
+        }
+
+        gainSurvey!.Add(new AacGlobalGainSite
+        {
+            BitOffset = bitOffset,
+            GlobalGain = globalGain,
+            MinScalefactor = minSf,
+            MaxScalefactor = maxSf,
+            MinNoiseEnergy = minNoise,
+            MaxNoiseEnergy = maxNoise,
+            NoiseEnergyMayBeClamped = noiseMayBeClamped
+        });
+    }
+
+    /// <summary>
+    /// Decodes one raw data block purely to report where its <c>global_gain</c> fields are.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The samples are decoded and thrown away. That is deliberate and not wasteful in the way it
+    /// looks: the position of a <c>global_gain</c> field depends on the Huffman-coded spectrum
+    /// that precedes the next element, so there is no shortcut that finds the fields without
+    /// decoding the frame. Borrowing the decoder costs a decode; writing a second parser costs
+    /// the AAC syntax twice, and a divergence nobody would notice until a file was corrupted.
+    /// </para>
+    /// <para>
+    /// Offsets are relative to the start of <paramref name="frame"/>, which is the raw data block
+    /// — past any ADTS header the caller stripped.
+    /// </para>
+    /// </remarks>
+    public IReadOnlyList<AacGlobalGainSite> SurveyGlobalGains(ReadOnlySpan<byte> frame,
+                                                              Span<float> scratchLeft,
+                                                              Span<float> scratchRight)
+    {
+        var sites = new List<AacGlobalGainSite>(4);
+        gainSurvey = sites;
+        try
+        {
+            DecodeFrame(frame, scratchLeft, scratchRight);
+        }
+        finally
+        {
+            gainSurvey = null;
+        }
+
+        return sites;
+    }
+
     private void DecodeScaleFactorData(ref AacBitReader reader, int globalGain, in IcsInfo icsInfo)
     {
         int maxSfb = icsInfo.MaxScalefactorBand;
@@ -1847,9 +2033,27 @@ if (info.WindowSequence == WindowSequence.EightShortSequence)
                         break;
                         
                     default:
-                        // Normal scalefactor
+                        // Normal scalefactor. The C does NOT clamp this one: it is
+                        //     if (offset[0] > 255U) { "Scalefactor out of range"; return
+                        //     AVERROR_INVALIDDATA; }
+                        // and the comparison is against an UNSIGNED 255, so a negative running
+                        // total fails it too — the valid range is [0, 255] at every band, not
+                        // just at global_gain. This used to clamp to that range and carry on,
+                        // which is a silent repair of a stream ffmpeg rejects outright: the two
+                        // decoders then disagree about whether a frame exists at all. Every valid
+                        // stream stays in range, which is why 28 of 28 FATE streams never noticed.
+                        //
+                        // It is load-bearing for levelling, not only for damaged input. Shifting
+                        // global_gain shifts this accumulator with it, so the editor has to
+                        // refuse an adjustment that would push any band out of range — and it can
+                        // only be held to that if the decoder agrees such a frame is invalid.
                         sfAccum += AacScalefactorDecoder.DecodeScalefactorDelta(ref reader);
-                        scalefactors[idx] = Math.Clamp(sfAccum, 0, 255);
+                        if ((uint)sfAccum > 255u)
+                            throw new InvalidOperationException(
+                                $"Scalefactor ({sfAccum}) out of range at window group {g}, "
+                              + $"band {sfb}. The accumulated scalefactor must stay within "
+                              + "[0, 255]; a stream that leaves it is malformed.");
+                        scalefactors[idx] = sfAccum;
                         break;
                 }
             }
@@ -3465,6 +3669,69 @@ if (info.WindowSequence == WindowSequence.EightShortSequence)
 /// Result of decoding an Individual Channel Stream.
 /// Contains ICS info and TNS data — TNS is deferred so CPE can apply MS stereo first.
 /// </summary>
+/// <summary>
+/// Where one <c>global_gain</c> field sits, and how far it can be moved.
+/// </summary>
+/// <remarks>
+/// <para>
+/// A levelling adjustment shifts <c>global_gain</c>, and the decoder accumulates two of its three
+/// scalefactor offsets from it — ordinary scalefactors start at <c>global_gain</c> and noise
+/// energies at <c>global_gain - 90</c> — so every one of those moves with it. The third,
+/// intensity stereo, starts at zero and does **not** move, which is why shifting the gain pans
+/// nothing: an intensity scalefactor is a stereo position, not a level, and a mechanism that
+/// shifted it would swing the stereo image rather than the volume.
+/// </para>
+/// <para>
+/// The ranges are what make the edit decidable. FFmpeg <b>rejects the frame</b> if an accumulated
+/// ordinary scalefactor leaves <c>[0, 255]</c> (the test is against an unsigned 255, so negative
+/// fails too), and <b>clamps</b> a noise energy outside <c>[-100, 155]</c> while asking for a
+/// sample. Neither is acceptable in a lossless edit: the first destroys the frame and the second
+/// is irreversible. So the headroom is reported and the caller refuses rather than discovers.
+/// </para>
+/// </remarks>
+public readonly struct AacGlobalGainSite
+{
+    /// <summary>Bit offset of the 8-bit field from the start of the frame payload.</summary>
+    public int BitOffset { get; init; }
+
+    /// <summary>The value currently coded there.</summary>
+    public int GlobalGain { get; init; }
+
+    /// <summary>Lowest accumulated ordinary scalefactor in this channel stream.</summary>
+    /// <remarks>
+    /// 256 when the stream has no ordinary bands at all — every band zero, noise or intensity —
+    /// so that the minimum is vacuous rather than falsely zero. A sentinel above the valid range
+    /// rather than a nullable, because this is read in a loop over every frame of a file.
+    /// </remarks>
+    public int MinScalefactor { get; init; }
+
+    /// <summary>Highest accumulated ordinary scalefactor in this channel stream.</summary>
+    /// <remarks>−1 when there are no ordinary bands, for the same reason.</remarks>
+    public int MaxScalefactor { get; init; }
+
+    /// <summary>Lowest stored noise energy, or 256 when the stream codes no noise bands.</summary>
+    public int MinNoiseEnergy { get; init; }
+
+    /// <summary>Highest stored noise energy, or −1 when the stream codes no noise bands.</summary>
+    public int MaxNoiseEnergy { get; init; }
+
+    /// <summary>Whether any noise energy sits exactly on a clamp boundary.</summary>
+    /// <remarks>
+    /// The decoder stores the <i>clamped</i> noise energy, so a value of exactly −100 or 155 may
+    /// be a true value or a clamped one, and the two cannot be told apart after the fact. A file
+    /// containing one is refused rather than guessed at: if it was clamped, the original
+    /// accumulator is unknown and no shift can be reasoned about. Conservative by construction,
+    /// and ffmpeg itself calls that case a possible decoder bug when it meets it.
+    /// </remarks>
+    public bool NoiseEnergyMayBeClamped { get; init; }
+
+    /// <summary>True when this stream codes no ordinary scalefactor bands.</summary>
+    public bool HasNoOrdinaryBands => MaxScalefactor < 0;
+
+    /// <summary>True when this stream codes no noise bands.</summary>
+    public bool HasNoNoiseBands => MaxNoiseEnergy < 0;
+}
+
 public struct IcsDecodeResult
 {
     public IcsInfo IcsInfo;

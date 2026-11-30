@@ -39,12 +39,25 @@
          decoder has no use for, and both were here because of one file each: SkiaSharp for
          Video/GpuYuvConverter.cs, a second YUV-to-RGB implementation beside
          Video/YuvToRgbConverter.cs that nothing ever called, and SQLite for the media
-         library, which is now MediaKernel.Library. Between them they put 11 MB of native
-         code beside every AOT binary built against Core.
+         library, which moved to MediaKernel.Library and then out of this repository
+         altogether - cataloguing is Sweet's job, not a codec engine's. Between them they
+         put 11 MB of native code beside every AOT binary built against Core.
 
          ProtectedData stays: it is the Windows credential API behind
          Security/CredentialStore.cs, it is managed, and it carries no native payload. -->
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="9.0.4" />
+
+    <!-- EVERY IMAGE OPERATION IN THIS PROJECT GOES THROUGH SharpImage, and MediaKernel grows no
+         image codec of its own. It meets the same bar ProtectedData does and the removed
+         references did not: pure managed, IsAotCompatible, no native payload beside an AOT
+         binary. It is used by the cover-art writer, which has to decode a picture to learn its
+         real dimensions and to convert formats MP4's `covr` cannot express - that atom names a
+         format with a numeric type flag and knows only JPEG, PNG and BMP.
+
+         It is also why this project is GPL-3.0-or-later rather than LGPL-2.1-or-later: Apache-2.0
+         needs version 3 of the GPL, and SharpImage contains a translation of x265. That is
+         recorded in NOTICE and settled; it is not a reason to avoid the dependency. -->
+    <PackageReference Include="Echostorm.SharpImage" Version="1.0.20" />
   </ItemGroup>
 
   <ItemGroup>

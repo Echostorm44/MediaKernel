@@ -254,6 +254,35 @@ public readonly struct FlacFrameHeader
 /// <summary>
 /// Demuxer for FLAC (Free Lossless Audio Codec) files.
 /// </summary>
+/// <summary>
+/// One metadata block exactly as it sits in the file.
+/// </summary>
+/// <remarks>
+/// The payload is kept as bytes rather than parsed, because the use for this is copying blocks
+/// from one file to another unchanged. A block that is understood and rebuilt is a block that can
+/// lose whatever the rebuilder did not know about — the custom Vorbis comments, the application
+/// block some other program wrote, the cuesheet — and losing those silently is worse than not
+/// supporting the operation at all.
+/// </remarks>
+public readonly struct FlacRawMetadataBlock
+{
+    public FlacMetadataBlockType BlockType { get; init; }
+
+    /// <summary>Whether this block carried the last-block flag in the source file.</summary>
+    /// <remarks>
+    /// Recorded but not preserved on a copy: whichever block ends up last in the new file is the
+    /// one that must carry it, and that is rarely the same block. A file whose last-block flag
+    /// sits on a block in the middle is unreadable past that point.
+    /// </remarks>
+    public bool WasLast { get; init; }
+
+    /// <summary>Offset of the block's payload in the source file.</summary>
+    public int PayloadOffset { get; init; }
+
+    /// <summary>Length of the block's payload, header excluded.</summary>
+    public int PayloadLength { get; init; }
+}
+
 public sealed class FlacDemuxer : IDisposable
 {
     private readonly Stream stream;
@@ -261,7 +290,69 @@ public sealed class FlacDemuxer : IDisposable
     private bool disposed;
     
     private static readonly byte[] FlacMagic = "fLaC"u8.ToArray();
-    
+
+    /// <summary>
+    /// Walks the metadata block chain and reports each block's extent, without parsing any of it.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Here rather than in a caller so that one place in the tree knows the chain's shape: a
+    /// one-byte type with the last-block flag in its top bit, a 24-bit big-endian length, then the
+    /// payload. Returns false when the data is not a FLAC stream or the chain runs past the end,
+    /// rather than returning a partial list that a caller would treat as complete.
+    /// </para>
+    /// <para>
+    /// <paramref name="audioOffset"/> is where the frames begin, which is the one thing a rebuild
+    /// needs that the block list does not give it.
+    /// </para>
+    /// </remarks>
+    public static bool TryReadMetadataBlocks(ReadOnlySpan<byte> file,
+                                             out List<FlacRawMetadataBlock> blocks,
+                                             out int audioOffset)
+    {
+        blocks = [];
+        audioOffset = 0;
+
+        if (file.Length < 4 || !file[..4].SequenceEqual(FlacMagic))
+            return false;
+
+        int at = 4;
+        while (true)
+        {
+            if (at + 4 > file.Length)
+                return false;
+
+            bool isLast = (file[at] & 0x80) != 0;
+            var type = (FlacMetadataBlockType)(file[at] & 0x7F);
+            int length = (file[at + 1] << 16) | (file[at + 2] << 8) | file[at + 3];
+            int payload = at + 4;
+
+            if (payload + length > file.Length)
+                return false;
+
+            blocks.Add(new FlacRawMetadataBlock
+            {
+                BlockType = type,
+                WasLast = isLast,
+                PayloadOffset = payload,
+                PayloadLength = length
+            });
+
+            at = payload + length;
+
+            if (isLast)
+            {
+                audioOffset = at;
+                return true;
+            }
+
+            // A chain with no last-block flag would otherwise walk into the frames and read their
+            // bytes as block headers.
+            if (blocks.Count > 1024)
+                return false;
+        }
+    }
+
     public FlacDemuxer(Stream stream, bool leaveOpen = false)
     {
         this.stream = stream ?? throw new ArgumentNullException(nameof(stream));

@@ -127,13 +127,17 @@ public sealed class Ac3Demuxer : IDisposable
     }
 
     private const int MaxSyncSearchSize = 16384;
-    private const int SamplesPerFrame = 256 * 6;  // 6 audio blocks × 256 samples
-    
+
+    /// <summary>Bytes of a sync frame that must be present for its header to be read.</summary>
+    private const int Ac3HeaderBytes = 7;
+
     private readonly Stream _stream;
     private long _streamLength;
     private Ac3SyncFrame _firstFrameHeader;
     private long _currentPts;
+    private long _lastFrameStartPts;
     private long _frameDurationTicks;
+    private int _outputFrameBytes;
     private int _frameCount;
     private long _dataStartPosition;
     private byte[] _readBuffer = new byte[4096];
@@ -277,10 +281,14 @@ public sealed class Ac3Demuxer : IDisposable
             // Parse first frame header
             if (!Ac3FrameParser.TryParseHeader(frameData, out _firstFrameHeader))
                 return false;
-            
-            // Calculate frame duration (1536 samples per frame at sample rate)
-            _frameDurationTicks = TimeSpan.TicksPerSecond * SamplesPerFrame / _firstFrameHeader.SampleRate;
-            
+
+            // Samples per frame comes from the header's own block count, not a constant. Only
+            // AC-3 always has six blocks.
+            _frameDurationTicks = TimeSpan.TicksPerSecond * _firstFrameHeader.SamplesPerFrame
+                                / _firstFrameHeader.SampleRate;
+
+            _outputFrameBytes = MeasureOutputFrame(frameData);
+
             // Estimate duration
             EstimateDuration();
             
@@ -291,6 +299,7 @@ public sealed class Ac3Demuxer : IDisposable
             }
             
             _currentPts = 0;
+            _lastFrameStartPts = 0;
             _frameCount = 0;
             
             return true;
@@ -398,17 +407,33 @@ public sealed class Ac3Demuxer : IDisposable
         }
 
         var frameData = _readBuffer.AsMemory(0, header.FrameSize);
-        
-        long pts = _currentPts;
-        
-        _currentPts += _frameDurationTicks;
-        _frameCount++;
-        
+
+        // A DEPENDENT SYNC FRAME CARRIES NO TIME OF ITS OWN. It extends the frame the independent
+        // one before it began, so it repeats that frame's timestamp and claims none of the
+        // timeline: advancing the clock for it would run the stream out at twice its real rate.
+        // Taken from this frame's own block count rather than the opening frame's, so a stream
+        // that changes geometry part way through still advances by what it actually carries.
+        long frameTicks = TimeSpan.TicksPerSecond * header.SamplesPerFrame / header.SampleRate;
+
+        if (header.StartsNewFrame)
+        {
+            _lastFrameStartPts = _currentPts;
+            _currentPts += frameTicks;
+            _frameCount++;
+        }
+
+        long pts = _lastFrameStartPts;
+
+        // FFmpeg's parser hands the core and its dependents out as ONE packet (ac3_sync sets
+        // new_frame_start, and the parser accumulates until the next one). We emit them
+        // separately, which is visible only to something decoding E-AC-3, and nothing does yet -
+        // the decoder registers for "ac3" alone. Combining them belongs with that decoder, where
+        // there is a test that can tell whether it worked.
         return new DemuxerPacket(
             trackId: 0,
             presentationTimestamp: pts,
             decodeTimestamp: pts,
-            duration: _frameDurationTicks,
+            duration: header.StartsNewFrame ? frameTicks : 0,
             isKeyframe: true,
             data: frameData
         );
@@ -450,6 +475,7 @@ public sealed class Ac3Demuxer : IDisposable
             {
                 _stream.Position = _dataStartPosition;
                 _currentPts = 0;
+                _lastFrameStartPts = 0;
                 return SeekResult.Failed("Could not find sync after seek");
             }
         }
@@ -459,6 +485,7 @@ public sealed class Ac3Demuxer : IDisposable
         }
         
         _currentPts = timestamp.Ticks;
+        _lastFrameStartPts = _currentPts;
         return SeekResult.Succeeded(_currentPts, isApproximate: true);
     }
     
@@ -533,18 +560,53 @@ public sealed class Ac3Demuxer : IDisposable
         return swapped;
     }
     
+    /// <summary>
+    /// The bytes one frame of OUTPUT occupies: the independent sync frame plus every dependent one
+    /// that extends it. 0 when the opening header could not be read.
+    /// </summary>
+    /// <remarks>
+    /// This is the unit a duration estimate has to divide by, and it is not the same as a sync
+    /// frame. A 7.1 E-AC-3 stream is commonly a 5.1 AC-3 core of 2,304 bytes followed by a
+    /// dependent E-AC-3 frame of another 2,304 carrying the two extra channels - two sync frames,
+    /// 4,608 bytes, ONE frame of 1,536 samples. Dividing by the core's size alone says twice the
+    /// real length, which is how a five-second file came to be reported as ten.
+    ///
+    /// Only the head of the stream is walked, which makes this an estimate in exactly the way
+    /// dividing by an average frame size already was: a stream whose geometry changes part way
+    /// through gets the opening frame's shape applied throughout. ffprobe's own figure for these
+    /// files is file size over bit rate, which makes the same assumption.
+    /// </remarks>
+    private int MeasureOutputFrame(ReadOnlySpan<byte> data)
+    {
+        if (!Ac3FrameParser.TryParseHeader(data, out Ac3SyncFrame first) || first.FrameSize <= 0)
+            return 0;
+
+        int total = first.FrameSize;
+
+        // Every dependent sync frame immediately after it belongs to the same output frame.
+        while (total + Ac3HeaderBytes <= data.Length
+               && Ac3FrameParser.TryParseHeader(data[total..], out Ac3SyncFrame next)
+               && next.FrameSize > 0
+               && !next.StartsNewFrame)
+        {
+            total += next.FrameSize;
+        }
+
+        return total;
+    }
+
     private void EstimateDuration()
     {
         if (_streamLength <= 0 || _firstFrameHeader.SampleRate <= 0)
             return;
-        
+
         long audioDataSize = _streamLength - _dataStartPosition;
-        
-        if (_firstFrameHeader.FrameSize > 0)
+
+        if (_outputFrameBytes > 0)
         {
-            // Estimate frames from average frame size
-            double estimatedFrames = (double)audioDataSize / _firstFrameHeader.FrameSize;
-            double samplesTotal = estimatedFrames * SamplesPerFrame;
+            // Estimate frames from the size of one whole frame of output
+            double estimatedFrames = (double)audioDataSize / _outputFrameBytes;
+            double samplesTotal = estimatedFrames * _firstFrameHeader.SamplesPerFrame;
             Duration = TimeSpan.FromSeconds(samplesTotal / _firstFrameHeader.SampleRate);
         }
         else if (_firstFrameHeader.Bitrate > 0)

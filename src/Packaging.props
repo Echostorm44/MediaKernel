@@ -21,7 +21,7 @@
     <Company>Echostorm</Company>
     <Product>MediaKernel</Product>
     <Copyright>Copyright (c) 2026 Echostorm</Copyright>
-    <PackageLicenseExpression>LGPL-2.1-or-later</PackageLicenseExpression>
+    <PackageLicenseExpression>GPL-3.0-or-later</PackageLicenseExpression>
     <!-- The README and NOTICE live at the root of the PUBLIC tree, which is where packages
          are built from. In this working tree they are absent, so both are conditional rather
          than a build error. -->

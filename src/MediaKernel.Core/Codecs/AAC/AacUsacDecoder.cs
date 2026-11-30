@@ -1138,7 +1138,7 @@ public sealed class AacUsacDecoder
 
             if (commonTns)
             {
-                AacTnsDecoder.DecodeTnsData(ref reader, in ics1, out TnsData tns);
+                AacTnsDecoder.DecodeTnsData(ref reader, in ics1, out TnsData tns, isUsac: true);
                 sce1.Tns = tns;
                 sce2.Tns = tns;
                 sce1.TnsPresent = true;
@@ -1284,17 +1284,29 @@ public sealed class AacUsacDecoder
         }
     }
 
-    /// <summary><c>complex_stereo_downmix_prev</c>: the previous frame's downmix.</summary>
+    /// <summary><c>complex_stereo_downmix_prev</c>: the downmix the previous frame's filter
+    /// is applied to.</summary>
     /// <remarks>
+    /// <para>
     /// Unconditional, unlike the current frame's: every band is downmixed whether or not
-    /// prediction uses it, because the previous frame's coefficients are what they are.
+    /// prediction uses that band.
+    /// </para>
+    /// <para>
+    /// <b>And it reads THIS frame's coefficients, not the previous frame's</b>, despite the name.
+    /// The C takes <c>cpe->ch[0].coeffs</c> and <c>cpe->ch[1].coeffs</c> here, exactly as
+    /// <c>complex_stereo_downmix_cur</c> does; what makes the two different is the band
+    /// condition and the MDST filter the caller then picks, not the frame the samples come from.
+    /// Reading <c>PrevCoeffs</c> is the obvious interpretation of the name and it is what this
+    /// port did - it is one of the two faults that put 593 frames of Fraunhofer's 128 kbps
+    /// stream up to 44,764 s16 units from ffmpeg's decode.
+    /// </para>
     /// </remarks>
     private static void ComplexStereoDownmixPrev(UsacElement cpe, float[] dmixRe)
     {
         ref IcsInfo ics = ref cpe.Ch[0].Ics;
         int sign = !cpe.Us.PredDir ? 1 : -1;
-        float[] coef1 = cpe.Ch[0].PrevCoeffs;
-        float[] coef2 = cpe.Ch[1].PrevCoeffs;
+        float[] coef1 = cpe.Ch[0].Coeffs;
+        float[] coef2 = cpe.Ch[1].Coeffs;
         int baseOff = 0;
 
         for (int g = 0; g < ics.NumWindowGroups; g++)
@@ -1532,8 +1544,13 @@ public sealed class AacUsacDecoder
                 ComplexStereoDownmixCur(cpe, us.DmixRe);
                 ComplexStereoDownmixPrev(cpe, us.PrevDmixRe);
 
-                Array.Clear(us.DmixIm);
-
+                // dmix_im IS NOT CLEARED HERE, and that is the C, not an oversight. The only
+                // memset of it is the one-off `memset(us, 0, sizeof(*us))` when the element is
+                // configured, so `im[i] +=` in the interpolator accumulates across every frame
+                // that codes complex prediction, for the whole stream. Clearing it per frame is
+                // the obvious reading, it is what this port did, and it is wrong: 593 of 2812
+                // frames of Fraunhofer's 128 kbps stream came out up to 44,764 s16 units from
+                // ffmpeg's, every one of them a frame with complex_coef set.
                 ReadOnlySpan<float> filt = ComplexStereoGetFilter(cpe, false);
                 ComplexStereoInterpolateImag(us.DmixIm, us.DmixRe, filt,
                                              Config.CoreFrameLen, 1, 1);
@@ -1719,7 +1736,7 @@ public sealed class AacUsacDecoder
             if (ue.TnsDataPresent)
             {
                 sce.TnsPresent = true;
-                AacTnsDecoder.DecodeTnsData(ref reader, in ics, out TnsData tns);
+                AacTnsDecoder.DecodeTnsData(ref reader, in ics, out TnsData tns, isUsac: true);
                 sce.Tns = tns;
             }
 

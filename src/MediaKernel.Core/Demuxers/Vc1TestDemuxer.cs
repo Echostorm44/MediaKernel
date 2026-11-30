@@ -55,9 +55,21 @@ public sealed class Vc1TestDemuxer : IDisposable
     public int FrameCount { get; private set; }
 
     /// <summary>
-    /// <c>fps</c>. 0xFFFFFFFF means the pictures carry millisecond timestamps instead.
+    /// <c>fps</c>. 0xFFFFFFFF means the pictures carry millisecond timestamps instead, and a
+    /// stated zero has already been turned into 1 by <see cref="Parse"/>, as the C does.
     /// </summary>
     public uint FrameRate { get; private set; }
+
+    /// <summary>
+    /// True when the header's fps field is the 0xFFFFFFFF sentinel.
+    /// </summary>
+    /// <remarks>
+    /// Such a file times its pictures in milliseconds from the per-frame timestamp and states no
+    /// duration at all, which is why <see cref="FrameCount"/> must not be turned into one for it.
+    /// <b>No file in this tree uses the sentinel</b>, so that branch is translated from the C and
+    /// not exercised by any gate - said here rather than left to be assumed.
+    /// </remarks>
+    public bool UsesMillisecondTimestamps => FrameRate == 0xFFFFFFFF;
 
     /// <summary>
     /// The codec these streams always hold. The container fixes it, which is what lets a
@@ -111,6 +123,14 @@ public sealed class Vc1TestDemuxer : IDisposable
 
         if (!ReadExactly(buf[..4])) return false;
         FrameRate = BinaryPrimitives.ReadUInt32LittleEndian(buf);
+
+        // A ZERO FPS FIELD DEFAULTS TO 1, which is not a tidy-up - it is load-bearing, and it is
+        // what the C does ("Zero FPS specified, defaulting to 1 FPS"). SMM0005.rcv in this tree
+        // declares 24 frames and fps 0, and ffprobe reports its duration as 24.00s precisely
+        // because of this default. Leaving it zero gave that file no duration AND every frame a
+        // timestamp of zero, because the frame rate is what the timestamps fall back to.
+        if (FrameRate == 0)
+            FrameRate = 1;
 
         return Width > 0 && Height > 0;
     }

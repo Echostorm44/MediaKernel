@@ -119,8 +119,34 @@ public sealed class AsfFileInfo
     /// <summary>Total number of data packets.</summary>
     public long DataPacketCount { get; init; }
     
-    /// <summary>Play duration in 100-nanosecond units.</summary>
+    /// <summary>Play duration in 100-nanosecond units, as the header declares it.</summary>
     public long PlayDuration { get; init; }
+
+    /// <summary>
+    /// Play duration of the data the file ACTUALLY CONTAINS, in 100-nanosecond units, with the
+    /// preroll already removed.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Equal to <see cref="PlayDuration"/> for a complete file. For a truncated one it is scaled
+    /// by the fraction of the declared data packets that are present, because the header
+    /// describes the stream the writer INTENDED and a cut file still carries the original figure.
+    /// </para>
+    /// <para>
+    /// This is the one a seek bar is drawn against, and it is what ffprobe reports. ffmpeg
+    /// arrives at the same number a different way: ASF sets no per-stream duration, so
+    /// <c>estimate_timings</c> falls through to <c>estimate_timings_from_bit_rate</c> and divides
+    /// the file size by the bit rate. The two agree to better than half a percent on all four
+    /// truncated samples in the tree - 9.607 against 9.631 s, 2.634 against 2.642, 1.116 against
+    /// 1.120 - and agree exactly on a complete file, where the ratio is one.
+    /// </para>
+    /// <para>
+    /// <see cref="PlayDuration"/> is deliberately left alone, because the per-packet duration is
+    /// derived from it and that IS a property of the original stream: the packets a truncated
+    /// file does contain still each last as long as the writer said.
+    /// </para>
+    /// </remarks>
+    public long PlayDurationPresent { get; init; }
     
     /// <summary>Send duration in 100-nanosecond units.</summary>
     public long SendDuration { get; init; }
@@ -457,6 +483,8 @@ public sealed class AsfDemuxer : IDisposable
             CreationDate = creationDate,
             DataPacketCount = dataPacketCount,
             PlayDuration = playDuration,
+            PlayDurationPresent = ScalePlayDurationToDataPresent(
+                playDuration, dataPacketCount, maxPacketSize, prerollMs),
             SendDuration = sendDuration,
             PrerollMilliseconds = prerollMs,
             IsBroadcast = isBroadcast,
@@ -994,9 +1022,29 @@ public sealed class AsfDemuxer : IDisposable
                 packetFragSize > pending.Size - packetFragOffset)
                 continue;
 
-            Array.Copy(currentPacketData!, at, pending.Data, packetFragOffset, packetFragSize);
+            // THE FRAGMENT MAY RUN PAST WHAT ARRIVED, on the truncated last packet of a file.
+            // FFmpeg reads the fragment with avio_read and, when it comes up short and the
+            // stream is not scrambled, calls av_shrink_packet(&pkt, frag_offset + ret) - which
+            // makes frag_offset == pkt.size true, so the object COMPLETES at the shortened size
+            // and is returned. Holding it pending instead loses it: the object's remaining
+            // fragments are in bytes the file does not contain, so nothing will ever finish it.
+            int available = Math.Max(0, packetBytesPresent - at);
+            int copy = Math.Min(packetFragSize, available);
+
+            if (copy > 0)
+                Array.Copy(currentPacketData!, at, pending.Data, packetFragOffset, copy);
+
             at += packetFragSize;
-            pending.FragmentOffset += packetFragSize;
+            pending.FragmentOffset += copy;
+
+            if (copy < packetFragSize)
+            {
+                if (pending.FragmentOffset == 0)
+                    return false;
+
+                // av_shrink_packet: the object is now as long as what arrived.
+                pending.Size = pending.FragmentOffset;
+            }
 
             if (pending.FragmentOffset == pending.Size)
             {
@@ -1015,6 +1063,50 @@ public sealed class AsfDemuxer : IDisposable
     }
 
     /// <summary>
+    /// Scales the header's play duration by the fraction of its data packets that are present.
+    /// </summary>
+    /// <remarks>
+    /// The fraction is kept FRACTIONAL rather than floored to whole packets. Flooring is within
+    /// a quarter percent on a long file and 14% out on a short one -
+    /// fate-suite/wmapro/Beethovens_9th-1_small.wma holds 5.78 of its 166 packets, and calling
+    /// that five gives 2.278 s against ffprobe's 2.642.
+    /// </remarks>
+    private long ScalePlayDurationToDataPresent(long playDuration, long declaredPackets,
+                                                int packetSize, long prerollMilliseconds)
+    {
+        // THE PREROLL COMES OFF FIRST, and that is the whole subtlety. The header's play time
+        // includes the preroll, which is a FIXED offset at the front of the stream and not a
+        // fraction of it - so scaling the play time and subtracting the preroll afterwards takes
+        // the preroll off a duration it was never added to. On Beethovens_9th-1_small.wma that
+        // turned a correct 2.635 s into 1.23 s, because its preroll is 1.45 s of a 2.6 s result.
+        long playableTicks = playDuration - (prerollMilliseconds * TimeSpan.TicksPerMillisecond);
+
+        if (playableTicks <= 0 || declaredPackets <= 0 || packetSize <= 0
+            || dataOffset <= 0 || !stream.CanSeek)
+        {
+            return Math.Max(0, playableTicks);
+        }
+
+        long bytesPresent = stream.Length - dataOffset;
+        if (bytesPresent <= 0)
+            return playableTicks;
+
+        double declaredBytes = (double)declaredPackets * packetSize;
+        double fraction = bytesPresent / declaredBytes;
+
+        if (fraction >= 1.0 || double.IsNaN(fraction))
+            return playableTicks;
+
+        return (long)(playableTicks * fraction);
+    }
+
+    /// <summary>
+    /// Bytes of the current packet that actually arrived. Equal to <c>packetSize</c> except for
+    /// a truncated final packet, where it is what the file had left.
+    /// </summary>
+    private int packetBytesPresent;
+
+    /// <summary>
     /// asf_get_packet: reads one data packet and its header into the fields above.
     /// </summary>
     private bool GetPacket()
@@ -1028,9 +1120,30 @@ public sealed class AsfDemuxer : IDisposable
         {
             int got = stream.Read(currentPacketData, read, packetSize - read);
             if (got == 0)
-                return false;
+                break;
             read += got;
         }
+
+        // A TRUNCATED FINAL PACKET IS STILL A PACKET. This used to demand the whole packetSize
+        // and return false on anything short, which threw away the last packet of every
+        // truncated ASF file.
+        //
+        // FFmpeg has no such failure mode because it never buffers a whole packet: asfdec_f.c
+        // reads the header field by field straight off the AVIOContext, so a short packet simply
+        // yields short reads. This reader is buffer-based, so the equivalent is to take what
+        // arrived and clamp the payload to it.
+        //
+        // Measured on fate-suite/lossless-audio/luckynight-partial.wma, which is cut at exactly
+        // 1 MiB: 1,045,815 payload bytes present over a 13,406-byte packet size is 78 whole
+        // packets plus 147 bytes of a 79th, and those 147 bytes carry a 120-byte payload. ffmpeg
+        // reports 79 packets and we reported 78 - a whole frame of audio missing from the end.
+        if (read == 0)
+            return false;
+
+        if (read < packetSize)
+            Array.Clear(currentPacketData, read, packetSize - read);
+
+        packetBytesPresent = read;
 
         at = 0;
         int rsize = 8;
@@ -1082,6 +1195,11 @@ public sealed class AsfDemuxer : IDisposable
             return false;
         }
 
+        // packetSizeLeft keeps the packet's REAL geometry even when the packet was truncated,
+        // and that is the point. Clamping it to the bytes present makes the fragment size come
+        // out equal to what arrived, so the assembler sees a complete fragment of a 13,375-byte
+        // object and waits forever for the rest. FFmpeg keeps the real size, its avio_read comes
+        // up short, and it shrinks the object to what it got - which is what emits the frame.
         packetSizeLeft = packetLength - padSize - rsize;
         packetPadSize = padSize;
         packetTimeStart = 0;

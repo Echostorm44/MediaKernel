@@ -32,7 +32,6 @@ public sealed class CeltBlock
     public const int MaxBands = 21;
     public const int MaxFrameSize = 960;
     public const int BufSize = 2048;
-    public const int Overlap = 120;
 
     public readonly float[] Energy = new float[MaxBands];
     public readonly float[] LinEnergy = new float[MaxBands];
@@ -46,6 +45,19 @@ public sealed class CeltBlock
 
     /// <summary>MDCT coefficients for current frame.</summary>
     public readonly float[] Coeffs = new float[MaxFrameSize];
+
+    /// <summary>
+    /// <c>overlap</c>: the previous frame's tail, used by the ENCODER only. The C declares it
+    /// <c>FFALIGN(CELT_OVERLAP, 16)</c> floats - 128, not 120 - and the eight it never writes
+    /// stay zero, which the windowing then multiplies by the window's zero tail.
+    /// </summary>
+    public readonly float[] Overlap = new float[128];
+
+    /// <summary>
+    /// <c>samples</c>: this frame's input, used by the ENCODER only. Also over-aligned in the
+    /// C, to <c>FFALIGN(CELT_MAX_FRAME_SIZE, 16)</c>, which for 960 is 960.
+    /// </summary>
+    public readonly float[] Samples = new float[MaxFrameSize];
 
     // Postfilter parameters
     public int PfPeriodNew;
@@ -67,6 +79,8 @@ public sealed class CeltBlock
         Array.Clear(CollapseMasks);
         Array.Clear(Buf);
         Array.Clear(Coeffs);
+        Array.Clear(Overlap);
+        Array.Clear(Samples);
         PfPeriodNew = 0;
         Array.Clear(PfGainsNew);
         PfPeriod = 0;
@@ -791,7 +805,62 @@ public sealed class CeltDecoder
     /// <summary>
     /// CELT bit allocation algorithm. Port of ff_celt_bitalloc() (decode path).
     /// </summary>
-    private static void BitAlloc(CeltFrame f, ref OpusRangeDecoder rc)
+    /// <summary>
+    /// <c>opus_rc_tell_frac</c> from whichever coder this instantiation is driving.
+    /// </summary>
+    /// <remarks>
+    /// The C has one <c>OpusRangeCoder</c>, so <c>opus_rc_tell_frac(rc)</c> needs no choice.
+    /// This tree has two types, so the choice is made here once rather than at each of the
+    /// call sites that the allocator's budget arithmetic is full of.
+    /// </remarks>
+    private static uint TellFracOf<TDir>(ref OpusRangeDecoder rc, OpusRangeEncoder? enc)
+        where TDir : IOpusCodeDirection =>
+        TDir.Encode ? enc!.TellFrac() : rc.TellFrac();
+
+    /// <summary><c>opus_rc_tell</c> from whichever coder is live.</summary>
+    private static uint TellOf<TDir>(ref OpusRangeDecoder rc, OpusRangeEncoder? enc)
+        where TDir : IOpusCodeDirection =>
+        TDir.Encode ? (enc!.TellFrac() + 7) >> 3 : rc.Tell();
+
+    /// <summary><c>ff_celt_bitalloc</c> with <c>encode = 0</c>.</summary>
+    private static void BitAlloc(CeltFrame f, ref OpusRangeDecoder rc) =>
+        BitAlloc<OpusDecodeDirection>(f, ref rc, null);
+
+    /// <summary><c>ff_celt_bitalloc</c> with <c>encode = 1</c>.</summary>
+    /// <remarks>
+    /// The throwaway decoder is over an empty span; the body reads it only under
+    /// <c>!TDir.Encode</c>, which folds away for this instantiation. Same arrangement as
+    /// <see cref="CeltPvq.QuantBandEncode"/> and for the same reason - this tree split the C's
+    /// one OpusRangeCoder into two types.
+    /// </remarks>
+    internal static void BitAllocEncode(CeltFrame f, OpusRangeEncoder enc)
+    {
+        var unused = new OpusRangeDecoder([]);
+        BitAlloc<OpusEncodeDirection>(f, ref unused, enc);
+    }
+
+    /// <summary>
+    /// <c>ff_celt_bitalloc</c>: decide, and code, how many bits each band gets.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Seven things are read from or written to the bitstream here - the spread, the per-band
+    /// dynamic allocation boosts, the allocation trim, the "do not skip" markers, the intensity
+    /// stereo start band and the dual-stereo flag - and everything else is the allocator
+    /// deciding how to spend what is left. The decode side reads each decision; the encode side
+    /// has already made them and writes them.
+    /// </para>
+    /// <para>
+    /// <b>The intensity stereo band is asymmetric in the C and that is copied.</b> The encoder
+    /// writes <c>FFMIN(f->intensity_stereo, f->coded_bands)</c> as an absolute band index; the
+    /// decoder reads a value and ADDS <c>start_band</c> to it. The two only agree when
+    /// <c>start_band</c> is zero, which it is for every mode the encoder produces - but the
+    /// asymmetry is FFmpeg's, so it is preserved rather than tidied.
+    /// </para>
+    /// </remarks>
+    private static void BitAlloc<TDir>(CeltFrame f, ref OpusRangeDecoder rc,
+                                       OpusRangeEncoder? enc)
+        where TDir : IOpusCodeDirection
     {
         int skipStartBand = f.StartBand;
         int skipBit = 0;
@@ -814,8 +883,11 @@ public sealed class CeltDecoder
         int NormC(int bits) => bits << (f.Channels - 1) << f.Size >> 2;
 
         // Spread
-        if (rc.Tell() + 4 <= (uint)f.FrameBits)
-            f.Spread = (CeltSpread)rc.DecCdf(CeltTables.ModelSpread);
+        if (TellOf<TDir>(ref rc, enc) + 4 <= (uint)f.FrameBits)
+            if (TDir.Encode)
+                enc!.EncodeCdf((int)f.Spread, CeltTables.ModelSpread);
+            else
+                f.Spread = (CeltSpread)rc.DecCdf(CeltTables.ModelSpread);
         else
             f.Spread = CeltSpread.Normal;
 
@@ -833,11 +905,30 @@ public sealed class CeltDecoder
         {
             int quanta = freqRange[i] << (f.Channels - 1) << f.Size;
             int bDynalloc = dynalloc;
+
+            // The encoder's own boost budget for this band, which the loop below spends down.
+            // The decode side never needs it - it learns the boost from the bitstream - so a
+            // decode-only port had no reason to carry the field at all.
+            int boostAmount = f.AllocBoost[i];
             quanta = Math.Min(quanta << 3, Math.Max(6 << 3, quanta));
 
-            while (rc.TellFrac() + (uint)(bDynalloc << 3) < (uint)tbits8ths && boost[i] < f.Caps[i])
+            while (TellFracOf<TDir>(ref rc, enc) + (uint)(bDynalloc << 3) < (uint)tbits8ths && boost[i] < f.Caps[i])
             {
-                int isBoost = (int)rc.DecLog((uint)bDynalloc);
+                // THE ENCODER SPENDS DOWN ITS OWN BOOST: "is_boost = boost_amount--" is a
+                // post-decrement, so the flag carries the pre-decrement value and the budget
+                // falls by one each time round. The loop then breaks on a zero flag, which is
+                // how the encoder says "no more boost for this band".
+                int isBoost;
+
+                if (TDir.Encode)
+                {
+                    isBoost = boostAmount--;
+                    enc!.EncodeLog(isBoost, (uint)bDynalloc);
+                }
+                else
+                {
+                    isBoost = (int)rc.DecLog((uint)bDynalloc);
+                }
                 if (isBoost == 0)
                     break;
 
@@ -850,13 +941,18 @@ public sealed class CeltDecoder
                 dynalloc = Math.Max(dynalloc - 1, 2);
         }
 
-        // Allocation trim
-        f.AllocTrim = 5;
-        if (rc.TellFrac() + (6u << 3) <= (uint)tbits8ths)
-            f.AllocTrim = (int)rc.DecCdf(CeltTables.ModelAllocTrim);
+        // Allocation trim. The default of 5 is "if (!encode)" in the C: on the encode side
+        // the caller has already chosen a trim and overwriting it with 5 would discard that.
+        if (!TDir.Encode)
+            f.AllocTrim = 5;
+        if (TellFracOf<TDir>(ref rc, enc) + (6u << 3) <= (uint)tbits8ths)
+            if (TDir.Encode)
+                enc!.EncodeCdf(f.AllocTrim, CeltTables.ModelAllocTrim);
+            else
+                f.AllocTrim = (int)rc.DecCdf(CeltTables.ModelAllocTrim);
 
         // Anti-collapse bit reservation
-        tbits8ths = (f.FrameBits << 3) - (int)rc.TellFrac() - 1;
+        tbits8ths = (f.FrameBits << 3) - (int)TellFracOf<TDir>(ref rc, enc) - 1;
         f.AnticollaspeNeeded = 0;
         if (f.Transient != 0 && f.Size >= 2 && tbits8ths >= (f.Size + 2) << 3)
             f.AnticollaspeNeeded = 1 << 3;
@@ -1016,7 +1112,17 @@ public sealed class CeltDecoder
 
                 if (allocation >= Math.Max(threshold[j], (f.Channels + 1) << 3))
                 {
-                    int doNotSkip = (int)rc.DecLog(1);
+                    int doNotSkip;
+
+                    if (TDir.Encode)
+                    {
+                        doNotSkip = f.CodedBands <= f.SkipBandFloor ? 1 : 0;
+                        enc!.EncodeLog(doNotSkip, 1);
+                    }
+                    else
+                    {
+                        doNotSkip = (int)rc.DecLog(1);
+                    }
                     if (doNotSkip != 0)
                         break;
 
@@ -1035,17 +1141,46 @@ public sealed class CeltDecoder
                 total += f.Pulses[j] = (allocation >= f.Channels << 3) ? f.Channels << 3 : 0;
             }
 
-            // Intensity stereo start band
-            f.IntensityStereo = 0;
-            f.DualStereo = 0;
-            if (intensityStereoBit != 0)
-                f.IntensityStereo = f.StartBand + (int)rc.DecUint((uint)(f.CodedBands + 1 - f.StartBand));
+            // Intensity stereo start band.
+            //
+            // ASYMMETRIC IN THE C, AND COPIED. The encoder clamps its chosen band and writes
+            // it as an ABSOLUTE index; the decoder reads a value and ADDS start_band to it.
+            // Those only agree when start_band is zero - which it is for every mode the
+            // encoder produces - but the asymmetry is FFmpeg's, so it stands. Note also that
+            // the two fields are zeroed on the DECODE side only: the encoder's values are its
+            // own input here.
+            if (TDir.Encode)
+            {
+                if (intensityStereoBit != 0)
+                {
+                    f.IntensityStereo = Math.Min(f.IntensityStereo, f.CodedBands);
+                    enc!.EncodeUint((uint)f.IntensityStereo,
+                                    (uint)(f.CodedBands + 1 - f.StartBand));
+                }
+            }
+            else
+            {
+                f.IntensityStereo = 0;
+                f.DualStereo = 0;
+                if (intensityStereoBit != 0)
+                {
+                    f.IntensityStereo = f.StartBand
+                        + (int)rc.DecUint((uint)(f.CodedBands + 1 - f.StartBand));
+                }
+            }
 
             // Dual stereo flag
             if (f.IntensityStereo <= f.StartBand)
+            {
                 tbits8ths += dualStereoBit;
+            }
             else if (dualStereoBit != 0)
-                f.DualStereo = (int)rc.DecLog(1);
+            {
+                if (TDir.Encode)
+                    enc!.EncodeLog(f.DualStereo, 1);
+                else
+                    f.DualStereo = (int)rc.DecLog(1);
+            }
 
             // Distribute remaining bits
             int remaining = tbits8ths - total;
@@ -1121,11 +1256,31 @@ public sealed class CeltDecoder
     // Quant bands (celt.c)
     // ────────────────────────────────────────────────────────────────────────
 
+    /// <summary><c>ff_celt_quant_bands</c>, driving the decoder.</summary>
+    private void QuantBands(CeltFrame f, ref OpusRangeDecoder rc) =>
+        QuantBands<OpusDecodeDirection>(f, ref rc, null, pvq);
+
+    /// <summary><c>ff_celt_quant_bands</c>, driving the encoder.</summary>
+    /// <remarks>
+    /// The C needs no encode flag here: <c>f->pvq->quant_band</c> was pointed at the encoding
+    /// template when the PVQ context was created, and the band loop around it is the same text
+    /// either way. This tree splits the range coder into two types, so the direction has to be
+    /// a type argument, and the throwaway decoder is over an empty span - the body reads it
+    /// only under <c>!TDir.Encode</c>.
+    /// </remarks>
+    internal static void QuantBandsEncode(CeltFrame f, OpusRangeEncoder enc, CeltPvq pvq)
+    {
+        var unused = new OpusRangeDecoder([]);
+        QuantBands<OpusEncodeDirection>(f, ref unused, enc, pvq);
+    }
+
     /// <summary>
-    /// Decode PVQ-quantized spectral bands.
-    /// Port of ff_celt_quant_bands() (decode path).
+    /// <c>ff_celt_quant_bands</c>: walk the bands, hand each its share of the budget, and PVQ
+    /// code it - in whichever direction <typeparamref name="TDir"/> selects.
     /// </summary>
-    private void QuantBands(CeltFrame f, ref OpusRangeDecoder rc)
+    private static void QuantBands<TDir>(CeltFrame f, ref OpusRangeDecoder rc,
+                                         OpusRangeEncoder? enc, CeltPvq pvq)
+        where TDir : IOpusCodeDirection
     {
         float[] lowbandScratch = new float[8 * 22];
         float[] norm1 = new float[2 * 8 * 100];
@@ -1145,7 +1300,7 @@ public sealed class CeltDecoder
             int bandOffset = freqBands[i] << f.Size;
             int bandSize = freqRange[i] << f.Size;
 
-            int consumed = (int)rc.TellFrac();
+            int consumed = (int)TellFracOf<TDir>(ref rc, enc);
             int effectiveLowband = -1;
             int b = 0;
 
@@ -1209,19 +1364,21 @@ public sealed class CeltDecoder
 
             if (f.DualStereo != 0)
             {
-                cm[0] = pvq.QuantBand(ref f, ref rc, i, X, Span<float>.Empty, bandSize, b >> 1,
+                cm[0] = pvq.QuantBand<TDir>(ref f, ref rc, enc, i, X, Span<float>.Empty,
+                    bandSize, b >> 1,
                     f.Blocks, normLoc1, f.Size,
                     norm1.AsSpan(bandOffset), 0, 1.0f,
                     lowbandScratch, (int)cm[0]);
 
-                cm[1] = pvq.QuantBand(ref f, ref rc, i, Y, Span<float>.Empty, bandSize, b >> 1,
+                cm[1] = pvq.QuantBand<TDir>(ref f, ref rc, enc, i, Y, Span<float>.Empty,
+                    bandSize, b >> 1,
                     f.Blocks, normLoc2, f.Size,
                     norm2Buf.AsSpan(norm2Offset + bandOffset), 0, 1.0f,
                     lowbandScratch, (int)cm[1]);
             }
             else
             {
-                cm[0] = pvq.QuantBand(ref f, ref rc, i, X, Y, bandSize, b >> 0,
+                cm[0] = pvq.QuantBand<TDir>(ref f, ref rc, enc, i, X, Y, bandSize, b >> 0,
                     f.Blocks, normLoc1, f.Size,
                     norm1.AsSpan(bandOffset), 0, 1.0f,
                     lowbandScratch, (int)(cm[0] | cm[1]));

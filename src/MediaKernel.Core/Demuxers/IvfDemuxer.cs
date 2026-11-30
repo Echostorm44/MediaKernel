@@ -119,6 +119,7 @@ public sealed class IvfDemuxer : IDisposable
     /// Gets the frame rate.
     /// </summary>
     public double FrameRate => fileHeader.FrameRate;
+
     
     /// <summary>
     /// Gets the codec identifier.
@@ -141,8 +142,16 @@ public sealed class IvfDemuxer : IDisposable
     public int CurrentFrame => currentFrameIndex;
     
     /// <summary>
-    /// Gets the estimated duration.
+    /// The duration the header states: frame count over frame rate.
     /// </summary>
+    /// <remarks>
+    /// <b>This property was correct and nothing called it.</b> <c>IvfVideoSource</c> - the only
+    /// route from this demuxer into the pipeline - did not override the interface's
+    /// <c>Duration</c>, which supplies a default of zero, so 44 IVF files reported no duration
+    /// while the right answer sat here. Matches ffmpeg, which takes the duration straight from
+    /// <c>nb_frames</c> in the header's own time base; checked against ffprobe, which reports
+    /// 13.00s for the 39-frame 3 fps <c>av1-1-b8-02-allintra.ivf</c>.
+    /// </remarks>
     public TimeSpan Duration => fileHeader.FrameCount > 0 && fileHeader.FrameRate > 0
         ? TimeSpan.FromSeconds(fileHeader.FrameCount / fileHeader.FrameRate)
         : TimeSpan.Zero;

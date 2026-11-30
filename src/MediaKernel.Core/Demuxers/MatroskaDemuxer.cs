@@ -125,6 +125,20 @@ public sealed class MatroskaDemuxer : IDisposable
     public ChapterList Chapters => chapters;
 
     /// <summary>
+    /// The file's tags, under ffmpeg's canonical names where its conversion table has one.
+    /// </summary>
+    /// <remarks>
+    /// NOTHING READ MATROSKA TAGS BEFORE THIS. The Tags element's id was declared in
+    /// <see cref="MatroskaElementId"/> and no case matched it, so every <c>.mka</c>, <c>.mkv</c>
+    /// and <c>.webm</c> reported no title, no artist and no album - a whole container's metadata
+    /// surface missing while chapters from the same header were read correctly.
+    ///
+    /// Only FILE-level tags are here: see <see cref="ParseTag"/> for which targets are dropped
+    /// and why.
+    /// </remarks>
+    public Dictionary<string, string> FileTags { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Initializes the demuxer by parsing the EBML header, segment info, and tracks.
     /// Must be called before reading packets.
     /// </summary>
@@ -138,6 +152,17 @@ public sealed class MatroskaDemuxer : IDisposable
 
         if (!FindAndParseSegment())
             return false;
+
+        // The segment's own Title and MuxingApp are metadata too: matroska_read_header sets
+        // `title` and `encoder` from them at line 3391 and only then calls
+        // matroska_convert_tags, and both use av_dict_set with no flags - so a Tags element
+        // OVERRIDES either. Writing them only where the tag set is silent is the same rule
+        // stated the other way round, and it does not depend on which of Info and Tags the walk
+        // happened to reach first.
+        if (!string.IsNullOrEmpty(title))
+            FileTags.TryAdd("title", title);
+        if (!string.IsNullOrEmpty(muxingApp))
+            FileTags.TryAdd("encoder", muxingApp);
 
         isInitialized = true;
         return tracks.Count > 0;
@@ -355,9 +380,15 @@ public sealed class MatroskaDemuxer : IDisposable
                     break;
 
                 case MatroskaElementId.Tracks:
+                    // Parsed, and then the walk CONTINUES. It used to return here, on the
+                    // reasoning that tracks are all demuxing needs - but Matroska puts Chapters,
+                    // Tags and Cues AFTER Tracks in the header, so returning early meant none of
+                    // them was ever read. ParseChapters existed, was correct, and was unreachable:
+                    // every chaptered .mkv reported no chapters at all while the code that would
+                    // have read them sat two cases below. The loop still stops at the first
+                    // Cluster, so this reads the rest of the header and no media.
                     ParseTracks(child.DataSize);
-                    // Once we have tracks, we're ready to demux
-                    return true;
+                    break;
 
                 case MatroskaElementId.Cues:
                     ParseCues(child.DataSize);
@@ -365,6 +396,10 @@ public sealed class MatroskaDemuxer : IDisposable
 
                 case MatroskaElementId.Chapters:
                     ParseChapters(child.DataSize);
+                    break;
+
+                case MatroskaElementId.Tags:
+                    ParseTags(child.DataSize);
                     break;
 
                 case MatroskaElementId.Cluster:
@@ -597,6 +632,12 @@ public sealed class MatroskaDemuxer : IDisposable
                     break;
                 case MatroskaElementId.CodecPrivate:
                     track.CodecPrivate = ReadBytes((int)child.DataSize);
+                    break;
+                case MatroskaElementId.CodecDelay:
+                    track.CodecDelayNs = ReadUnsignedInteger((int)child.DataSize);
+                    break;
+                case MatroskaElementId.SeekPreRoll:
+                    track.SeekPreRollNs = ReadUnsignedInteger((int)child.DataSize);
                     break;
                 case MatroskaElementId.Video:
                     ParseVideoSettings(child.DataSize, track);
@@ -910,6 +951,227 @@ public sealed class MatroskaDemuxer : IDisposable
         };
     }
 
+    /// <summary>matroska_convert_tags' loop over the Tags element.</summary>
+    private void ParseTags(ulong size)
+    {
+        long endPosition = inputStream.Position + (long)size;
+
+        while (inputStream.Position < endPosition)
+        {
+            if (!TryReadElementHeader(out var child))
+                break;
+
+            if (child.ElementId == MatroskaElementId.Tag)
+                ParseTag(child.DataSize);
+            else
+                SkipBytes((long)child.DataSize);
+        }
+    }
+
+    /// <summary>
+    /// One Tag element: its Targets decide whose metadata it belongs to, and its SimpleTags are
+    /// the metadata.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A Tag with no target UID belongs to the FILE, and its TargetType - "ALBUM", "MOVIE",
+    /// "EPISODE" - becomes a PREFIX on every key inside it, so the same TITLE can appear once for
+    /// the album and once for the track without colliding. That is matroska_convert_tags' final
+    /// `else` branch: `matroska_convert_tag(s, &tags[i].tag, &s->metadata, tags[i].target.type)`.
+    /// </para>
+    /// <para>
+    /// A Tag targeting a track, a chapter or an attachment is DROPPED here, and it is a recorded
+    /// divergence rather than an oversight. ffmpeg puts those on the stream's, chapter's or
+    /// attachment's own metadata dictionary, and this reader has nowhere to put per-stream tags -
+    /// <see cref="FileTags"/> is the file's. Mixing them in would be worse than dropping them: a
+    /// track-level TITLE would overwrite the album's, and the file would report the first track's
+    /// name as its own. `ffprobe -show_entries format_tags` - the oracle the gate uses - reports
+    /// the file-level set alone, so what is kept here is exactly what it compares against. When
+    /// Sweet needs per-track tags out of an .mka, this grows a second dictionary keyed by track
+    /// UID; it does not grow by merging.
+    /// </para>
+    /// </remarks>
+    private void ParseTag(ulong size)
+    {
+        long endPosition = inputStream.Position + (long)size;
+
+        string? targetType = null;
+        bool targeted = false;
+        var simpleTags = new List<(string Key, string Value)>();
+
+        while (inputStream.Position < endPosition)
+        {
+            if (!TryReadElementHeader(out var child))
+                break;
+
+            switch (child.ElementId)
+            {
+                case MatroskaElementId.TagTargets:
+                    ParseTagTargets(child.DataSize, ref targetType, ref targeted);
+                    break;
+
+                case MatroskaElementId.SimpleTag:
+                    ParseSimpleTag(child.DataSize, prefix: null, simpleTags);
+                    break;
+
+                default:
+                    SkipBytes((long)child.DataSize);
+                    break;
+            }
+        }
+
+        if (targeted)
+            return;
+
+        foreach ((string key, string value) in simpleTags)
+        {
+            string prefixed = targetType is null ? key : targetType + "/" + key;
+
+            // av_dict_set with no flags: the LAST writer of a key wins. Info's Title and
+            // MuxingApp are set before matroska_convert_tags runs, so a TITLE here replaces the
+            // segment title rather than being refused by it.
+            FileTags[ConvertTagName(prefixed)] = value;
+        }
+    }
+
+    /// <summary>Targets: which object a Tag describes, and the TargetType prefix if it is the file.</summary>
+    private void ParseTagTargets(ulong size, ref string? targetType, ref bool targeted)
+    {
+        long endPosition = inputStream.Position + (long)size;
+
+        while (inputStream.Position < endPosition)
+        {
+            if (!TryReadElementHeader(out var child))
+                break;
+
+            switch (child.ElementId)
+            {
+                case MatroskaElementId.TagTargetsType:
+                    targetType = ReadString((int)child.DataSize);
+                    break;
+
+                // A non-zero UID of any of these three means the tag is not the file's. The
+                // value is read rather than skipped because a UID of zero is the same as absent
+                // in the C - `if (tags[i].target.attachuid)` - and a muxer may write one.
+                case MatroskaElementId.TagTargetsTrackUid:
+                case MatroskaElementId.TagTargetsChapterUid:
+                case MatroskaElementId.TagTargetsAttachUid:
+                    if (ReadUnsignedInteger((int)child.DataSize) != 0)
+                        targeted = true;
+                    break;
+
+                default:
+                    SkipBytes((long)child.DataSize);
+                    break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// One SimpleTag, and the sub-tags nested inside it.
+    /// </summary>
+    /// <remarks>
+    /// THE LANGUAGE SUFFIX IS NOT COSMETIC. matroska_convert_tag stores a tag under its bare name
+    /// when TagDefault is set or the language is "und", and under <c>name-lang</c> when a language
+    /// is given - and when both conditions hold it stores it TWICE, once each way. So a default
+    /// English TITLE appears as both `TITLE` and `TITLE-eng`, and a non-default English one
+    /// appears only as `TITLE-eng`. Dropping the suffixed copy would lose the second case
+    /// entirely; dropping the bare copy would lose the name every canonical mapping looks for.
+    ///
+    /// A SimpleTag with no TagName is skipped with a warning in the C and skipped here.
+    /// </remarks>
+    private void ParseSimpleTag(ulong size, string? prefix, List<(string Key, string Value)> into)
+    {
+        long endPosition = inputStream.Position + (long)size;
+
+        string? name = null;
+        string value = string.Empty;
+        string language = "und";
+        bool isDefault = false;
+        var nested = new List<(ulong Size, long Position)>();
+
+        while (inputStream.Position < endPosition)
+        {
+            if (!TryReadElementHeader(out var child))
+                break;
+
+            switch (child.ElementId)
+            {
+                case MatroskaElementId.TagName:
+                    name = ReadString((int)child.DataSize);
+                    break;
+                case MatroskaElementId.TagString:
+                    value = ReadString((int)child.DataSize);
+                    break;
+                case MatroskaElementId.TagLang:
+                    language = ReadString((int)child.DataSize);
+                    break;
+                case MatroskaElementId.TagDefault:
+                case MatroskaElementId.TagDefaultBug:
+                    isDefault = ReadUnsignedInteger((int)child.DataSize) != 0;
+                    break;
+                case MatroskaElementId.SimpleTag:
+                    // Remembered rather than parsed here: the nested tags' keys are prefixed with
+                    // THIS tag's key, which is not known until TagName and TagLang have been read
+                    // and they may follow the nested element in the file.
+                    nested.Add((child.DataSize, inputStream.Position));
+                    SkipBytes((long)child.DataSize);
+                    break;
+                default:
+                    SkipBytes((long)child.DataSize);
+                    break;
+            }
+        }
+
+        if (name is null)
+            return;
+
+        string key = prefix is null ? name : prefix + "/" + name;
+        bool hasLanguage = language.Length > 0 && language != "und";
+
+        if (isDefault || !hasLanguage)
+        {
+            into.Add((key, value));
+            ParseNested(nested, key, into);
+        }
+
+        if (hasLanguage)
+        {
+            string suffixed = key + "-" + language;
+            into.Add((suffixed, value));
+            ParseNested(nested, suffixed, into);
+        }
+    }
+
+    private void ParseNested(List<(ulong Size, long Position)> nested, string prefix,
+                             List<(string Key, string Value)> into)
+    {
+        long resume = inputStream.Position;
+
+        foreach ((ulong size, long position) in nested)
+        {
+            inputStream.Position = position;
+            ParseSimpleTag(size, prefix, into);
+        }
+
+        inputStream.Position = resume;
+    }
+
+    /// <summary>
+    /// ff_mkv_metadata_conv: the whole table, which is two entries long.
+    /// </summary>
+    /// <remarks>
+    /// ffmpeg converts only these two and leaves every other Matroska tag name exactly as the file
+    /// spells it - so TITLE, ARTIST and ALBUM arrive in upper case, which is why
+    /// <see cref="MediaKernel.Core.Metadata.CanonicalTags"/> compares case-insensitively.
+    /// </remarks>
+    private static string ConvertTagName(string name) => name switch
+    {
+        "LEAD_PERFORMER" => "performer",
+        "PART_NUMBER" => "track",
+        _ => name,
+    };
+
     private Chapter? ParseChapterAtom(ulong size)
     {
         long endPosition = inputStream.Position + (long)size;
@@ -1051,9 +1313,13 @@ public sealed class MatroskaDemuxer : IDisposable
             int headerSize = trackNumLen + 3;
             int payloadStart = headerSize;
 
-            // Calculate absolute timestamp
+            // Calculate absolute timestamp, LESS THE CODEC DELAY, as the C does:
+            // "timecode = timecode_cluster_in_track_tb + block_time -
+            //  track->codec_delay_in_track_tb". Without the subtraction a seek lands on the
+            // block ffmpeg would have passed over.
             long absoluteTimestamp = currentClusterTimestamp + relativeTimestamp;
-            long timestampTicks = (long)((ulong)absoluteTimestamp * timestampScale / 100);
+            long timestampTicks = (long)((ulong)absoluteTimestamp * timestampScale / 100)
+                                  - CodecDelayTicksFor(trackNumber);
 
             if (lacingType == 0)
             {
@@ -1104,6 +1370,36 @@ public sealed class MatroskaDemuxer : IDisposable
     /// <summary>
     /// The bytes header stripping removed from this track's frames, or null.
     /// </summary>
+    /// <summary>
+    /// <c>track->codec_delay_in_track_tb</c> for a track number, in 100 ns ticks.
+    /// </summary>
+    /// <param name="trackNumber">The Matroska track number the block belongs to.</param>
+    /// <remarks>
+    /// <para>
+    /// <b>Every block timestamp is shifted earlier by this, and it is not cosmetic.</b> The C
+    /// computes "timecode = cluster_in_track_tb + block_time - codec_delay_in_track_tb" for
+    /// every block, so a block whose audio physically starts at t is labelled t minus the
+    /// priming. A reader that skips the subtraction lands a seek on the block ffmpeg would have
+    /// passed: the window after <c>-ss 600</c> on Video-H265-AAC.mkv came out 1,024 samples -
+    /// 21.3 ms - EARLY for exactly that reason, and the content at that offset was ffmpeg's to
+    /// within one s16 unit.
+    /// </para>
+    /// <para>
+    /// Looked up by track number per block, the way the header-strip bytes below are. The track
+    /// list is two or three entries, so the scan is cheaper than a dictionary.
+    /// </para>
+    /// </remarks>
+    private long CodecDelayTicksFor(ulong trackNumber)
+    {
+        foreach (var track in tracks)
+        {
+            if ((ulong)track.TrackNumber == trackNumber)
+                return track.CodecDelayTicks;
+        }
+
+        return 0;
+    }
+
     private byte[]? HeaderStripFor(int trackNumber)
     {
         foreach (var track in tracks)
@@ -1470,9 +1766,13 @@ public sealed class MatroskaDemuxer : IDisposable
             int headerSize = trackNumLen + 3;
             int payloadStart = headerSize;
 
-            // Calculate absolute timestamp
+            // Calculate absolute timestamp, LESS THE CODEC DELAY, as the C does:
+            // "timecode = timecode_cluster_in_track_tb + block_time -
+            //  track->codec_delay_in_track_tb". Without the subtraction a seek lands on the
+            // block ffmpeg would have passed over.
             long absoluteTimestamp = currentClusterTimestamp + relativeTimestamp;
-            long timestampTicks = (long)((ulong)absoluteTimestamp * timestampScale / 100);
+            long timestampTicks = (long)((ulong)absoluteTimestamp * timestampScale / 100)
+                                  - CodecDelayTicksFor(trackNumber);
 
             if (lacingType == 0)
             {
@@ -1652,6 +1952,56 @@ public sealed class MatroskaTrack
 
     // Audio properties
     public double AudioSampleRate { get; set; }
+
+    /// <summary>
+    /// <c>CodecDelay</c> in nanoseconds: the decoder priming this track carries.
+    /// </summary>
+    public ulong CodecDelayNs { get; set; }
+
+    /// <summary>
+    /// <c>SeekPreRoll</c> in nanoseconds.
+    /// </summary>
+    public ulong SeekPreRollNs { get; set; }
+
+    /// <summary>
+    /// <c>codec_delay_in_track_tb</c>, in 100 ns ticks: what is subtracted from every one of
+    /// this track's block timestamps.
+    /// </summary>
+    public long CodecDelayTicks => (long)(CodecDelayNs / 100);
+
+    /// <summary>
+    /// <c>par->initial_padding</c>: the priming expressed in samples, which is what a
+    /// decoder's output has to be trimmed by.
+    /// </summary>
+    /// <remarks>
+    /// <b>Opus is rescaled at 48 kHz whatever the track says</b>, as the C does: Opus always
+    /// decodes at 48 kHz internally and its CodecDelay is stated in that clock, so using a
+    /// declared 16 kHz rate would trim a third of the samples it should.
+    /// </remarks>
+    public long InitialPaddingSamples
+    {
+        get
+        {
+            if (CodecDelayNs == 0)
+                return 0;
+
+            bool isOpus = CodecId is not null
+                          && CodecId.StartsWith("A_OPUS", StringComparison.Ordinal);
+            double rate = isOpus ? 48000.0 : AudioSampleRate;
+
+            if (rate <= 0)
+                return 0;
+
+            // ROUNDED, not truncated: av_rescale_q rounds to nearest with ties away from zero,
+            // and this file's 21,333,333 ns is 1023.99998 samples at 48 kHz. Truncating gave
+            // 1023 where ffprobe reports an initial_padding of 1024, which is one sample of
+            // priming emitted as music at the start of every Matroska stream that states a
+            // delay - invisible in a frame count and audible in nothing, but wrong, and the
+            // sort of wrong that survives for years.
+            return (long)Math.Round(CodecDelayNs * rate / 1_000_000_000.0,
+                                    MidpointRounding.AwayFromZero);
+        }
+    }
     public int AudioChannels { get; set; }
     public int AudioBitDepth { get; set; }
 

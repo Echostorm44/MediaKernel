@@ -152,6 +152,31 @@ public sealed class PutBitContext
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void AlignPutBits() => PutBits(bitLeft & 7, 0);
 
+    /// <summary>
+    /// <c>flush_put_bits</c> on a COPY of this writer: the pending bits reach the buffer, but
+    /// this writer keeps its position and can be written to again.
+    /// </summary>
+    /// <remarks>
+    /// The C does this by value - <c>PutBitContext tmp = s->pb; flush_put_bits(&amp;tmp);</c> -
+    /// which works because a <c>PutBitContext</c> is a struct holding a pointer to the caller's
+    /// buffer. WMA Pro needs it for its bit reservoir: the reservoir is appended to across
+    /// packets, and between appends it has to be READ, which means the partial byte at the end
+    /// must be in the buffer without the writer losing where it was. A real flush would pad to a
+    /// byte boundary and the next append would start one to seven bits late.
+    /// </remarks>
+    public void FlushToBufferKeepingPosition()
+    {
+        ulong savedBitBuf = bitBuf;
+        int savedBitLeft = bitLeft;
+        int savedBufPtr = bufPtr;
+
+        Flush();
+
+        bitBuf = savedBitBuf;
+        bitLeft = savedBitLeft;
+        bufPtr = savedBufPtr;
+    }
+
     /// <summary>flush_put_bits: pad the pending bits out to a byte boundary with zeros.</summary>
     public void Flush()
     {

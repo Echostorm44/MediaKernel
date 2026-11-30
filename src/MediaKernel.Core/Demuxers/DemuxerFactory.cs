@@ -51,6 +51,11 @@ public enum DemuxerType
     Voc,
     Flac,
     Tta,
+    WavPack,
+    Ape,
+    Dsf,
+    Musepack,
+    Musepack8,
     Xa,
     Pva,
     Nsv,
@@ -81,6 +86,9 @@ public enum DemuxerType
 
     /// <summary>A raw VC-1 Advanced Profile elementary stream.</summary>
     Vc1Es,
+
+    /// <summary>A raw Shorten stream, as a .shn holds.</summary>
+    Shorten,
 
     /// <summary>SMPTE's RCV wrapper around a VC-1 Simple or Main Profile stream.</summary>
     Vc1Rcv,
@@ -149,6 +157,14 @@ public static class DemuxerFactory
     /// <summary>
     /// Probe a stream to detect its format.
     /// </summary>
+    /// <summary>
+    /// Bytes handed to the format probe. Large enough for MPEG-TS to check the sync byte at
+    /// four 188-byte packet boundaries, for several elementary audio frames to be chained - a
+    /// 320 kbps MP3 frame alone is over 1 KB and an AC-3 frame reaches 3840 bytes - and for
+    /// the ported probes that read a 32-byte header before they will claim a file.
+    /// </summary>
+    public const int ProbeHeaderSize = 16384;
+
     public static async Task<DemuxerProbeResult> ProbeAsync(
         MediaInput input, 
         CancellationToken cancellationToken = default)
@@ -172,8 +188,21 @@ public static class DemuxerFactory
             }
         }
         
-        // Read header bytes for magic detection
-        byte[] header = new byte[12];
+        // TWELVE BYTES WAS NOT ENOUGH FOR THE PROBES THIS FACTORY OWNS.
+        //
+        // Several of them are translations of FFmpeg probe functions that read a header of 32
+        // bytes or more - WavPack checks the block size, the version and the sample count after
+        // the four-byte tag, which is how "wvpk" is told from any other file that happens to
+        // start with those letters - and an elementary audio probe needs a chain of frame
+        // headers, which for a 320 kbps MP3 frame is over a kilobyte each. With a 12-byte
+        // window those probes could not fire at all, so ordinary files came back "Unknown -
+        // probe failed" from the one tool whose job is to name them.
+        //
+        // DecodePipeline had already learned this and read 16 KB, with a comment saying 16
+        // bytes had been too short; the same bound applied in one place and not the other, so
+        // playback identified a file the probe said it could not. The size lives here now and
+        // both read it.
+        byte[] header = new byte[ProbeHeaderSize];
         long originalPosition = input.Position;
         
         int read = await input.ReadAsync(header, cancellationToken);
@@ -483,6 +512,90 @@ public static class DemuxerFactory
                 Type = DemuxerType.Tta
             };
         }
+
+        // DSF (DSD Stream File). The port of dsfdec.c owns the probe, and as with the three below
+        // the magic alone is too weak: "DSD " could begin anything, so the C also requires the
+        // first chunk size to be exactly 28.
+        if (DsfDemuxer.Probe(header) > 0)
+        {
+            return new DemuxerProbeResult
+            {
+                Success = true,
+                FormatName = "dsf",
+                Confidence = 100,
+                Type = DemuxerType.Dsf
+            };
+        }
+
+        // Monkey's Audio. The port of ape.c owns the probe, and like WavPack's and TTA's below,
+        // the four-byte magic alone is too weak - "MAC " could begin anything - so the C also
+        // requires a file version in [3800, 3990]. It returns a QUARTER score for an APE file
+        // outside that range rather than zero, so such a file is still claimed as APE and then
+        // refused by name, instead of falling through to a frame-scanning probe that would claim
+        // it as something else.
+        //
+        // This block must stay AHEAD of the frame-scanning probes for that to hold. A probe
+        // inserted after them, or accidentally nested inside another format's `if`, compiles and
+        // is dead - which this tree has already shipped once, with an MP3 frame scan claiming
+        // every WavPack file.
+        if (ApeDemuxer.Probe(header) > 0)
+        {
+            return new DemuxerProbeResult
+            {
+                Success = true,
+                FormatName = "ape",
+                Confidence = 100,
+                Type = DemuxerType.Ape
+            };
+        }
+
+        // Musepack SV7. The port of mpc.c owns the probe: the "MP+" magic plus a stream version
+        // of 7 or 0x17, because three bytes alone are too weak. Like APE's above, this must stay
+        // AHEAD of the frame-scanning probes - an MP3 frame scan will happily claim an SV7 file.
+        //
+        // SV8 ("MPCK") is deliberately NOT claimed here. It is a separate demuxer and a separate
+        // decoder, and claiming it with the SV7 type would turn an unsupported format into a
+        // misdecoded one, which is the harder failure to diagnose.
+        if (MpcDemuxer.Probe(header) > 0)
+        {
+            return new DemuxerProbeResult
+            {
+                Success = true,
+                FormatName = "mpc",
+                Confidence = 100,
+                Type = DemuxerType.Musepack
+            };
+        }
+
+        // Musepack SV8. A separate container and decoder from SV7 - MPCK rather than MP+, chunked
+        // rather than bit-packed - so it gets its own type. The probe walks the chunk chain and
+        // checks the stream header's length and CRC, because the four-byte magic alone is weak.
+        if (Mpc8Demuxer.Probe(header) > 0)
+        {
+            return new DemuxerProbeResult
+            {
+                Success = true,
+                FormatName = "mpc8",
+                Confidence = 100,
+                Type = DemuxerType.Musepack8
+            };
+        }
+
+        // Check for WavPack
+        // The port of wvdec.c owns the probe. Like TTA's, the four-byte magic alone is too
+        // weak - "wvpk" could begin anything - so the C also requires the stored block size
+        // to be at least 24 (it counts the header bytes that follow it), the version to be
+        // in the supported range, and the sample count to be sane, before it claims the file.
+        if (WvDec.Probe(header) > 0)
+        {
+            return new DemuxerProbeResult
+            {
+                Success = true,
+                FormatName = "wv",
+                Confidence = 100,
+                Type = DemuxerType.WavPack
+            };
+        }
         
         // Check for XA (EA ADPCM audio)
         // The port of xa.c owns the probe. Unlike the others it scores 50, not 100: the
@@ -648,16 +761,19 @@ public static class DemuxerFactory
             };
         }
         
-        // Check for MPEG-TS. A lone 0x47 is far too weak on its own - it is just 'G' - so
-        // require the sync byte to repeat at the 188-byte packet stride whenever the caller gave
-        // us enough header to look.
-        if (header[0] == 0x47 && IsMpegTsSyncPattern(header))
+        // Check for MPEG-TS, with ffmpeg's own mpegts_probe rather than a sync-stride guess.
+        // Two things the guess got wrong, both found by Blu-ray .m2ts rips: it required 0x47 at
+        // offset ZERO, which a 192-byte source packet does not have because its sync byte sits
+        // behind a four-byte TP_extra_header, and it only ever tried the 188-byte stride. All
+        // three real .m2ts files in TestMedia were reported as "could not detect media format".
+        int tsScore = MpegTsProbe(header);
+        if (tsScore > 0)
         {
             return new DemuxerProbeResult
             {
                 Success = true,
                 FormatName = "mpegts",
-                Confidence = 80,
+                Confidence = tsScore,
                 Type = DemuxerType.MpegTs
             };
         }
@@ -717,9 +833,10 @@ public static class DemuxerFactory
     /// heuristic to match won, and a lone MPEG-4 VOL start code inside MP3 data - about one
     /// probe window in five of a 320 kbps radio stream - beat a chain of MP3 frames.
     /// DIVERGENCE: only these candidates take part (the formats with magic numbers are decided
-    /// above, with certainty), there is no filename or MIME bonus, and DTS keeps the frame-chain
-    /// test that was here, scored AVPROBE_SCORE_EXTENSION / 2 when it holds, until dts_probe is
-    /// ported.
+    /// above, with certainty) and there is no filename or MIME bonus. DTS used to be the third
+    /// divergence - a frame-chain test scoring AVPROBE_SCORE_EXTENSION / 2, half what every
+    /// other probe in this vote can return, so it lost ties it should have won. dts_probe is
+    /// ported now and scores what ffmpeg scores.
     /// </summary>
     private static DemuxerProbeResult ProbeInputFormat3Raw(ReadOnlySpan<byte> header)
     {
@@ -765,7 +882,8 @@ public static class DemuxerFactory
         Consider(AacDemuxer.AdtsAacProbe(lpd), "aac", DemuxerType.Adts);
         Consider(Ac3Demuxer.Ac3Eac3Probe(lpd, expectEac3: false), "ac3", DemuxerType.Ac3);
         Consider(Ac3Demuxer.Ac3Eac3Probe(lpd, expectEac3: true), "eac3", DemuxerType.Ac3);
-        Consider(IsFrameChainConvincing(CountDtsFrames(lpd, out bool dtsPastEnd), dtsPastEnd) ? MpegAudioDemuxer.AvprobeScoreExtension / 2 : 0, "dts", DemuxerType.Dts);
+        Consider(DtsDemuxer.DtsProbe(lpd), "dts", DemuxerType.Dts);
+        Consider(ShortenDemuxer.ShnProbe(lpd), "shn", DemuxerType.Shorten);
         Consider(MpegAudioDemuxer.Mp3ReadProbe(lpd), "mp3", DemuxerType.Mp3);
 
         if (nodat == NoDat.Id3GreaterProbe)
@@ -783,69 +901,86 @@ public static class DemuxerFactory
     }
 
     /// <summary>
-    /// True when 0x47 recurs at the 188-byte transport packet stride. Falls back to accepting a
-    /// single sync byte only when the caller supplied less than one packet of header, since
-    /// nothing better can be said at that length.
-    /// </summary>
-    private static bool IsMpegTsSyncPattern(ReadOnlySpan<byte> header)
-    {
-        const int PacketSize = 188;
-        if (header.Length < PacketSize * 2)
-            return true;
-
-        int checks = Math.Min(4, (header.Length - 1) / PacketSize);
-        for (int i = 1; i <= checks; i++)
-        {
-            if (header[i * PacketSize] != 0x47)
-                return false;
-        }
-        return true;
-    }
-
-    private const int ElementaryProbeFrames = 4;
-
-    /// <summary>
-    /// A chain is convincing when several frames link up, or when a single frame parsed cleanly
-    /// and its own length carried past the end of what we were given - there is nothing further to
-    /// check in that case, and refusing would reject any stream whose frames exceed the buffer.
-    /// </summary>
-    private static bool IsFrameChainConvincing(int frames, bool ranPastEnd) =>
-        frames >= 2 || (frames == 1 && ranPastEnd);
-
-    /// <summary>
-    /// Count linked DTS core frames at the head of an elementary stream.
+    /// <c>mpegts_probe</c> (libavformat/mpegts.c): how convincingly a buffer is a transport
+    /// stream, on any of its three packet strides.
     /// </summary>
     /// <remarks>
-    /// Only the big-endian 16-bit layout is probed. The other three - little-endian and the two
-    /// 14-bit forms - exist and Dca.ConvertBitstream handles them, but a raw file in one of them
-    /// is rare enough that probing for it is not worth the false positives, and a file that
-    /// reaches the pipeline undetected says so loudly rather than decoding to noise.
+    /// <para>
+    /// Scores the buffer in blocks of a hundred packets, taking the best of the 188, 192 and 204
+    /// byte strides for each block, and then combines the blocks two ways: a sum, scaled to what
+    /// ten blocks' worth would have been, and the single best block. A file long enough to hold
+    /// more than ten packets and a sum above six is a transport stream and nothing else, which is
+    /// why that case scores above everything a magic number can return; a short buffer that still
+    /// scores gets 2, enough to beat nothing and lose to a real signature.
+    /// </para>
+    /// <para>
+    /// <b>The window each stride is offered is the stride's own</b> - block <c>i</c> of the 192
+    /// test starts at <c>192 * i</c> and runs <c>192 * left</c> bytes - so the three are not
+    /// looking at the same bytes. That is deliberate: each is asked whether ITS layout holds over
+    /// the region that layout would cover.
+    /// </para>
     /// </remarks>
-    private static int CountDtsFrames(ReadOnlySpan<byte> data, out bool ranPastEnd)
+    private static int MpegTsProbe(ReadOnlySpan<byte> buf)
     {
-        ranPastEnd = false;
-        int offset = 0, frames = 0;
-        while (frames < ElementaryProbeFrames && offset + 18 <= data.Length)
+        const int CheckCount = 10;
+        const int CheckBlock = 100;
+        const int Ts = TsDemuxer.PacketSize;
+        const int Dvhs = TsDemuxer.DvhsPacketSize;
+        const int Fec = TsDemuxer.FecPacketSize;
+
+        int checkCount = buf.Length / Fec;
+        if (checkCount == 0)
+            return 0;
+
+        int maxScore = 0, sumScore = 0;
+
+        for (int i = 0; i < checkCount; i += CheckBlock)
         {
-            var header = default(MediaKernel.Core.Codecs.Audio.Dts.DcaCoreFrameHeader);
-            var reader = default(MediaKernel.Core.Codecs.MpegVideo.GetBitContext);
-            byte[] window = data.Slice(offset, Math.Min(32, data.Length - offset)).ToArray();
-            reader.InitGetBits8(window, window.Length);
+            int left = Math.Min(checkCount - i, CheckBlock);
 
-            if (MediaKernel.Core.Codecs.Audio.Dts.Dca.ParseCoreFrameHeader(ref header, ref reader)
-                != MediaKernel.Core.Codecs.Audio.Dts.DcaParseError.None)
-                break;
+            int score = TsDemuxer.Analyze(Window(buf, Ts * i, Ts * left), Ts, probe: true);
+            int dvhsScore = TsDemuxer.Analyze(Window(buf, Dvhs * i, Dvhs * left), Dvhs, probe: true);
+            int fecScore = TsDemuxer.Analyze(Window(buf, Fec * i, Fec * left), Fec, probe: true);
 
-            frames++;
-            offset += header.FrameSize;
-            if (offset > data.Length)
-            {
-                ranPastEnd = true;
-                break;
-            }
+            score = Math.Max(score, Math.Max(dvhsScore, fecScore));
+            sumScore += score;
+            maxScore = Math.Max(maxScore, score);
         }
-        return frames;
+
+        sumScore = sumScore * CheckCount / checkCount;
+        maxScore = maxScore * CheckCount / CheckBlock;
+
+        if (checkCount > CheckCount && sumScore > 6)
+            return AvprobeScoreMax + sumScore - CheckCount;
+        if (checkCount >= CheckCount && sumScore > 6)
+            return (AvprobeScoreMax / 2) + sumScore - CheckCount;
+        if (checkCount >= CheckCount && maxScore > 6)
+            return (AvprobeScoreMax / 2) + sumScore - CheckCount;
+        if (sumScore > 6)
+            return 2;
+        return 0;
     }
+
+    /// <summary>
+    /// A slice clamped to what the buffer actually holds. The C indexes past its own probe buffer
+    /// here for the wider strides and relies on the padding AVProbeData carries; a span cannot,
+    /// and an empty window simply scores nothing.
+    /// </summary>
+    private static ReadOnlySpan<byte> Window(ReadOnlySpan<byte> buf, int offset, int length)
+    {
+        if (offset >= buf.Length)
+            return default;
+        return buf.Slice(offset, Math.Min(length, buf.Length - offset));
+    }
+
+    /// <summary><c>AVPROBE_SCORE_MAX</c>.</summary>
+    private const int AvprobeScoreMax = 100;
+
+    // The DTS frame-chain heuristic that used to live here - ElementaryProbeFrames,
+    // IsFrameChainConvincing and CountDtsFrames - is gone: DtsDemuxer.DtsProbe is the
+    // translation of ffmpeg's dts_probe and does that job properly. The registry audit is
+    // what noticed the leftovers, by reporting a verified entry whose named member was
+    // never referenced; dead code behind a replaced heuristic is exactly what it is for.
 
     /// <summary>
     /// Create a demuxer for the specified type.
@@ -945,7 +1080,9 @@ public static class DemuxerFactory
             "flac" => DemuxerType.Flac,
             "dtshd" => DemuxerType.DtsHd,
             "dts" or "cpt" => DemuxerType.Dts,
+            "shn" => DemuxerType.Shorten,
             "tta" => DemuxerType.Tta,
+            "wv" => DemuxerType.WavPack,
             "xa" => DemuxerType.Xa,
             "pva" => DemuxerType.Pva,
             "nsv" => DemuxerType.Nsv,

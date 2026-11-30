@@ -38,6 +38,24 @@ public sealed class DecodePipelineOptions
     public int[]? SelectedTrackIndices { get; init; }
 
     /// <summary>
+    /// Open far enough to read the container and its durations, and construct NO DECODER.
+    /// </summary>
+    /// <remarks>
+    /// What a library scan needs. Indexing 50,000 files must not pay for a decoder per file - and
+    /// the duration, the track layout and the tags are all container-level facts that are known
+    /// before any decoder exists.
+    ///
+    /// The flag skips <c>CreateDecoders</c>, which is the pipeline's ONLY construction point for
+    /// them, so a metadata-only pipeline has null decoder fields and <see cref="HasDecoders"/>
+    /// returns false. That is a direct observable rather than a proxy: the gate asserts it instead
+    /// of inferring "no decoder was built" from a timing or an allocation figure.
+    ///
+    /// A metadata-only pipeline cannot decode. <c>RunAsync</c> on one would produce no frames, so
+    /// it is for scanning and nothing else.
+    /// </remarks>
+    public bool MetadataOnly { get; init; }
+
+    /// <summary>
     /// Worker threads for in-frame filter stages that can be parallelised. Zero, the default,
     /// keeps every stage on the decode thread.
     /// </summary>
@@ -156,12 +174,12 @@ public readonly struct DecodeProgress
 public sealed class DecodePipeline : IAsyncDisposable, IDisposable
 {
     /// <summary>
-    /// Bytes handed to the format probe. Large enough for MPEG-TS to check the sync byte at four
-    /// 188-byte packet boundaries, and for several elementary audio frames to be chained - a
-    /// 320 kbps MP3 frame alone is over 1 KB and an AC-3 frame reaches 3840 bytes, so a small
-    /// buffer silently fails to identify perfectly ordinary files.
+    /// Bytes handed to the format probe - <see cref="DemuxerFactory.ProbeHeaderSize"/>, which
+    /// is where the size and the reasons for it now live. It was a private copy here, and
+    /// DemuxerFactory.ProbeAsync meanwhile read twelve bytes, so the same file was identified
+    /// by playback and not by the probe.
     /// </summary>
-    private const int ProbeHeaderSize = 16384;
+    private const int ProbeHeaderSize = DemuxerFactory.ProbeHeaderSize;
 
     /// <summary>Track index reported for the single track of an elementary audio stream.</summary>
     private const int ElementaryAudioTrackIndex = 0;
@@ -207,6 +225,16 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
     // Decoders
     private IVideoDecoder? videoDecoder;
     private IAudioDecoder? audioDecoder;
+
+    /// <summary>
+    /// Whether any decoder was constructed for this pipeline.
+    /// </summary>
+    /// <remarks>
+    /// Exists so a scan's central claim can be ASSERTED rather than inferred. "This path does not
+    /// build a decoder" is otherwise checked by proxy - a timing, an allocation count - and a
+    /// proxy is what lets a regression through while the numbers still look plausible.
+    /// </remarks>
+    public bool HasDecoders => videoDecoder is not null || audioDecoder is not null;
 
     // Track routing
     private int videoTrackIndex = -1;
@@ -293,10 +321,36 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
     private long streamStartTicks;
 
     /// <summary>
+    /// Whether a start position past the beginning was asked for - the condition that makes
+    /// this a seek.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>A start of ZERO is the beginning of the stream, not a seek to it, and the two are not
+    /// the same thing.</b> ffmpeg's own <c>-ss 0</c> does seek: it flushes, which clears
+    /// <c>skip_samples</c>, so the container's priming is never applied and the output starts
+    /// 1,016 samples earlier than the same command without <c>-ss</c> - measured on
+    /// Video-H265-AAC.mkv, 187,936 bytes against 192,000. That is a consequence of flushing
+    /// rather than an intention, and a caller that says "start at zero" means the start of the
+    /// stream, so this treats it as no seek at all: the priming applies and nothing is trimmed
+    /// off the front.
+    /// </para>
+    /// <para>
+    /// It also removes a trap. The window trim drops samples whose timestamps are negative, and
+    /// after the CodecDelay shift the first block of a Matroska stream HAS a negative timestamp
+    /// - so the trim was silently doing the priming's job with the wrong number, quantised to
+    /// the container's millisecond grid: 1,008 samples where the priming is 1,024, and 336 where
+    /// it is 312. Both files were out by exactly that difference.
+    /// </para>
+    /// </remarks>
+    private bool SeeksPastStart
+        => options.StartTime.HasValue && options.StartTime.Value > TimeSpan.Zero;
+
+    /// <summary>
     /// Where the window starts on the container's own clock, or null when none was asked for.
     /// </summary>
     private long? TrimStartTicks
-        => options.StartTime.HasValue ? options.StartTime.Value.Ticks + streamStartTicks : null;
+        => SeeksPastStart ? options.StartTime!.Value.Ticks + streamStartTicks : null;
 
     // ── The container's own discards: an edit list, not the caller's window ─────────────
     // ffmpeg carries these on the packet - AV_PKT_DATA_SKIP_SAMPLES side data and
@@ -623,7 +677,10 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
         switch (probe.Type)
         {
             case DemuxerType.Mp4:
-                mp4 = new Mp4Demuxer(stream);
+                // MetadataOnly reaches the DEMUXER too, not only the decoders. Skipping decoder
+                // construction saves the decode; skipping the sample tables saves the index, which
+                // for a 38-second MOV with 420,105 PCM frames was 48MB of the 48MB a scan spent.
+                mp4 = new Mp4Demuxer(stream, options.MetadataOnly);
                 if (!mp4.Initialize())
                     throw new InvalidDataException("Failed to initialize MP4 demuxer");
                 break;
@@ -635,7 +692,7 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
                 break;
 
             case DemuxerType.Avi:
-                avi = new AviDemuxer(stream);
+                avi = new AviDemuxer(stream, options.MetadataOnly);
                 avi.Initialize();
                 break;
 
@@ -693,6 +750,19 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
                 if (!ac3.Parse())
                     throw new InvalidDataException("Failed to initialize AC-3 demuxer");
                 elementary = new Ac3AudioSource(ac3);
+                break;
+            }
+
+            // A Shorten file is one unbroken Rice-coded bitstream with no framing, so the
+            // demuxer hands over chunks and the decoder frames them. The rate and channel count
+            // come from the verbatim RIFF or AIFF header the demuxer parses up front, because
+            // this pipeline asks for them before the first sample is decoded.
+            case DemuxerType.Shorten:
+            {
+                var shn = new ShortenDemuxer(stream);
+                if (!shn.Parse())
+                    throw new InvalidDataException("Failed to initialize Shorten demuxer");
+                elementary = new ShortenAudioSource(shn);
                 break;
             }
 
@@ -794,6 +864,76 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
                 break;
             }
 
+            // DSD, through a DSF. The header states the rate, channel count and bit order and the
+            // packets state nothing, so reading it is what makes the stream decodable at all.
+            case DemuxerType.Dsf:
+            {
+                var dsf = new DsfDemuxer(stream);
+
+                if (!dsf.Initialize())
+                    throw new InvalidDataException("the DSF header could not be read.");
+
+                elementary = new DsfAudioSource(dsf);
+                break;
+            }
+
+            // Monkey's Audio. Its frames are located entirely by a seek table in the header, so
+            // reading that header is not optional the way it would be for a format you can scan:
+            // without it there is no way to find a single packet. Four lines, and without them a
+            // decoder that is bit-exact against ffmpeg across 14.6 million samples would be
+            // reachable by nothing at all.
+            case DemuxerType.Ape:
+            {
+                var ape = new ApeDemuxer(stream);
+
+                if (!ape.Initialize())
+                    throw new InvalidDataException("the APE header could not be read.");
+
+                elementary = new ApeAudioSource(ape);
+                break;
+            }
+
+            // WavPack. Every block states its own rate, width and channel count, so there
+            // is no extradata - and this case is what makes the codec reachable at all.
+            // Each of the functions behind it is verified against FFmpeg own C, which would
+            // have been worth nothing to a listener without these four lines.
+            case DemuxerType.WavPack:
+            {
+                var wv = new WvDec(stream);
+                wv.ReadHeader();
+                elementary = new WavPackAudioSource(wv);
+                break;
+            }
+
+            // Musepack SV7. Its frames are not byte-aligned - each begins with a 20-bit length at
+            // a running bit offset - so the whole file is walked at open time and there is no way
+            // to find a packet without it. Four lines, and without them a decoder bit-exact
+            // against ffmpeg over 15.6 million samples per channel would be reachable by nothing.
+            case DemuxerType.Musepack:
+            {
+                var mpc = new MpcDemuxer(stream);
+
+                if (!mpc.Initialize())
+                    throw new InvalidDataException("the Musepack SV7 header could not be read.");
+
+                elementary = new MpcAudioSource(mpc);
+                break;
+            }
+
+            // Musepack SV8, whose packets each hold up to sixty-four frames - the decoder's
+            // adapter is what unrolls them. Without this case the three SV8 files in the corpus
+            // were declared refusals in two sweeps; those entries come out with it.
+            case DemuxerType.Musepack8:
+            {
+                var mpc8 = new Mpc8Demuxer(stream);
+
+                if (!mpc8.Initialize())
+                    throw new InvalidDataException("the Musepack SV8 header could not be read.");
+
+                elementary = new Mpc8AudioSource(mpc8);
+                break;
+            }
+
             // THE VIDEO HALF OF THE ELEMENTARY PATH. Each of these had a working demuxer
             // and no way into this method, so the codec behind it was unplayable: IVF holds
             // every VP8, VP9 and AV1 test vector in this tree, and VC-1 and MPEG-4 Part 2
@@ -870,7 +1010,13 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
 
         var pipeline = new DecodePipeline(stream, ownsStream, mp4, mkv, avi, ps, ts, flv, ogg, asf, elementary, elementaryVideo, multiTrack, probe.Type, options);
         pipeline.DiscoverTracks();
-        pipeline.CreateDecoders();
+
+        // Skipped for a scan, and this is the only place the pipeline constructs a decoder - so
+        // skipping it is the whole of what MetadataOnly means, and HasDecoders below reports the
+        // consequence directly rather than leaving the gate to infer it.
+        if (!options.MetadataOnly)
+            pipeline.CreateDecoders();
+
         return pipeline;
     }
 
@@ -932,7 +1078,7 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
         // Seek to start time if specified, EARLIER than asked by SeekPreRoll - see the note on
         // the constant. The trim below discards the difference to the sample, so the extra
         // costs decode time and changes no output.
-        if (options.StartTime.HasValue)
+        if (SeeksPastStart)
         {
             double target = Math.Max(
                 0,
@@ -1161,12 +1307,59 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
     /// to throw away before the first one the timeline presents.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// Read from the demuxer rather than carried on a packet, which is where ffmpeg puts it
-    /// (<c>AV_PKT_DATA_SKIP_SAMPLES</c> on the first packet, and again after every seek). Only
-    /// MP4 states it, in its edit list; every other demuxer here reports zero.
+    /// (<c>AV_PKT_DATA_SKIP_SAMPLES</c> on the first packet, and again after every seek).
+    /// </para>
+    /// <para>
+    /// Two sources state it. MP4 names it in its edit list, and an elementary MP3 names it in
+    /// the LAME extension of its Xing tag. This comment used to say "Only MP4 states it … every
+    /// other demuxer here reports zero", which was true when it was written and stopped being
+    /// true when the MP3 side was parsed. They are mutually exclusive in practice — a file is
+    /// either an MP4 or a bare elementary stream — so the order of these two checks is not a
+    /// precedence decision.
+    /// </para>
     /// </remarks>
     private long ContainerSkipSamples()
     {
+        if (elementaryAudio is not null)
+            return elementaryAudio.StartSkipSamples;
+
+        // MATROSKA'S CODECDELAY, AND ONLY WHEN THE STREAM IS PLAYED FROM THE START. The C
+        // sets sti->skip_samples from par->initial_padding once, at header parse, and
+        // ff_read_frame_flush - which every seek goes through - sets it back to zero. The
+        // separate start_skip_samples field, which IS re-applied when a packet's pts is 0, is
+        // what Ogg and MP3 use; matroskadec.c does not touch it. So a seeked Matroska stream
+        // skips nothing, and the priming is handled entirely by the timestamp shift the
+        // demuxer applies to every block.
+        if (mkvDemuxer is not null)
+        {
+            if (SeeksPastStart)
+                return 0;
+
+            foreach (var mkvTrack in mkvDemuxer.Tracks)
+            {
+                if (mkvTrack.TrackNumber != audioTrackIndex)
+                    continue;
+
+                // OPUS SPENDS ITS OWN PRIMING, so counting the container's would skip it
+                // twice - measured as a window 312 samples short, which is this file's
+                // pre-skip exactly. ffmpeg divides the work the other way: libavformat turns
+                // CodecDelay into skip_samples and the Opus decoder discards nothing, while
+                // OpusDecoder here consumes the OpusHead's PreSkip from its own CodecPrivate,
+                // which is what the Ogg path has always relied on. The two quantities are the
+                // same number - a Matroska muxer writes CodecDelay FROM the pre-skip - and the
+                // gate asserts that equality rather than trusting this comment.
+                if (mkvTrack.CodecId is not null
+                    && mkvTrack.CodecId.StartsWith("A_OPUS", StringComparison.Ordinal))
+                    return 0;
+
+                return mkvTrack.InitialPaddingSamples;
+            }
+
+            return 0;
+        }
+
         if (mp4Demuxer is null || audioTrackIndex < 0 || audioTrackIndex >= mp4Demuxer.Tracks.Count)
             return 0;
 
@@ -1997,12 +2190,27 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
         totalDurationTicks = (long)(durationMs * TimeSpan.TicksPerMillisecond);
         streamStartTicks = DiscoverStreamStart();
 
-        // The MPEG containers state 90 kHz timestamps; every other demuxer here hands this
-        // pipeline ticks, and a tick is fine enough that a timestamp in them stands for one
-        // sample position and not an interval.
-        containerTimestampRate = psDemuxer != null || tsDemuxer != null
-            ? 90_000
-            : TimeSpan.TicksPerSecond;
+        // THE CLOCK A CONTAINER REALLY STATES, not the one its demuxer hands over. The MPEG
+        // containers state 90 kHz. Matroska states a TimestampScale in nanoseconds - one
+        // millisecond in every file here - and its blocks carry whole multiples of it, so a
+        // block timestamp stands for an interval 48 samples wide at 48 kHz however many ticks
+        // it is converted into. Saying otherwise cost 31 samples: RescaleDelta simple-rounds
+        // when the container's clock is finer than a tick, so every frame resynchronised onto
+        // the millisecond grid instead of accumulating, and a two-second window after a seek
+        // came out 95,968 samples where ffmpeg gives exactly 96,000 - at every offset whose
+        // AAC frame boundary does not land on a whole millisecond, which is every other minute.
+        // ffmpeg passes av_rescale_delta the stream's own time base for precisely this reason.
+        containerTimestampRate = (psDemuxer, tsDemuxer, mkvDemuxer) switch
+        {
+            (not null, _, _) or (_, not null, _) => 90_000,
+
+            // 1e9 / TimestampScale: 1,000,000 ns gives 1 kHz. Guarded, because a file may
+            // state a scale that does not divide a second.
+            (_, _, not null) when mkvDemuxer.TimestampScale > 0
+                => Math.Max(1, (long)(1_000_000_000UL / mkvDemuxer.TimestampScale)),
+
+            _ => TimeSpan.TicksPerSecond,
+        };
     }
 
     /// <summary>
@@ -2468,8 +2676,13 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
     private void DiscoverAsfTracks()
     {
         var info = asfDemuxer!.Parse();
-        asfTotalMilliseconds = info.PlayDuration / (double)TimeSpan.TicksPerMillisecond
-                               - info.PrerollMilliseconds;
+        // PlayDurationPresent, not PlayDuration: the header's figure describes the stream the
+        // writer intended, and a truncated file still carries it. A seek bar drawn against the
+        // declared duration of a cut file is a lying seek bar - ours said 60 s for 9.6 s of
+        // audio - and ffprobe reports the shorter figure too.
+        // PlayDurationPresent already has the preroll removed and is scaled to the data the
+        // file actually holds, so nothing further comes off here.
+        asfTotalMilliseconds = info.PlayDurationPresent / (double)TimeSpan.TicksPerMillisecond;
 
         foreach (var track in info.Streams)
         {

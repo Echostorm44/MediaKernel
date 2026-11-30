@@ -10,6 +10,8 @@
 
 using System;
 
+using MediaKernel.Core.Codecs.Audio.Flac;
+
 namespace MediaKernel.Core.Codecs.AAC.Encoder;
 
 /// <summary><c>enum WindowSequence</c>.</summary>
@@ -189,6 +191,126 @@ internal sealed class AacEncContext
 
     /// <summary><c>reorder_map</c>: lavc channel order to AAC channel order.</summary>
     public byte[] ReorderMap = [];
+
+    // ── what the encoder OBJECT needs: aac_encode_init fills these, aac_encode_frame drives
+    //    them. Everything above was enough for the stages on their own. ──
+
+    /// <summary><c>cpe</c>: one element per entry in <see cref="ChanMap"/>'s count.</summary>
+    public AacChannelElement[] Cpe = [];
+
+    /// <summary>
+    /// <c>chan_map</c>: entry 0 is how many elements the frame has, and the entries after it
+    /// are those elements' types. Not a channel count - a stereo stream's map is {1, TYPE_CPE}.
+    /// </summary>
+    public byte[] ChanMap = [];
+
+    /// <summary>
+    /// <c>lambda</c>: the rate-control state, carried across frames. It is the one piece of
+    /// encoder state a frame both reads and writes, which is why a frame encoded on its own
+    /// does not match the same frame encoded in sequence.
+    /// </summary>
+    public float Lambda;
+
+    /// <summary>
+    /// <c>last_frame_pb_count</c>: how many bits the previous frame used, which seeds the
+    /// psychoacoustic model's bit reservoir for this one.
+    /// </summary>
+    public int LastFramePbCount;
+
+    /// <summary><c>psy</c>, with the 3GPP model's own state merged in - see PsyModel.</summary>
+    public readonly AacPsy Psy = new();
+
+    /// <summary><c>coder</c>, reduced to which quantiser search to run.</summary>
+    public AacCoderKind Coder;
+
+    /// <summary><c>cur_channel</c>: which channel the stages are working on.</summary>
+    public int CurChannel;
+
+    /// <summary><c>cur_type</c>: the element type being coded, which mid/side consults.</summary>
+    public int CurType;
+
+    /// <summary><c>lambda_sum</c> and <c>lambda_count</c>, for the average quality the C logs
+    /// at the end. Kept because a drifting average is the cheapest sign the rate control is
+    /// not settling.</summary>
+    public double LambdaSum;
+
+    /// <summary>See <see cref="LambdaSum"/>.</summary>
+    public int LambdaCount;
+
+    /// <summary>
+    /// <c>random_state</c>: the noise-substitution generator, seeded to 0x1f2e3d4c. Carried
+    /// across frames and across channels, so it is encoder state and not per-frame scratch.
+    /// </summary>
+    public int RandomState;
+
+    /// <summary><c>lpc</c>: the LPC context temporal noise shaping reuses every frame.</summary>
+    public Lpc? LpcContext;
+
+    /// <summary>
+    /// <c>avctx->frame_num</c>. It belongs to libavcodec's generic encode loop rather than to
+    /// the codec, and <c>aac_encode_frame</c> reads it: the first frame returns early, having
+    /// only filled the overlap.
+    /// </summary>
+    public long FrameNum;
+
+    /// <summary>
+    /// How many input samples are buffered but not yet encoded - <c>afq.remaining_samples</c>
+    /// reduced to the one thing <c>aac_encode_frame</c> asks it. The audio frame queue also
+    /// carries timestamps, and this port has no AVPacket to put them on: the caller owns
+    /// timestamps, so only the flush-termination role is kept.
+    /// </summary>
+    public int RemainingSamples;
+
+    /// <summary>The audio specific config, as <c>aac_encode_init</c> produced it.</summary>
+    public byte[] Extradata = [];
+
+    // ── scratch, allocated once. Per-frame allocation is a defect in this project, and these
+    //    are large: the twoloop scratch alone is several kilobytes. ──
+
+    /// <summary>Scratch for the trellis codebook search.</summary>
+    public AacCoderTrellis.Scratch? TrellisScratch;
+
+    /// <summary>Scratch for the band cost functions.</summary>
+    public AacCoder.BandCostScratch? BandScratch;
+
+    /// <summary>The band cost cache, which the quantiser searches share.</summary>
+    public AacCoder.BandCostCache? BandCache;
+
+    /// <summary>Scratch for the two-loop quantiser search.</summary>
+    public AacCoderTwoloop.Scratch? TwoloopScratch;
+
+    /// <summary>
+    /// <c>windows[AAC_MAX_CHANNELS]</c>: the window decision per channel, made in the first
+    /// pass over the elements and read again in the rate-control loop - which is why it is a
+    /// frame-lifetime array rather than a local in either loop.
+    /// </summary>
+    public AacPsy.WindowInfo[] Windows = [];
+
+    /// <summary>
+    /// <c>ff_swb_offset_1024[samplerate_index]</c>, fetched once at init because the accessor
+    /// allocates. The C stores a pointer to the static table on each ICS; this port copies the
+    /// values into the ICS's own array, so the source has to live somewhere that is not a
+    /// per-frame call.
+    /// </summary>
+    public int[] SwbOffsetLong = [];
+
+    /// <summary><c>ff_swb_offset_128[samplerate_index]</c>, likewise.</summary>
+    public int[] SwbOffsetShort = [];
+
+    /// <summary>
+    /// How many times the rate control has rejected an attempt and restored the spectrum from
+    /// <c>pcoeffs</c> to try again.
+    /// </summary>
+    /// <remarks>
+    /// Counted because that restore loop carries a deliberate copy of an FFmpeg bug - it reads
+    /// a stale element tag - and a quirk on a path that never runs is not verified, it is only
+    /// untested. One increment per rejected frame attempt, which is nowhere near a per-block
+    /// path, so it costs nothing worth measuring.
+    /// </remarks>
+    public int RateControlRestores;
+
+    /// <summary>How many extra rate-control attempts have been made in total.</summary>
+    public int RateControlRetries;
 }
 
 /// <summary><c>Pulse</c>: up to four spectral corrections coded outside the codebooks.</summary>
@@ -296,8 +418,51 @@ internal sealed class AacChannelElement
 /// than a context object, because these five values are all of libavcodec's encoder
 /// configuration that the translated stages touch, and they never change within a frame.
 /// </summary>
+/// <summary>
+/// <c>AAC_CODER_*</c>: which quantiser search the encoder runs.
+/// </summary>
+/// <remarks>
+/// <para>
+/// This enum, plus the one dispatch that reads it, is all that remains of
+/// <c>ff_aac_coders</c>. That table is <c>AACCoefficientsEncoder[AAC_CODER_NB]</c> - two rows of
+/// eleven function pointers - and <b>the two rows differ in exactly one slot</b>,
+/// <c>search_for_quantizers</c>. The other ten entries are literally the same function in both
+/// rows, and every call site guards them with a null check that can never fail because both
+/// rows populate them.
+/// </para>
+/// <para>
+/// So the table collapses to a choice between two functions and ten direct calls, which is a
+/// recorded divergence rather than a shortcut: keeping a table of function pointers whose only
+/// varying element is one slot would add indirection the C only has because C has no better way
+/// to write it.
+/// </para>
+/// </remarks>
+internal enum AacCoderKind
+{
+    /// <summary><c>AAC_CODER_TWOLOOP</c>, the encoder's default. <b>Zero</b>, as the C's
+    /// unnumbered enum makes it, and the value is load-bearing: it indexes
+    /// <c>ff_aac_coders</c>.</summary>
+    Twoloop = 0,
+
+    /// <summary><c>AAC_CODER_FAST</c>.</summary>
+    Fast = 1,
+}
+
 internal readonly struct AacEncoderSettings
 {
+    /// <summary>
+    /// Exists only so that <see cref="BitRateTolerance"/> can carry FFmpeg's default rather
+    /// than C#'s zero, which a struct is not allowed to do without a declared constructor.
+    /// </summary>
+    /// <remarks>
+    /// <b><c>default(AacEncoderSettings)</c> still bypasses this</b>, as it bypasses the
+    /// <c>required</c> members, and would select strict bit-rate control. Every construction
+    /// here goes through an object initialiser, which does run it.
+    /// </remarks>
+    public AacEncoderSettings()
+    {
+    }
+
     public required int SampleRate { get; init; }
 
     /// <summary><c>bit_rate</c>, which is 64-bit in the C and is used in double arithmetic.</summary>
@@ -319,8 +484,53 @@ internal readonly struct AacEncoderSettings
     /// </summary>
     public int GlobalQuality { get; init; }
 
-    /// <summary><c>options.mid_side</c>.</summary>
+    /// <summary>
+    /// <c>options.mid_side != 0</c>: mid/side is permitted at all.
+    /// </summary>
+    /// <remarks>
+    /// The C's <c>mid_side</c> is an int with THREE states - -1 to decide per band, 0 off, 1 to
+    /// force it on every band of a common window - and every place that reads it as a condition
+    /// gets a true for both -1 and 1, since -1 is truthy in C. That is why this stays the plain
+    /// "permitted" flag and <see cref="MidSideSearch"/> carries the -1 apart from it: one int
+    /// read two ways becomes two booleans read one way each. The invariant is that
+    /// <see cref="MidSideSearch"/> implies this.
+    /// </remarks>
     public bool MidSide { get; init; }
+
+    /// <summary>
+    /// <c>options.mid_side == -1</c>: search for the mid/side decision band by band rather
+    /// than forcing it on.
+    /// </summary>
+    /// <remarks>
+    /// This is the encoder's default. With it off and <see cref="MidSide"/> on, the C sets the
+    /// whole mask - <c>memset(cpe->ms_mask, 1, ...)</c> - for any common-window pair, which is
+    /// a different encode, not a faster route to the same one.
+    /// </remarks>
+    public bool MidSideSearch { get; init; }
+
+    /// <summary><c>options.tns</c>: temporal noise shaping.</summary>
+    public bool Tns { get; init; }
+
+    /// <summary><c>options.pce</c>: force a program config element even for a standard layout.</summary>
+    public bool ForcePce { get; init; }
+
+    /// <summary><c>options.coder</c>: which quantiser search to run.</summary>
+    public AacCoderKind Coder { get; init; }
+
+    /// <summary>
+    /// <c>bit_rate_tolerance</c>. <b>Zero does not mean "default", it selects a different rate
+    /// control</b> - the strict one, which re-encodes the whole frame with a smaller lambda
+    /// until it fits.
+    /// </summary>
+    /// <remarks>
+    /// FFmpeg's own default is AVOption <c>bt</c>'s, <c>AV_CODEC_DEFAULT_BITRATE * 20</c> =
+    /// 4,000,000, which a context built by libavcodec always carries; the strict branch is
+    /// therefore not something a normal encode reaches. It is worth knowing that with the
+    /// two-loop coder the strict loop is not guaranteed to terminate - a shadow context left at
+    /// zero by a memset ran for five minutes without finishing a frame - so this defaults to
+    /// FFmpeg's value rather than to C#'s zero.
+    /// </remarks>
+    public int BitRateTolerance { get; init; } = 200_000 * 20;
 
     /// <summary><c>options.pns</c>: perceptual noise substitution.</summary>
     public bool Pns { get; init; }

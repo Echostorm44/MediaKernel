@@ -224,6 +224,25 @@ namespace MediaKernel.Core.Audio
     {
         /// <summary>Initializes the audio output with the specified format.</summary>
         bool Initialize(AudioFormat format);
+
+        /// <summary>
+        /// The format this sink would rather be given, or null when it will take whatever it is
+        /// offered and convert internally.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// Null by default, so a sink that does not care is unaffected. It exists because one
+        /// that does care cannot say so otherwise, and the consequence is silence rather than an
+        /// error: shared-mode WASAPI converts behind <see cref="Initialize"/> through the system
+        /// mixer, while <b>exclusive mode has no converter at all</b> — so a 44.1 kHz file on a
+        /// device opened at 48 kHz simply does not play.
+        /// </para>
+        /// <para>
+        /// A caller that honours this builds an <c>AudioOutputChain</c> from the decoded format
+        /// to this one. A caller that ignores it behaves exactly as before.
+        /// </para>
+        /// </remarks>
+        AudioFormat? PreferredFormat => null;
         
         /// <summary>Starts audio playback.</summary>
         void Start();

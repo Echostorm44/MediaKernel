@@ -94,6 +94,209 @@ public sealed class DtsDemuxer : IDisposable
     /// </summary>
     /// <param name="stream">Stream to probe (position will be reset).</param>
     /// <returns>Probe result with detection info.</returns>
+    /// <summary>
+    /// <c>dts_probe</c> (libavformat/dtsdec.c): how convincingly a buffer is DTS.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>It replaces a frame-chain test that scored half what ffmpeg scores</b>, which made DTS
+    /// lose ties it should win: the chain test could only return
+    /// <c>AVPROBE_SCORE_EXTENSION / 2</c>, while every other raw probe in the same vote can
+    /// return more.
+    /// </para>
+    /// <para>
+    /// <b>It counts markers rather than following a chain, and the counting is per sample rate.</b>
+    /// The marker index is the sync-word kind plus four times the header's <c>sr_code</c>, so
+    /// sixteen frames that agree on both beat sixteen scattered sync words that do not - which
+    /// is what a chain test cannot tell apart.
+    /// </para>
+    /// <para>
+    /// <b>The scan STARTS at 4096 bytes in</b>, not at zero. That is deliberate in the C and is
+    /// the opposite of what a chain test does: a buffer whose DTS frames begin immediately is
+    /// also a buffer whose first 4 KiB could be anything, and skipping it costs nothing when a
+    /// real stream has a frame every few kilobytes.
+    /// </para>
+    /// <para>
+    /// <b>The <c>diff</c> test is a silence rejector and it is load-bearing.</b> It sums the
+    /// absolute difference between 16-bit values four bytes apart and requires an average above
+    /// 600: a buffer of zeroes or of a slowly varying constant can accumulate sync words by
+    /// chance, and without this it would be reported as DTS. The EXSS path has no such test
+    /// because its header carries a CRC.
+    /// </para>
+    /// </remarks>
+    public static int DtsProbe(ReadOnlySpan<byte> buf)
+    {
+        const int CoreFrameHeaderSize = 18;     // DCA_CORE_FRAME_HEADER_SIZE
+
+        if (buf.Length < 6)
+            return 0;
+
+        uint state = 0xFFFFFFFFu;
+        Span<int> markers = stackalloc int[4 * 16];
+        markers.Clear();
+
+        int exssMarkers = 0, exssNextPos = 0;
+        long diff = 0;
+        int diffCount = 1;
+
+        var header = new byte[CoreFrameHeaderSize + 64];
+        var converted = new byte[CoreFrameHeaderSize + 64];
+
+        for (int pos = Math.Min(4096, buf.Length); pos < buf.Length - 2; pos += 2)
+        {
+            state = (state << 16) | (uint)((buf[pos] << 8) | buf[pos + 1]);
+
+            if (pos >= 4)
+            {
+                // AV_RL16 on both, and the C only accumulates when at least one is non-zero -
+                // so a run of zeroes raises neither the sum nor the count.
+                int here = buf[pos] | (buf[pos + 1] << 8);
+                int back = buf[pos - 4] | (buf[pos - 3] << 8);
+
+                if (here != 0 || back != 0)
+                {
+                    diff += Math.Abs((short)here - (short)back);
+                    diffCount++;
+                }
+            }
+
+            // ── Extension substream ──────────────────────────────────────────
+            if (state == MediaKernel.Core.Codecs.Audio.Dts.DcaSyncwords.Substream)
+            {
+                if (pos < exssNextPos)
+                    continue;
+
+                // The C reads 96 bits from buf - 2, which is where the sync word starts.
+                int at = pos - 2;
+                if (at < 0 || at + 12 > buf.Length)
+                    continue;
+
+                // skip_bits_long(&gb, 42), then three fields. Read inline rather than through
+                // a local function, because a Span cannot be captured by one.
+                int bitPos = 42;
+                int wideHdr = 0, hdrSize = 0, frameSize = 0;
+
+                for (int field = 0; field < 3; field++)
+                {
+                    int width = field switch
+                    {
+                        0 => 1,
+                        1 => 8 + (4 * wideHdr),
+                        _ => 16 + (4 * wideHdr),
+                    };
+
+                    int value = 0;
+                    for (int i = 0; i < width; i++)
+                    {
+                        int byteIndex = at + ((bitPos + i) >> 3);
+                        int bitIndex = 7 - ((bitPos + i) & 7);
+                        int bit = byteIndex < buf.Length ? (buf[byteIndex] >> bitIndex) & 1 : 0;
+                        value = (value << 1) | bit;
+                    }
+
+                    bitPos += width;
+
+                    if (field == 0) wideHdr = value;
+                    else if (field == 1) hdrSize = value + 1;
+                    else frameSize = value + 1;
+                }
+
+                if ((hdrSize & 3) != 0 || (frameSize & 3) != 0)
+                    continue;
+                if (hdrSize < 16 || frameSize < hdrSize)
+                    continue;
+                if (pos - 2 + hdrSize > buf.Length)
+                    continue;
+
+                // av_crc(AV_CRC_16_CCITT, 0xffff, buf + 3, hdr_size - 5) - over the header
+                // after the sync word and the CRC field itself, and it must come out zero.
+                var crcRegion = new byte[hdrSize - 5];
+                buf.Slice(pos + 1, hdrSize - 5).CopyTo(crcRegion);
+
+                if (MediaKernel.Core.Codecs.Audio.Dts.DcaCore.Crc16Ccitt(crcRegion, 0,
+                                                                         hdrSize - 5) != 0)
+                    continue;
+
+                // A marker only counts when it lands exactly where the last frame said it
+                // would; anything else DECREMENTS, so scattered sync words cannot accumulate.
+                if (pos == exssNextPos)
+                    exssMarkers++;
+                else
+                    exssMarkers = Math.Max(1, exssMarkers - 1);
+
+                exssNextPos = pos + frameSize;
+                continue;
+            }
+
+            // ── Core, in its four framings ───────────────────────────────────
+            int second = pos + 2 < buf.Length - 1
+                ? (buf[pos + 2] << 8) | buf[pos + 3]
+                : 0;
+
+            int marker;
+            if (state == MediaKernel.Core.Codecs.Audio.Dts.DcaSyncwords.CoreBe && (second & 0xFC00) == 0xFC00)
+                marker = 0;
+            else if (state == MediaKernel.Core.Codecs.Audio.Dts.DcaSyncwords.CoreLe && (second & 0x00FC) == 0x00FC)
+                marker = 1;
+            else if (state == MediaKernel.Core.Codecs.Audio.Dts.DcaSyncwords.Core14BBe && (second & 0xFFF0) == 0x07F0)
+                marker = 2;
+            else if (state == MediaKernel.Core.Codecs.Audio.Dts.DcaSyncwords.Core14BLe && (second & 0xF0FF) == 0xF007)
+                marker = 3;
+            else
+                continue;
+
+            if (pos - 2 + CoreFrameHeaderSize > buf.Length)
+                continue;
+
+            Array.Clear(header);
+            Array.Clear(converted);
+            buf.Slice(pos - 2, CoreFrameHeaderSize).CopyTo(converted);
+
+            int ret = MediaKernel.Core.Codecs.Audio.Dts.Dca.ConvertBitstream(
+                converted.AsSpan(0, CoreFrameHeaderSize), header);
+
+            if (ret < 0)
+                continue;
+
+            var parsed = default(MediaKernel.Core.Codecs.Audio.Dts.DcaCoreFrameHeader);
+            if (MediaKernel.Core.Codecs.Audio.Dts.Dca.ParseCoreFrameHeaderPublic(
+                    ref parsed, header, ret)
+                != MediaKernel.Core.Codecs.Audio.Dts.DcaParseError.None)
+                continue;
+
+            // The sample rate is part of the marker, so frames that disagree about it do not
+            // reinforce each other.
+            marker += 4 * parsed.SrCode;
+
+            if ((uint)marker < (uint)markers.Length)
+                markers[marker]++;
+        }
+
+        if (exssMarkers > 3)
+            return AvprobeScoreExtension + 1;
+
+        int sum = 0, max = 0;
+        for (int i = 0; i < markers.Length; i++)
+        {
+            sum += markers[i];
+            if (markers[max] < markers[i])
+                max = i;
+        }
+
+        if (markers[max] > 3
+            && buf.Length / markers[max] < 32 * 1024
+            && markers[max] * 4 > sum * 3
+            && diff / diffCount > 600)
+        {
+            return AvprobeScoreExtension + 1;
+        }
+
+        return 0;
+    }
+
+    /// <summary><c>AVPROBE_SCORE_EXTENSION</c>.</summary>
+    public const int AvprobeScoreExtension = 50;
+
     public static DtsProbeResult Probe(Stream stream)
     {
         if (!stream.CanSeek)

@@ -36,6 +36,32 @@ public enum PlaylistFormat
 /// </summary>
 public static class PlaylistSerializer
 {
+    /// <summary>
+    /// UTF-8 without a byte order mark, which is what every format written here wants.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>The BOM is forbidden, not merely untidy.</b> RFC 8216 §4.1 says a playlist file "MUST
+    /// be encoded in UTF-8" and "MUST NOT contain any Byte Order Mark", and that clients SHOULD
+    /// fail to parse one that does. <see cref="Encoding.UTF8"/> emits a BOM, so that is the one
+    /// UTF-8 encoding this file must never use.
+    /// </para>
+    /// <para>
+    /// It also settles a disagreement between the two <c>Save</c> overloads: the file one went
+    /// through <c>File.WriteAllText</c> with <see cref="Encoding.UTF8"/> and emitted a BOM, while
+    /// the stream one called <c>GetBytes</c> on the same encoding, which does not - so the same
+    /// playlist came out as different bytes depending on which overload you called. One encoding
+    /// used by both removes the question.
+    /// </para>
+    /// <para>
+    /// The non-UTF-8 formats previously used <see cref="Encoding.Default"/>, which on .NET is
+    /// already UTF-8 without a BOM. Naming it is not a behaviour change; it stops the file
+    /// depending on a property whose value differed on .NET Framework and reads as if a system
+    /// codepage were intended.
+    /// </para>
+    /// </remarks>
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
     private const string M3UHeader = "#EXTM3U";
     private const string ExtInfPrefix = "#EXTINF:";
     private const string PlsHeader = "[playlist]";
@@ -113,8 +139,8 @@ public static class PlaylistSerializer
             _ => throw new NotSupportedException($"Unsupported playlist format: {format}")
         };
 
-        var encoding = format == PlaylistFormat.M3U8 || format == PlaylistFormat.XSPF ? Encoding.UTF8 : Encoding.Default;
-        File.WriteAllText(filePath, content, encoding);
+        // One encoding for every format: see Utf8NoBom.
+        File.WriteAllText(filePath, content, Utf8NoBom);
     }
 
     /// <summary>
@@ -134,8 +160,8 @@ public static class PlaylistSerializer
             _ => throw new NotSupportedException($"Unsupported playlist format: {format}")
         };
 
-        var encoding = format == PlaylistFormat.M3U8 || format == PlaylistFormat.XSPF ? Encoding.UTF8 : Encoding.Default;
-        var bytes = encoding.GetBytes(content);
+        // One encoding for every format: see Utf8NoBom.
+        var bytes = Utf8NoBom.GetBytes(content);
         stream.Write(bytes);
     }
 
@@ -473,7 +499,13 @@ public static class PlaylistSerializer
         );
         
         var root = doc.Root!;
-        
+
+        // The playlist's own name. XSPF has a place for it and this did not write it, so saving
+        // a named playlist and loading it back lost the name - silently, and the reader has
+        // always read this element. XSPF requires title to precede trackList.
+        if (!string.IsNullOrEmpty(playlist.Title))
+            root.Add(new XElement(XspfNamespace + "title", playlist.Title));
+
         var trackList = new XElement(XspfNamespace + "trackList");
         
         foreach (var item in playlist.Items)
@@ -498,9 +530,35 @@ public static class PlaylistSerializer
         
         root.Add(trackList);
         
-        using var writer = new StringWriter();
+        // A StringWriter whose Encoding is UTF-8, which is NOT a detail.
+        //
+        // The XDeclaration above already asks for UTF-8, and XDocument.Save(TextWriter)
+        // OVERRIDES it with the writer's own encoding. A plain StringWriter holds UTF-16
+        // in memory and reports Encoding.Unicode, so the file went out as UTF-8 bytes
+        // carrying `encoding="utf-16"` - and every conforming XML parser refuses it:
+        //
+        //   .NET XDocument.Load / XmlReader: "There is no Unicode byte order mark.
+        //                                     Cannot switch to Unicode."
+        //   Python ElementTree:              "encoding specified in XML declaration is
+        //                                     incorrect"
+        //
+        // So every XSPF this tree wrote was unreadable by anything but this tree, and the
+        // round trip could not see it: our own reader takes the bytes through
+        // File.ReadAllText, which trusts the BOM and never looks at the declaration. That
+        // is why the `playlist-formats` gate parses the FILE with XmlReader rather than
+        // re-reading it with us.
+        using var writer = new Utf8StringWriter();
         doc.Save(writer);
         return writer.ToString();
+    }
+
+    /// <summary>
+    /// A <see cref="StringWriter"/> that reports UTF-8, so a written XML declaration matches
+    /// the bytes the caller will actually write.
+    /// </summary>
+    private sealed class Utf8StringWriter : StringWriter
+    {
+        public override Encoding Encoding => Utf8NoBom;
     }
     
     /// <summary>

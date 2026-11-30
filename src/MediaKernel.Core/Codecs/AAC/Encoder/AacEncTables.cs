@@ -389,4 +389,19 @@ internal static class AacEncTables
         1.68179283050742908606f, 1.75625216037329948311f,
         1.83400808640934246349f, 1.91520656139714729387f,
     ];
+
+    /// <summary><c>ff_aac_num_swb_1024</c>: scalefactor bands in a long block, by sample rate.</summary>
+    /// <remarks>
+    /// Its own table rather than the length of the matching <see cref="SwbSize1024"/> row, which
+    /// is how the C keeps it. They agree today - <c>aacenc-tables</c> asserts that they do - but
+    /// they are different facts: the 960-sample variant has its own band count against band
+    /// sizes of the same length, so deriving one from the other is a coincidence that holds
+    /// until the first 960 stream.
+    /// </remarks>
+    public static ReadOnlySpan<byte> NumSwb1024 =>
+        [41, 41, 47, 49, 49, 51, 47, 47, 43, 43, 43, 40, 40];
+
+    /// <summary><c>ff_aac_num_swb_128</c>: scalefactor bands in a short block, by sample rate.</summary>
+    public static ReadOnlySpan<byte> NumSwb128 =>
+        [12, 12, 12, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15];
 }

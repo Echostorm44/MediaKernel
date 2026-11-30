@@ -49,7 +49,37 @@ public readonly struct Ac3SyncFrame
     
     /// <summary>Dialog normalization level in dB.</summary>
     public readonly int DialogNormalization;
-    
+
+    /// <summary>
+    /// Audio blocks in this sync frame: 1, 2, 3 or 6, each of 256 samples per channel.
+    /// </summary>
+    /// <remarks>
+    /// Always 6 for AC-3, and for E-AC-3 at a reduced sample rate, where the two bits that would
+    /// carry it are spent on a second sample-rate code instead. Everywhere else it comes from
+    /// numblkscod, and assuming 6 is how a one-block stream gets reported at six times its length.
+    /// </remarks>
+    public readonly int NumBlocks;
+
+    /// <summary>Which kind of sync frame this is (strmtyp).</summary>
+    public readonly Ac3FrameType FrameType;
+
+    /// <summary>Substream id. FFmpeg's header parse rejects anything but 0.</summary>
+    public readonly int SubstreamId;
+
+    /// <summary>Samples per channel this sync frame contributes.</summary>
+    public int SamplesPerFrame => NumBlocks * 256;
+
+    /// <summary>
+    /// Whether this sync frame begins a frame of output rather than continuing the one before it.
+    /// </summary>
+    /// <remarks>
+    /// ac3_sync (ac3_parser.c): <c>new_frame_start = hdr.frame_type != EAC3_FRAME_TYPE_DEPENDENT</c>.
+    /// A dependent sync frame carries extra channels for the frame the independent one before it
+    /// already began - a 7.1 stream is commonly a 5.1 AC-3 core followed by a dependent E-AC-3
+    /// frame - so counting it as a frame of its own reports twice the real length.
+    /// </remarks>
+    public bool StartsNewFrame => FrameType != Ac3FrameType.Dependent;
+
     public Ac3SyncFrame(
         int frameSize,
         int sampleRate,
@@ -60,8 +90,17 @@ public readonly struct Ac3SyncFrame
         bool lfeOn,
         int frameSizeCode,
         int sampleRateCode,
-        int dialogNormalization)
+        int dialogNormalization,
+        int numBlocks = 6,
+        Ac3FrameType frameType = Ac3FrameType.Ac3Convert,
+        int substreamId = 0)
     {
+        // ff_ac3_parse_header sets num_blocks = 6 before it knows which bitstream it is reading,
+        // and the AC-3 arm leaves it there, along with frame_type = AC3_CONVERT and
+        // substreamid = 0. The defaults here are those three, so an AC-3 caller needs none of them.
+        NumBlocks = numBlocks;
+        FrameType = frameType;
+        SubstreamId = substreamId;
         FrameSize = frameSize;
         SampleRate = sampleRate;
         Bitrate = bitrate;
@@ -89,6 +128,30 @@ public readonly struct Ac3SyncFrame
         Ac3AudioCodingMode.ThreeFrontTwoSurround => 5,
         _ => 2
     };
+}
+
+/// <summary>
+/// What a sync frame is for (strmtyp), with FFmpeg's own values (EAC3_FRAME_TYPE_* in ac3defs.h).
+/// </summary>
+public enum Ac3FrameType
+{
+    /// <summary>An E-AC-3 frame that stands on its own.</summary>
+    Independent = 0,
+
+    /// <summary>
+    /// An E-AC-3 frame carrying extra channels for the independent frame before it. It is not a
+    /// frame of output on its own.
+    /// </summary>
+    Dependent = 1,
+
+    /// <summary>
+    /// A frame converted from AC-3. ff_ac3_parse_header assigns this to every plain AC-3 sync
+    /// frame, so an AC-3 core with E-AC-3 extensions reads as Ac3Convert then Dependent.
+    /// </summary>
+    Ac3Convert = 2,
+
+    /// <summary>Reserved; FFmpeg rejects a header carrying it.</summary>
+    Reserved = 3,
 }
 
 /// <summary>
@@ -398,10 +461,18 @@ public static class Ac3FrameParser
         // Check sync word (0x0B77)
         if (data[0] != 0x0B || data[1] != 0x77)
             return false;
-        
+
+        // WHICH LAYOUT FOLLOWS IS DECIDED FIRST, BEFORE ANY FIELD IS READ. ff_ac3_parse_header
+        // reads ahead to the bitstream id - 40 bits in, the one offset the two layouts share - and
+        // branches on it, because nothing else below this line means the same thing in both. This
+        // check was missing, so an E-AC-3 frame was read as AC-3: fscod and frmsizecod were taken
+        // from the middle of E-AC-3's 11-bit frmsiz and used to index the AC-3 frame size table.
+        if (((data[5] >> 3) & 0x1F) > 10)
+            return Ac3Parser.TryParseEnhancedHeader(data, out frame);
+
         // CRC1 (2 bytes) - skip for now
         // byte 2, 3 = crc1
-        
+
         // Byte 4: sample rate code (2 bits) + frame size code (6 bits)
         int fscod = (data[4] >> 6) & 0x03;
         int frmsizecod = data[4] & 0x3F;

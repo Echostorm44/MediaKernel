@@ -89,6 +89,18 @@ internal sealed class IvfVideoSource : IElementaryVideoSource
 
     public double FrameRate => track.FrameRate;
 
+    /// <summary>
+    /// The duration the IVF header states.
+    /// </summary>
+    /// <remarks>
+    /// <b>This was missing, and nothing noticed, because the interface supplies a default of
+    /// <see cref="TimeSpan.Zero"/>.</b> A default interface member is a silent fallback: the
+    /// override was absent, the property compiled, and 44 IVF files reported no duration at all -
+    /// which leaves a player with nothing to draw a seek bar against. The naming sweep found it
+    /// only once its extension list was widened to match the playability sweep's.
+    /// </remarks>
+    public TimeSpan Duration => demuxer.Duration;
+
     public DemuxerPacket? ReadFrame() => demuxer.ReadFrame();
 
     public void Dispose() => demuxer.Dispose();
@@ -213,7 +225,31 @@ internal sealed class Vc1TestVideoSource : IElementaryVideoSource
 
     public int Height => demuxer.Height;
 
-    public double FrameRate => demuxer.FrameRate;
+    /// <summary>
+    /// The header's fps, or 0 when it says to use the per-frame millisecond timestamps instead.
+    /// </summary>
+    /// <remarks>
+    /// Without the sentinel check this returned 4,294,967,295 for such a file, which is not a
+    /// frame rate - it made the per-frame duration round to zero and the timestamp fallback
+    /// meaningless. Returning 0 is what the rest of this file already treats as "the stream does
+    /// not say".
+    /// </remarks>
+    public double FrameRate => demuxer.UsesMillisecondTimestamps ? 0 : demuxer.FrameRate;
+
+    /// <summary>
+    /// The duration the RCV header states, or zero when it states none.
+    /// </summary>
+    /// <remarks>
+    /// <c>frames / fps</c>, matching the C, which sets a duration <b>only</b> when the fps field
+    /// is not the 0xFFFFFFFF sentinel - such a file times its pictures in milliseconds and
+    /// genuinely declares no length. Checked against ffprobe: SMM0005.rcv declares 24 frames and
+    /// an fps of <i>zero</i>, which the header parse turns into 1 as the C does, giving the
+    /// 24.00s ffprobe reports; SMM0015.rcv is 25 frames at 25 fps, giving 1.00s.
+    /// </remarks>
+    public TimeSpan Duration =>
+        !demuxer.UsesMillisecondTimestamps && demuxer.FrameCount > 0 && demuxer.FrameRate > 0
+            ? TimeSpan.FromSeconds(demuxer.FrameCount / (double)demuxer.FrameRate)
+            : TimeSpan.Zero;
 
     public byte[]? CodecPrivate => demuxer.Extradata.Length > 0 ? demuxer.Extradata : null;
 

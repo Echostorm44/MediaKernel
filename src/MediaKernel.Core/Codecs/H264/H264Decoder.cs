@@ -3104,6 +3104,21 @@ public sealed partial class H264Decoder : IVideoDecoder
         int lumaStride = picture.LumaStride;
         int chromaStride = picture.ChromaStride;
         int sliceIdx = mbSliceIndex![mbAddr];
+
+        // A SLICE INDEX OF -1 MEANS NO SLICE COVERS THIS MACROBLOCK, so there is nothing to
+        // deblock. ffmpeg memsets slice_table to -1 for exactly this purpose (h264dec.c) and
+        // never reaches such a macroblock, because its loop filter is driven per SLICE from the
+        // macroblocks that slice decoded; this filter walks the whole frame instead, so it has to
+        // check.
+        //
+        // On a clean stream every macroblock is covered and this never fires. On a damaged one a
+        // slice ends early and leaves a hole, and sliceDeblockIdc[-1] threw
+        // IndexOutOfRangeException out of the decoder: measured at mbAddr 4002 and 5802 of 8160
+        // on a stream with three slice NALs corrupted, which produced ZERO frames where ffmpeg
+        // conceals and produces twenty.
+        if (sliceIdx < 0)
+            return;
+
         uint idc = sliceDeblockIdc != null ? sliceDeblockIdc[sliceIdx] : 0;
         
         if (idc == 1)
@@ -3359,6 +3374,10 @@ public sealed partial class H264Decoder : IVideoDecoder
             if (neighborAddr < 0) continue;
             
             bool crossSlice = mbSliceIndex![neighborAddr] != sliceIdx;
+            // -1 means no slice covered this macroblock; see DeblockOneMb for why.
+            if (sliceIdx < 0)
+                continue;
+
             uint idc = sliceDeblockIdc != null ? sliceDeblockIdc[sliceIdx] : 0;
             if (crossSlice && idc == 2) continue;
             

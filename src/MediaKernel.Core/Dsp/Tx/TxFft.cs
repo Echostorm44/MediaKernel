@@ -241,3 +241,60 @@ internal static class TxFft
         return map;
     }
 }
+
+/// <summary>
+/// <c>ff_tx_fft</c>: one initialised out-of-place complex FFT of a power-of-two length.
+/// </summary>
+/// <remarks>
+/// The <c>_ns</c> codelets above expect their input already permuted, which is what
+/// <c>FF_TX_PRESHUFFLE</c> means in av_tx. The MDCT folds that permutation into its own index
+/// map; a caller that wants a plain FFT needs the permute step applied for it, and in av_tx that
+/// caller is <c>ff_tx_fft</c>, whose whole body is the gather loop and the call. The map comes
+/// from the sub-transform, generated with <c>FF_TX_MAP_GATHER</c> because this context is
+/// out-of-place - <c>ff_tx_fft_init</c> picks the direction from <c>AV_TX_INPLACE</c>, and only
+/// the out-of-place form is translated because only the RDFT asks for one.
+/// </remarks>
+internal sealed class TxFftPlan
+{
+    private readonly int len;
+    private readonly int[] map;
+
+    /// <summary>Complex samples in, complex samples out.</summary>
+    public int Length => len;
+
+    public static TxFftPlan Create(int length, bool inverse)
+    {
+        if (length < 2 || (length & (length - 1)) != 0)
+            throw new ArgumentOutOfRangeException(
+                nameof(length),
+                $"tx: no power-of-two FFT for length {length}. The prime-factor path exists in "
+              + "TxPfa for the MDCT and is not wired up here, because nothing asks for it.");
+
+        return new TxFftPlan(length, inverse);
+    }
+
+    private TxFftPlan(int length, bool inverse)
+    {
+        len = length;
+        map = TxFft.GeneratePowerOfTwoRevTab(length, inverse, scatter: false);
+    }
+
+    /// <summary>
+    /// The gather loop and the codelet. <paramref name="dst"/> and <paramref name="src"/> must
+    /// not overlap: av_tx's out-of-place contract, and the gather would read what it has already
+    /// written.
+    /// </summary>
+    public void Transform(Span<TxComplex> dst, ReadOnlySpan<TxComplex> src)
+    {
+        if (dst.Length < len || src.Length < len)
+            throw new ArgumentException(
+                $"tx: an FFT of length {len} needs {len} complex samples in and out; "
+              + $"got {src.Length} in and {dst.Length} out.");
+
+        int[] gather = map;
+        for (int i = 0; i < len; i++)
+            dst[i] = src[gather[i]];
+
+        TxFft.FftNs(dst, dst, len);
+    }
+}

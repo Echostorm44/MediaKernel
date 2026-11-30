@@ -211,7 +211,14 @@ public static class SampleConverter
     //  Int16 ↔ Int32 (depth conversion without float intermediate)
     // ════════════════════════════════════════════════════════════════
 
-    /// <summary>Convert S16 to S32 (widen by left-shifting 16 bits).</summary>
+    /// <summary>Convert S16 to S32: <c>x * (1 &lt;&lt; 16)</c>, as audioconvert.c:62.</summary>
+    /// <remarks>
+    /// The C writes this as a <b>multiply</b> rather than a shift. For an <c>int16_t</c> promoted
+    /// to <c>int</c> the two give identical bits and neither can overflow, so the shift here is
+    /// faithful — but a left shift of a negative value is implementation-defined in older C, and
+    /// the multiply is why FFmpeg can write it without caring. Worth knowing before anyone
+    /// changes the C-side reading.
+    /// </remarks>
     public static void Int16ToInt32(ReadOnlySpan<short> source, Span<int> destination)
     {
         int count = Math.Min(source.Length, destination.Length);
@@ -219,12 +226,84 @@ public static class SampleConverter
             destination[i] = source[i] << 16;
     }
 
-    /// <summary>Convert S32 to S16 (narrow by right-shifting 16 bits with rounding).</summary>
+    /// <summary>Convert S32 to S16: <c>x &gt;&gt; 16</c>, as audioconvert.c:67.</summary>
+    /// <remarks>
+    /// <para>
+    /// <b>A plain arithmetic shift. No rounding, and no clamp.</b> This previously added
+    /// <c>1 &lt;&lt; 15</c> first, to round to nearest, and had two defects for it.
+    /// </para>
+    /// <para>
+    /// The first was simply being a different answer from FFmpeg's — off by one toward zero on
+    /// about half of all samples, measured at 32,783 of 65,552 swept values. FFmpeg's
+    /// integer-to-integer conversions truncate by shifting; only the <i>float</i>-to-integer ones
+    /// round, with <c>lrintf</c>. Mixing the two up is easy because rounding is the better
+    /// arithmetic, and that is beside the point: the port's job is to agree.
+    /// </para>
+    /// <para>
+    /// The second was worse. <c>source[i] + (1 &lt;&lt; 15)</c> <b>overflows</b> for any input
+    /// within 32,768 of <see cref="int.MaxValue"/>, wrapping to a large negative, so the loudest
+    /// possible positive sample came out as full-scale <i>negative</i> — a difference of 65,535,
+    /// which is the worst case the gate measured. The clamp that was there could not help: it saw
+    /// the already-wrapped value. A shift cannot overflow, which is why FFmpeg needs no clamp
+    /// here and why the clamp's presence was the clue that the arithmetic was wrong.
+    /// </para>
+    /// </remarks>
     public static void Int32ToInt16(ReadOnlySpan<int> source, Span<short> destination)
     {
         int count = Math.Min(source.Length, destination.Length);
         for (int i = 0; i < count; i++)
-            destination[i] = ClampToInt16((source[i] + (1 << 15)) >> 16);
+        {
+            // Always in range: an int32 shifted right 16 spans exactly int16's range.
+            destination[i] = (short)(source[i] >> 16);
+        }
+    }
+
+    /// <summary>Convert S32 to U8: <c>(x &gt;&gt; 24) + 0x80</c>, as audioconvert.c:66.</summary>
+    /// <remarks>
+    /// Direct rather than through the float hub, because the hub is not the same answer: going
+    /// <c>s32 → f32 → u8</c> rounds at the float step where FFmpeg truncates, which the gate
+    /// measured as a difference of one code on 49.8% of swept values. Offset binary, so the
+    /// <c>+ 0x80</c> moves the signed range onto 0..255 and is applied <em>after</em> the shift.
+    /// </remarks>
+    public static void Int32ToUInt8(ReadOnlySpan<int> source, Span<byte> destination)
+    {
+        int count = Math.Min(source.Length, destination.Length);
+        for (int i = 0; i < count; i++)
+            destination[i] = (byte)((source[i] >> 24) + 0x80);
+    }
+
+    /// <summary>Convert S16 to U8: <c>(x &gt;&gt; 8) + 0x80</c>, as audioconvert.c:60.</summary>
+    /// <remarks>Direct, for the same reason as <see cref="Int32ToUInt8"/>.</remarks>
+    public static void Int16ToUInt8(ReadOnlySpan<short> source, Span<byte> destination)
+    {
+        int count = Math.Min(source.Length, destination.Length);
+        for (int i = 0; i < count; i++)
+            destination[i] = (byte)((source[i] >> 8) + 0x80);
+    }
+
+    /// <summary>
+    /// Convert U8 to S16: <c>(x - 0x80) &lt;&lt; 8</c>, as audioconvert.c:54.
+    /// </summary>
+    /// <remarks>
+    /// <b>The subtraction is unsigned in the C</b> — <c>- 0x80U</c> — and then shifted. For a
+    /// byte below 0x80 that wraps to a large unsigned value before the shift, and the result is
+    /// reinterpreted as the intended negative number. Doing it in signed arithmetic reaches the
+    /// same answer for every input in range, which is why this is written the plain way, but the
+    /// C's spelling is worth knowing before anyone "fixes" it.
+    /// </remarks>
+    public static void UInt8ToInt16(ReadOnlySpan<byte> source, Span<short> destination)
+    {
+        int count = Math.Min(source.Length, destination.Length);
+        for (int i = 0; i < count; i++)
+            destination[i] = (short)((source[i] - 0x80) << 8);
+    }
+
+    /// <summary>Convert U8 to S32: <c>(x - 0x80) &lt;&lt; 24</c>, as audioconvert.c:55.</summary>
+    public static void UInt8ToInt32(ReadOnlySpan<byte> source, Span<int> destination)
+    {
+        int count = Math.Min(source.Length, destination.Length);
+        for (int i = 0; i < count; i++)
+            destination[i] = (source[i] - 0x80) << 24;
     }
 
     // ════════════════════════════════════════════════════════════════

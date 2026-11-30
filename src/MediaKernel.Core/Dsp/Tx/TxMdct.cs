@@ -154,18 +154,49 @@ internal sealed class TxMdct
     /// holds <c>2 * Length</c> samples and <paramref name="dst"/> receives <c>Length</c>
     /// coefficients.
     /// </summary>
-    public void Transform(Span<float> dst, ReadOnlySpan<float> src)
+    /// <param name="stride">
+    /// The spacing, in samples, between the coefficients the FORWARD direction writes - the
+    /// <c>ptrdiff_t stride</c> of <c>av_tx_fn</c>, divided by the sample size as the C divides
+    /// it. Opus's transient path interleaves several short transforms into one coefficient
+    /// buffer this way. Anything but one is refused in the other directions rather than
+    /// quietly ignored.
+    /// </param>
+    public void Transform(Span<float> dst, ReadOnlySpan<float> src, int stride = 1)
     {
+        if (stride < 1)
+            throw new ArgumentOutOfRangeException(nameof(stride),
+                $"tx: a stride of {stride} would write the coefficients backwards or on top of "
+              + "each other.");
+
         if (oddFactor != 0)
         {
-            if (inverse) InversePfa(dst, src);
-            else ForwardPfa(dst, src);
+            if (inverse)
+            {
+                RequireUnitStride(stride, "an inverse prime-factor MDCT");
+                InversePfa(dst, src);
+            }
+            else ForwardPfa(dst, src, stride);
             return;
         }
 
-        if (!inverse) { Forward(dst, src); return; }
-        if (full) { InverseFull(dst, src); return; }
+        if (!inverse) { Forward(dst, src, stride); return; }
+        if (full)
+        {
+            RequireUnitStride(stride, "a full inverse MDCT");
+            InverseFull(dst, src);
+            return;
+        }
+        RequireUnitStride(stride, "an inverse MDCT");
         Inverse(dst, src);
+    }
+
+    private static void RequireUnitStride(int stride, string what)
+    {
+        if (stride != 1)
+            throw new NotSupportedException(
+                $"tx: {what} is only implemented with a stride of one; {stride} was asked for. "
+              + "FFmpeg's own codelet takes a stride here, so this is a gap in the port rather "
+              + "than a limit of the transform - no caller needs it yet.");
     }
 
     /// <summary><c>ff_tx_mdct_inv</c>, with a stride of one sample.</summary>
@@ -277,7 +308,7 @@ internal sealed class TxMdct
     }
 
     /// <summary><c>ff_tx_mdct_pfa_15xM_fwd</c>.</summary>
-    private void ForwardPfa(Span<float> dst, ReadOnlySpan<float> src)
+    private void ForwardPfa(Span<float> dst, ReadOnlySpan<float> src, int stride)
     {
         int n = oddFactor;
         int m = subLen;
@@ -285,10 +316,11 @@ internal sealed class TxMdct
         int len3 = len4 * 3;
         int len8 = len >> 2;
 
-        if (dst.Length < len || src.Length < 2 * len)
+        if (dst.Length < ((len - 1) * stride) + 1 || src.Length < 2 * len)
             throw new ArgumentException(
                 $"tx: a forward MDCT of length {len} needs {2 * len} samples in and {len} "
-              + $"coefficients out; it was given {src.Length} and {dst.Length}.");
+              + $"coefficients out at a stride of {stride}; it was given {src.Length} and "
+              + $"{dst.Length}.");
 
         Span<TxComplex> scratch = tmp!;
         Span<TxComplex> fftIn = stackalloc TxComplex[n];
@@ -330,10 +362,10 @@ internal sealed class TxMdct
             float src1Re = scratch[s1].Re, src1Im = scratch[s1].Im;
             float src0Re = scratch[s0].Re, src0Im = scratch[s0].Im;
 
-            dst[2 * i1 + 1] = src0Re * exp[i0].Im - src0Im * exp[i0].Re;
-            dst[2 * i0] = src0Re * exp[i0].Re + src0Im * exp[i0].Im;
-            dst[2 * i0 + 1] = src1Re * exp[i1].Im - src1Im * exp[i1].Re;
-            dst[2 * i1] = src1Re * exp[i1].Re + src1Im * exp[i1].Im;
+            dst[(2 * i1 * stride) + stride] = src0Re * exp[i0].Im - src0Im * exp[i0].Re;
+            dst[2 * i0 * stride] = src0Re * exp[i0].Re + src0Im * exp[i0].Im;
+            dst[(2 * i0 * stride) + stride] = src1Re * exp[i1].Im - src1Im * exp[i1].Re;
+            dst[2 * i1 * stride] = src1Re * exp[i1].Re + src1Im * exp[i1].Im;
         }
     }
 
@@ -359,8 +391,14 @@ internal sealed class TxMdct
     }
 
     /// <summary><c>ff_tx_mdct_fwd</c>, with a stride of one sample.</summary>
-    private void Forward(Span<float> dst, ReadOnlySpan<float> src)
+    private void Forward(Span<float> dst, ReadOnlySpan<float> src, int stride)
     {
+        // The C's ff_tx_mdct_fwd runs its FFT in the OUTPUT buffer and then scatters the
+        // coefficients over it, so a stride greater than one would overwrite sub-transform
+        // output it has not read yet. FFmpeg never calls it that way - every strided caller
+        // lands on a prime-factor length, which has its own scratch - and neither does this.
+        RequireUnitStride(stride, "a power-of-two forward MDCT");
+
         int len2 = len >> 1;
         int len4 = len >> 2;
         int len3 = len2 * 3;

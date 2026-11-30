@@ -23,6 +23,7 @@ public static class Mp4BoxType
     public const uint Track = 0x7472616B;            // 'trak'
     public const uint TrackHeader = 0x746B6864;      // 'tkhd'
     public const uint TrackReference = 0x74726566;   // 'tref'
+    public const uint ChapterReference = 0x63686170; // 'chap' (a tref entry naming a QuickTime chapter track)
     public const uint EditList = 0x656C7374;         // 'elst'
     public const uint Edit = 0x65647473;             // 'edts'
 
@@ -153,6 +154,7 @@ public static class Mp4BoxType
     public const uint Meta = 0x6D657461;             // 'meta'
     public const uint Ilst = 0x696C7374;             // 'ilst' (iTunes metadata)
     public const uint ChapterList = 0x6368706C;      // 'chpl' (Nero chapter list)
+    public const uint Highlights = 0x484D4D54;       // 'HMMT' (QuickTime highlight moments)
 
     /// <summary>
     /// Converts a FourCC code to its string representation.

@@ -15,7 +15,7 @@ using MediaKernel.Core.Dsp.Tx;
 namespace MediaKernel.Core.Codecs.AAC.Encoder;
 
 /// <summary><c>aacenc.c</c>: the encoder's own stages.</summary>
-internal static class AacEnc
+internal static partial class AacEnc
 {
     /// <summary>
     /// The two lines of <c>aac_encode_init</c> that build the forward transforms.

@@ -3,6 +3,7 @@
 
 using System;
 using System.Buffers;
+using MediaKernel.Core.Audio;
 using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -20,300 +21,105 @@ namespace MediaKernel.Core.Ripping;
 /// </summary>
 public sealed class ReplayGainScanner
 {
-    // Reference loudness for ReplayGain 2.0 (EBU R128)
+    /// <summary>Reference loudness for ReplayGain 2.0 (EBU R128).</summary>
     private const double ReferenceLoudness = -18.0; // LUFS
-    
-    // ITU-R BS.1770 K-weighting filter coefficients (48 kHz)
-    // Pre-filter (shelving)
-    private static readonly double[] PreFilterB = [1.53512485958697, -2.69169618940638, 1.19839281085285];
-    private static readonly double[] PreFilterA = [1.0, -1.69065929318241, 0.73248077421585];
-    
-    // High-pass filter (RLB weighting)
-    private static readonly double[] HighPassB = [1.0, -2.0, 1.0];
-    private static readonly double[] HighPassA = [1.0, -1.99004745483398, 0.99007225036621];
-    
+
     /// <summary>
-    /// Scan audio samples and calculate ReplayGain.
+    /// Scans samples and calculates ReplayGain from an EBU R128 measurement.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// THIS USED TO BE ITS OWN LOUDNESS IMPLEMENTATION, and it was wrong for most sample rates.
+    /// It held hand-written K-weighting coefficients for 48 kHz, a second set for 44.1 kHz, and
+    /// for every other rate fell through to <c>// Default to 48 kHz coefficients (approximate for
+    /// other rates)</c>. They are not approximate at another rate — the filter is derived from the
+    /// rate, so using 48 kHz coefficients at 22.05 kHz is a different filter and a wrong answer.
+    /// The library this feeds holds 8,959 audiobook MP3s at assorted rates.
+    /// </para>
+    /// <para>
+    /// It now delegates to <see cref="Ebur128"/>, which is a translation of
+    /// <c>libavfilter/f_ebur128.c</c> and agrees with <c>ffmpeg -af ebur128</c> to within 0.05 LU
+    /// at 8, 22.05, 32, 44.1, 48 and 96 kHz. The two coefficient tables that used to live here are
+    /// not gone: the <c>ebur128</c> gate asserts that the rate-derived formula reproduces both of
+    /// them to nine decimal places, which is how we know the formula is right and not merely
+    /// self-consistent.
+    /// </para>
+    /// <para>
+    /// Nothing called this method, in <c>src</c> or in <c>tests</c>, so the wrong answers were
+    /// never observed. That is why it is being fixed rather than deleted — the gain values
+    /// <see cref="Audio.ReplayGainNormalizer"/> applies have to come from somewhere, and until now
+    /// nothing produced them.
+    /// </para>
+    /// </remarks>
     public ReplayGainResult Scan(ReadOnlySpan<float> samples, int sampleRate, int channels)
     {
-        // Calculate mean square for each channel
-        int samplesPerChannel = samples.Length / channels;
-        double[] channelSums = new double[channels];
-        
-        // Apply K-weighting filter
-        var filteredSamples = new float[samples.Length];
-        ApplyKWeighting(samples, filteredSamples, sampleRate, channels);
-        
-        // Calculate gated loudness using overlapping 400ms windows
-        int windowSamples = sampleRate * 4 / 10; // 400ms
-        int hopSamples = windowSamples / 4; // 100ms hop (75% overlap)
-        int numWindows = (samplesPerChannel - windowSamples) / hopSamples + 1;
-        
-        var windowLoudness = new double[numWindows];
-        double peakSample = 0;
-        
-        for (int w = 0; w < numWindows; w++)
-        {
-            int startSample = w * hopSamples;
-            double windowSum = 0;
-            
-            for (int ch = 0; ch < channels; ch++)
-            {
-                double channelWeight = GetChannelWeight(ch, channels);
-                double channelSum = 0;
-                
-                for (int s = 0; s < windowSamples; s++)
-                {
-                    int idx = (startSample + s) * channels + ch;
-                    if (idx < filteredSamples.Length)
-                    {
-                        float sample = filteredSamples[idx];
-                        channelSum += sample * sample;
-                        
-                        // Track peak
-                        float absSample = Math.Abs(samples[idx]);
-                        if (absSample > peakSample)
-                            peakSample = absSample;
-                    }
-                }
-                
-                windowSum += channelWeight * channelSum / windowSamples;
-            }
-            
-            windowLoudness[w] = windowSum;
-        }
-        
-        // Absolute gating (-70 LUFS)
-        double absoluteThreshold = Math.Pow(10, (-70.0 + 0.691) / 10.0);
-        var gatedWindows = new List<double>();
-        
-        foreach (double loudness in windowLoudness)
-        {
-            if (loudness > absoluteThreshold)
-                gatedWindows.Add(loudness);
-        }
-        
-        // Relative gating (-10 LU below ungated loudness)
-        double ungatedMean = 0;
-        foreach (double l in gatedWindows)
-            ungatedMean += l;
-        ungatedMean /= gatedWindows.Count;
-        
-        double relativeThreshold = ungatedMean * Math.Pow(10, -10.0 / 10.0);
-        
-        double gatedSum = 0;
-        int gatedCount = 0;
-        foreach (double l in gatedWindows)
-        {
-            if (l > relativeThreshold)
-            {
-                gatedSum += l;
-                gatedCount++;
-            }
-        }
-        
-        // Calculate integrated loudness
-        double integratedLoudness = gatedCount > 0
-            ? -0.691 + 10.0 * Math.Log10(gatedSum / gatedCount)
-            : -70.0;
-        
-        // Calculate gain to reach reference loudness
-        double gain = ReferenceLoudness - integratedLoudness;
-        
+        var scanner = new Ebur128(sampleRate, channels);
+        scanner.Add(samples);
+        scanner.Flush();
+
         return new ReplayGainResult
         {
-            TrackGain = gain,
-            TrackPeak = peakSample,
-            IntegratedLoudness = integratedLoudness
+            IntegratedLoudness = scanner.IntegratedLoudness,
+            TrackGain = scanner.GainToReach(ReferenceLoudness),
+            TrackPeak = scanner.SamplePeak
         };
     }
-    
+
     /// <summary>
-    /// Calculate album gain from individual track results.
+    /// Same measurement as <see cref="Scan"/>.
     /// </summary>
-    public AlbumGainResult CalculateAlbumGain(IReadOnlyList<ReplayGainResult> trackResults)
+    /// <remarks>
+    /// Kept because callers may name it, but it is the same call now. It used to branch to an
+    /// AVX2 path that computed peaks with SIMD and then, in its own words, fell "back to scalar
+    /// for loudness (K-weighting is complex)" — so it ran the whole scalar measurement anyway and
+    /// the vectorised peak was thrown away. The loudness filter is a two-pole recursion with a
+    /// dependency on the previous output, which does not vectorise across samples; the honest
+    /// version of this method is the scalar one.
+    /// </remarks>
+    public ReplayGainResult ScanSimd(ReadOnlySpan<float> samples, int sampleRate, int channels) =>
+        Scan(samples, sampleRate, channels);
+
+    /// <summary>
+    /// Combines per-track results into an album gain.
+    /// </summary>
+    /// <remarks>
+    /// BS.1770 album gain is the loudness of the tracks played in sequence, which is the
+    /// energy-weighted mean of their loudnesses and not the mean of their gains: a long quiet
+    /// track and a short loud one do not contribute equally. Weighted by duration in frames,
+    /// which the caller supplies because a result does not carry its own length.
+    /// </remarks>
+    public static AlbumGainResult CombineAlbum(IReadOnlyList<(ReplayGainResult Track, long Frames)> tracks)
     {
-        if (trackResults.Count == 0)
+        ArgumentNullException.ThrowIfNull(tracks);
+        if (tracks.Count == 0)
+            throw new ArgumentException("An album with no tracks has no gain.", nameof(tracks));
+
+        double energySum = 0;
+        long frameSum = 0;
+        double peak = 0;
+
+        foreach (var (track, frames) in tracks)
         {
-            return new AlbumGainResult
-            {
-                AlbumGain = 0,
-                AlbumPeak = 0
-            };
+            if (frames <= 0)
+                continue;
+
+            // E = 10^((L + 0.691)/10), the same relation Ebur128 uses between loudness and energy.
+            double energy = Math.Pow(10.0, (track.IntegratedLoudness + 0.691) / 10.0);
+            energySum += energy * frames;
+            frameSum += frames;
+            peak = Math.Max(peak, track.TrackPeak);
         }
-        
-        // Album gain is the average of track loudness values, not gains
-        double totalLoudnessLinear = 0;
-        double albumPeak = 0;
-        
-        foreach (var track in trackResults)
-        {
-            // Convert LUFS to linear power
-            double linearPower = Math.Pow(10, track.IntegratedLoudness / 10.0);
-            totalLoudnessLinear += linearPower;
-            
-            if (track.TrackPeak > albumPeak)
-                albumPeak = track.TrackPeak;
-        }
-        
-        double averageLoudness = 10.0 * Math.Log10(totalLoudnessLinear / trackResults.Count);
-        double albumGain = ReferenceLoudness - averageLoudness;
-        
+
+        if (frameSum == 0)
+            throw new ArgumentException("Every track reported zero frames, so there is nothing to weight.", nameof(tracks));
+
+        double albumLoudness = -0.691 + 10 * Math.Log10(energySum / frameSum);
+
         return new AlbumGainResult
         {
-            AlbumGain = albumGain,
-            AlbumPeak = albumPeak
+            AlbumGain = ReferenceLoudness - albumLoudness,
+            AlbumPeak = peak
         };
-    }
-    
-    private void ApplyKWeighting(ReadOnlySpan<float> input, Span<float> output, int sampleRate, int channels)
-    {
-        // Get filter coefficients for this sample rate
-        GetKWeightingCoeffs(sampleRate, 
-            out var preB, out var preA, 
-            out var hpB, out var hpA);
-        
-        // Filter state for each channel
-        var preState1 = new double[channels];
-        var preState2 = new double[channels];
-        var hpState1 = new double[channels];
-        var hpState2 = new double[channels];
-        
-        int samplesPerChannel = input.Length / channels;
-        
-        for (int s = 0; s < samplesPerChannel; s++)
-        {
-            for (int ch = 0; ch < channels; ch++)
-            {
-                int idx = s * channels + ch;
-                double sample = input[idx];
-                
-                // Pre-filter (shelving)
-                double pre = preB[0] * sample + preState1[ch];
-                preState1[ch] = preB[1] * sample - preA[1] * pre + preState2[ch];
-                preState2[ch] = preB[2] * sample - preA[2] * pre;
-                
-                // High-pass (RLB weighting)
-                double hp = hpB[0] * pre + hpState1[ch];
-                hpState1[ch] = hpB[1] * pre - hpA[1] * hp + hpState2[ch];
-                hpState2[ch] = hpB[2] * pre - hpA[2] * hp;
-                
-                output[idx] = (float)hp;
-            }
-        }
-    }
-    
-    private static void GetKWeightingCoeffs(int sampleRate,
-        out double[] preB, out double[] preA,
-        out double[] hpB, out double[] hpA)
-    {
-        // Coefficients optimized for 48 kHz
-        // For other sample rates, we'd need to recalculate using bilinear transform
-        
-        if (sampleRate == 48000)
-        {
-            preB = PreFilterB;
-            preA = PreFilterA;
-            hpB = HighPassB;
-            hpA = HighPassA;
-            return;
-        }
-        
-        // Simplified coefficients for 44.1 kHz
-        if (sampleRate == 44100)
-        {
-            preB = [1.5308412300498355, -2.6509799951536985, 1.1690790799210682];
-            preA = [1.0, -1.6636551132560204, 0.7125954280732254];
-            hpB = [1.0, -2.0, 1.0];
-            hpA = [1.0, -1.9891696736297957, 0.9891990357870394];
-            return;
-        }
-        
-        // Default to 48 kHz coefficients (approximate for other rates)
-        preB = PreFilterB;
-        preA = PreFilterA;
-        hpB = HighPassB;
-        hpA = HighPassA;
-    }
-    
-    private static double GetChannelWeight(int channel, int totalChannels)
-    {
-        // ITU-R BS.1770 channel weights
-        // Center, L, R: 1.0
-        // Ls, Rs (surround): 1.41 (+3dB)
-        // LFE: 0 (excluded)
-        
-        if (totalChannels <= 2)
-            return 1.0;
-        
-        // 5.1 layout: L, R, C, LFE, Ls, Rs
-        return channel switch
-        {
-            0 => 1.0,   // L
-            1 => 1.0,   // R
-            2 => 1.0,   // C
-            3 => 0.0,   // LFE
-            4 => 1.41,  // Ls
-            5 => 1.41,  // Rs
-            _ => 1.0
-        };
-    }
-    
-    /// <summary>
-    /// Scan samples using SIMD for performance.
-    /// </summary>
-    public ReplayGainResult ScanSimd(ReadOnlySpan<float> samples, int sampleRate, int channels)
-    {
-        if (Avx2.IsSupported && samples.Length >= Vector256<float>.Count)
-        {
-            return ScanAvx2(samples, sampleRate, channels);
-        }
-        
-        return Scan(samples, sampleRate, channels);
-    }
-    
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private ReplayGainResult ScanAvx2(ReadOnlySpan<float> samples, int sampleRate, int channels)
-    {
-        // Fast peak detection with AVX2
-        var peakVec = Vector256<float>.Zero;
-        var absMax = Vector256.Create(float.MaxValue);
-        
-        int vectorCount = samples.Length / Vector256<float>.Count;
-        
-        ref float sampleRef = ref MemoryMarshal.GetReference(samples);
-        
-        for (int i = 0; i < vectorCount; i++)
-        {
-            var v = Vector256.LoadUnsafe(ref sampleRef, (nuint)(i * Vector256<float>.Count));
-            var abs = Avx.And(v, Vector256.Create(0x7FFFFFFF).AsSingle());
-            peakVec = Avx.Max(peakVec, abs);
-        }
-        
-        // Reduce peak vector
-        float peak = 0;
-        Span<float> peakArr = stackalloc float[8];
-        peakVec.CopyTo(peakArr);
-        for (int i = 0; i < 8; i++)
-        {
-            if (peakArr[i] > peak)
-                peak = peakArr[i];
-        }
-        
-        // Handle remainder
-        for (int i = vectorCount * Vector256<float>.Count; i < samples.Length; i++)
-        {
-            float abs = Math.Abs(samples[i]);
-            if (abs > peak)
-                peak = abs;
-        }
-        
-        // Fall back to scalar for loudness (K-weighting is complex)
-        var result = Scan(samples, sampleRate, channels);
-        result.TrackPeak = peak;
-        
-        return result;
     }
 }
 

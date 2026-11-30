@@ -76,6 +76,21 @@ public static class MatroskaElementId
     public const uint CodecName = 0x258688;
     public const uint AttachmentLink = 0x7446;
 
+    /// <summary>
+    /// <c>CodecDelay</c>: the codec's own priming, in nanoseconds - the samples a decoder
+    /// must run before its output is real audio. Matroska states it per track and expects
+    /// the reader to BOTH drop that much from the front of the stream and shift every
+    /// timestamp earlier by it, which is what ffmpeg does.
+    /// </summary>
+    public const uint CodecDelay = 0x56AA;
+
+    /// <summary>
+    /// <c>SeekPreRoll</c>: how far before a seek target a decoder must start, in
+    /// nanoseconds, for its output at the target to be correct. Read and reported; the
+    /// pipeline's own pre-roll is what spends it.
+    /// </summary>
+    public const uint SeekPreRoll = 0x56BB;
+
     // Video track settings
     public const uint Video = 0xE0;
     public const uint FlagInterlaced = 0x9A;
@@ -165,6 +180,23 @@ public static class MatroskaElementId
     public const uint ChapLanguage = 0x437C;
     public const uint ChapLanguageBcp47 = 0x437D;
     public const uint ChapCountry = 0x437E;
+
+    // Tags children. The Tags element itself is declared above, beside Chapters; these are what
+    // it contains. TagDefaultBug is not a typo - matroska.h carries both 0x4484 and 0x44B4 for
+    // TagDefault because a muxer once wrote the wrong id, and both are read.
+    public const uint Tag = 0x7373;
+    public const uint TagTargets = 0x63C0;
+    public const uint TagTargetsType = 0x63CA;
+    public const uint TagTargetsTypeValue = 0x68CA;
+    public const uint TagTargetsTrackUid = 0x63C5;
+    public const uint TagTargetsChapterUid = 0x63C4;
+    public const uint TagTargetsAttachUid = 0x63C6;
+    public const uint SimpleTag = 0x67C8;
+    public const uint TagName = 0x45A3;
+    public const uint TagString = 0x4487;
+    public const uint TagLang = 0x447A;
+    public const uint TagDefault = 0x4484;
+    public const uint TagDefaultBug = 0x44B4;
 
     // Void element (padding/deleted content)
     public const uint Void = 0xEC;

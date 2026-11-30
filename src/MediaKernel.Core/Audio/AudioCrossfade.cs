@@ -332,80 +332,141 @@ public sealed class AudioFader
 }
 
 /// <summary>
-/// Gapless playback buffer manager for seamless track transitions.
+/// Overlaps the end of one track with the start of the next and mixes them along a fade curve.
 /// </summary>
-public sealed class GaplessPlaybackBuffer
+/// <remarks>
+/// <para>
+/// This class was called <c>GaplessPlaybackBuffer</c>, which said the opposite of what it does.
+/// Gapless means the last sample of one track is followed immediately by the first of the next,
+/// with no overlap and no mixing; this overlaps them deliberately. The two are different features
+/// with different controls in a player, and a listener who asks for gapless and gets a crossfade
+/// has lost a tenth of a second of both tracks. Gapless is <see cref="TrackQueue"/>.
+/// </para>
+/// <para>
+/// The mix is a translation of <c>crossfade_samples_*</c> in <c>libavfilter/af_afade.c</c>:
+/// the outgoing track's gain is <c>fade_gain(curve, n - 1 - i, n)</c> and the incoming track's is
+/// <c>fade_gain(curve, i, n)</c>, summed. Taking the fade-out from the reversed index rather than
+/// as <c>1 - gain(i)</c> matters for every curve that is not symmetric, and the default — linear,
+/// FFmpeg's <c>tri</c> — is the one case where the two happen to agree.
+/// </para>
+/// <para>
+/// <b>The gain advances per FRAME, not per sample.</b> The previous version advanced it per
+/// sample, so in stereo the left and right of one frame were given different gains: a small
+/// moving imbalance across the whole overlap, which is not what any fade is supposed to do, and
+/// which <c>WasapiAudioOutput.ApplyGain</c> had already got right in the same codebase.
+/// </para>
+/// </remarks>
+public sealed class TrackCrossfader
 {
     private readonly int _sampleRate;
     private readonly int _channelCount;
     private readonly float[] _overlapBuffer;
     private readonly int _overlapSamples;
-    
+
     private int _overlapWritePos;
     private int _overlapReadPos;
     private bool _hasOverlapData;
-    
-    /// <summary>
-    /// Amount of overlap in seconds.
-    /// </summary>
+
+    /// <summary>Amount of overlap in seconds.</summary>
     public double OverlapDuration { get; }
-    
-    /// <summary>
-    /// Whether there is buffered overlap data available.
-    /// </summary>
+
+    /// <summary>Curve the outgoing track fades out along. FFmpeg's <c>curve1</c>.</summary>
+    public FadeCurve FadeOutCurve { get; init; } = FadeCurve.Triangular;
+
+    /// <summary>Curve the incoming track fades in along. FFmpeg's <c>curve2</c>.</summary>
+    public FadeCurve FadeInCurve { get; init; } = FadeCurve.Triangular;
+
+    /// <summary>Whether there is buffered overlap data available.</summary>
     public bool HasOverlapData => _hasOverlapData;
-    
-    public GaplessPlaybackBuffer(int sampleRate, int channelCount, double overlapSeconds = 0.1)
+
+    /// <summary>Frames of overlap, which is the length the fade curves are evaluated over.</summary>
+    public int OverlapFrames => _channelCount > 0 ? _overlapSamples / _channelCount : 0;
+
+    public TrackCrossfader(int sampleRate, int channelCount, double overlapSeconds = 0.1)
     {
+        if (sampleRate <= 0)
+            throw new ArgumentOutOfRangeException(nameof(sampleRate), sampleRate, "A crossfade needs a real sample rate.");
+        if (channelCount <= 0)
+            throw new ArgumentOutOfRangeException(nameof(channelCount), channelCount, "A crossfade needs at least one channel.");
+        if (overlapSeconds <= 0)
+            throw new ArgumentOutOfRangeException(nameof(overlapSeconds), overlapSeconds, "An overlap of zero is not a crossfade.");
+
         _sampleRate = sampleRate;
         _channelCount = channelCount;
         OverlapDuration = overlapSeconds;
         _overlapSamples = (int)(sampleRate * overlapSeconds) * channelCount;
         _overlapBuffer = new float[_overlapSamples];
     }
-    
+
     /// <summary>
     /// Stores the end of the outgoing track for overlap.
     /// </summary>
+    /// <remarks>
+    /// Keeps the LAST <see cref="OverlapFrames"/> frames, so a caller may hand over the whole
+    /// track and get the tail taken. Trimmed to a whole number of frames: a buffer holding half a
+    /// frame would put the channels out of step for the rest of the fade.
+    /// </remarks>
     public void StoreTrackEnd(ReadOnlySpan<float> samples)
     {
         int toCopy = Math.Min(samples.Length, _overlapSamples);
+        toCopy -= toCopy % _channelCount;
         int sourceOffset = samples.Length - toCopy;
-        
+
         samples.Slice(sourceOffset, toCopy).CopyTo(_overlapBuffer.AsSpan(0, toCopy));
         _overlapWritePos = toCopy;
         _overlapReadPos = 0;
         _hasOverlapData = toCopy > 0;
     }
-    
+
     /// <summary>
-    /// Mixes stored overlap with incoming track start.
+    /// Mixes the stored overlap into the incoming track's start, in place.
     /// </summary>
+    /// <remarks>
+    /// The fade runs over the whole stored overlap, not over whatever this call happens to be
+    /// given: a caller that arrives with 1,024-frame buffers gets consecutive slices of one
+    /// continuous curve rather than a complete fade per buffer. That is what
+    /// <see cref="_overlapReadPos"/> is for, and getting it wrong would make the crossfade
+    /// restart at every buffer boundary.
+    /// </remarks>
     public void MixWithTrackStart(Span<float> samples)
     {
         if (!_hasOverlapData)
             return;
-        
+
         int overlapAvailable = _overlapWritePos - _overlapReadPos;
         int toMix = Math.Min(samples.Length, overlapAvailable);
-        
-        // Simple linear crossfade over the overlap region
-        for (int i = 0; i < toMix; i++)
+        toMix -= toMix % _channelCount;
+        if (toMix <= 0)
+            return;
+
+        // The curve spans the whole overlap; this call covers one stretch of it.
+        long totalFrames = _overlapWritePos / _channelCount;
+        long frameOffset = _overlapReadPos / _channelCount;
+        int framesToMix = toMix / _channelCount;
+
+        for (int frame = 0; frame < framesToMix; frame++)
         {
-            float t = (float)i / toMix;
-            float outGain = 1.0f - t;
-            float inGain = t;
-            
-            samples[i] = _overlapBuffer[_overlapReadPos + i] * outGain + samples[i] * inGain;
+            long position = frameOffset + frame;
+
+            // af_afade.c: the outgoing gain is read from the REVERSED index, not as 1 - gain.
+            double outGain = AudioFade.Gain(FadeOutCurve, totalFrames - 1 - position, totalFrames);
+            double inGain = AudioFade.Gain(FadeInCurve, position, totalFrames);
+
+            int first = frame * _channelCount;
+            for (int c = 0; c < _channelCount; c++)
+            {
+                int i = first + c;
+                samples[i] = (float)(_overlapBuffer[_overlapReadPos + i] * outGain + samples[i] * inGain);
+            }
         }
-        
+
         _overlapReadPos += toMix;
         if (_overlapReadPos >= _overlapWritePos)
         {
             _hasOverlapData = false;
         }
     }
-    
+
     /// <summary>
     /// Clears the overlap buffer.
     /// </summary>

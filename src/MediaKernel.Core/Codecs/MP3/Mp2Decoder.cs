@@ -46,6 +46,12 @@ public sealed class Mp2Decoder
     /// <summary>PCM samples per channel per frame.</summary>
     public const int SamplesPerFrame = 1152;
 
+    /// <summary>Instants per layer I frame - 12, against layer II's 36.</summary>
+    public const int Layer1Instants = 12;
+
+    /// <summary>Samples per channel in a layer I frame: 12 instants of 32 subbands.</summary>
+    public const int Layer1SamplesPerFrame = Layer1Instants * Subbands;
+
     /// <summary><c>MPA_MAX_CHANNELS</c>.</summary>
     public const int MaxChannels = 2;
 
@@ -131,6 +137,133 @@ public sealed class Mp2Decoder
         Synthesize(pcmSamples);
 
         samplesDecoded = SamplesPerFrame;
+        return true;
+    }
+
+    /// <summary>
+    /// <c>mp_decode_layer1</c>: one MPEG-1/2 audio layer I frame, 384 samples per channel.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Layer I is layer II with the variety taken out</b>, which is why it belongs in this
+    /// class rather than a file of its own: the allocation is a flat 4 bits per subband instead
+    /// of an allocation table, the scalefactor is one per subband instead of three, there is no
+    /// grouping, and there are 12 instants instead of 36. The scaling and the polyphase filter
+    /// are the same code - <c>Unscale</c> IS <c>l1_unscale</c>, down to the
+    /// <c>-2^n + 1</c> mantissa offset.
+    /// </para>
+    /// <para>
+    /// <b>Why it exists at all:</b> the adapter used to DROP a layer I frame and carry on, so a
+    /// layer I stream played as silence with nothing reported. That is the failure mode this
+    /// project forbids outright - zero output is never a pass - and it was reached by valid
+    /// input, not by damage.
+    /// </para>
+    /// <para>
+    /// <b>The CRC is not verified, and that matches ffmpeg's default</b> rather than being an
+    /// omission: <c>handle_crc</c> checks it only under
+    /// <c>err_recognition &amp; AV_EF_CRCCHECK</c>, which the CLI does not set unless asked. It
+    /// is the same opt-in class as FLAC's frame CRC-16 and WavPack's sample CRC, and unlike
+    /// Ogg's page checksum, which is unconditional and IS verified here.
+    /// </para>
+    /// <para>
+    /// <b>Above the joint-stereo bound, both channels read their own scalefactor</b> even
+    /// though one allocation and one set of mantissas serve them. The asymmetry is in the C and
+    /// is easy to mirror wrongly - reading one scalefactor and using it twice decodes most of a
+    /// stereo frame correctly and gets the high subbands of the second channel wrong.
+    /// </para>
+    /// </remarks>
+    public bool DecodeLayer1Frame(ReadOnlySpan<byte> frameData, Span<float> pcmSamples,
+                                  out int samplesDecoded)
+    {
+        samplesDecoded = 0;
+
+        if (frameData.Length < 4) return false;
+        if (!Mp3FrameParser.TryParseHeader(frameData, out var header)) return false;
+        if (header.Layer != MpegLayer.Layer1) return false;
+
+        sampleRate = header.SampleRate;
+        channelCount = header.ChannelCount;
+
+        if (pcmSamples.Length < Layer1SamplesPerFrame * channelCount) return false;
+
+        // Layer I has no subband limit table: all 32 are coded.
+        int bound = header.ChannelMode == Mp3ChannelMode.JointStereo
+            ? (header.ModeExtension + 1) * 4
+            : Subbands;
+        if (bound > Subbands) bound = Subbands;
+
+        var reader = new Mp3BitReader(frameData[(header.HasCrc ? 6 : 4)..]);
+
+        Span<int> allocation = stackalloc int[MaxChannels * Subbands];
+        Span<int> scales = stackalloc int[MaxChannels * Subbands];
+        allocation.Clear();
+        scales.Clear();
+
+        // Allocation: 4 bits each, both channels below the bound and channel 0 above it.
+        for (int i = 0; i < bound; i++)
+        {
+            for (int ch = 0; ch < channelCount; ch++)
+                allocation[(ch * Subbands) + i] = reader.ReadBits(4);
+        }
+
+        for (int i = bound; i < Subbands; i++)
+            allocation[i] = reader.ReadBits(4);
+
+        // Scalefactors: 6 bits, only where a subband was allocated any bits at all.
+        for (int i = 0; i < bound; i++)
+        {
+            for (int ch = 0; ch < channelCount; ch++)
+            {
+                if (allocation[(ch * Subbands) + i] != 0)
+                    scales[(ch * Subbands) + i] = reader.ReadBits(6);
+            }
+        }
+
+        for (int i = bound; i < Subbands; i++)
+        {
+            if (allocation[i] == 0)
+                continue;
+
+            scales[i] = reader.ReadBits(6);
+            scales[Subbands + i] = reader.ReadBits(6);
+        }
+
+        Array.Clear(subbandSamples);
+
+        for (int j = 0; j < Layer1Instants; j++)
+        {
+            for (int i = 0; i < bound; i++)
+            {
+                for (int ch = 0; ch < channelCount; ch++)
+                {
+                    int n = allocation[(ch * Subbands) + i];
+                    if (n == 0)
+                        continue;
+
+                    int mantissa = reader.ReadBits(n + 1);
+                    Store(ch, j, i, Unscale(n, mantissa, scales[(ch * Subbands) + i]));
+                }
+            }
+
+            for (int i = bound; i < Subbands; i++)
+            {
+                int n = allocation[i];
+                if (n == 0)
+                    continue;
+
+                int mantissa = reader.ReadBits(n + 1);
+
+                // One mantissa, two scalefactors - unscaled twice rather than copied.
+                Store(0, j, i, Unscale(n, mantissa, scales[i]));
+
+                if (channelCount > 1)
+                    Store(1, j, i, Unscale(n, mantissa, scales[Subbands + i]));
+            }
+        }
+
+        Synthesize(pcmSamples, Layer1Instants);
+
+        samplesDecoded = Layer1SamplesPerFrame;
         return true;
     }
 
@@ -381,11 +514,17 @@ public sealed class Mp2Decoder
     }
 
     /// <summary>Runs the shared polyphase filter over every instant of the frame.</summary>
-    private void Synthesize(Span<float> pcmSamples)
+    /// <param name="pcmSamples">Interleaved output, <paramref name="instants"/> x 32 per channel.</param>
+    /// <param name="instants">
+    /// 36 for layer II, 12 for layer I - the only difference the filterbank sees between the two
+    /// layers, which is why <c>mp_decode_layer1</c> returns 12 and <c>mp_decode_layer2</c>
+    /// returns 36 in the C and the caller runs the same synthesis over either.
+    /// </param>
+    private void Synthesize(Span<float> pcmSamples, int instants = SamplesPerSubband)
     {
         Span<float> pcm32 = stackalloc float[Subbands];
 
-        for (int time = 0; time < SamplesPerSubband; time++)
+        for (int time = 0; time < instants; time++)
         {
             for (int ch = 0; ch < channelCount; ch++)
             {

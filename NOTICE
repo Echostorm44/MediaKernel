@@ -1,8 +1,8 @@
 MediaKernel
 Copyright (c) 2026 Adam M. (Echostorm)
 
-Licensed under the GNU Lesser General Public License, version 2.1 or (at your
-option) any later version. The full text is in LICENSE.
+Licensed under the GNU General Public License, version 3 or (at your option)
+any later version. The full text is in LICENSE.
 
 
 WHY THIS LICENCE
@@ -12,16 +12,28 @@ MediaKernel is a translation, not a reimplementation. Its decoders, demuxers and
 DSP were written by reading FFmpeg's C source function by function and writing
 the equivalent C#, keeping FFmpeg's structures, tables and control flow. A
 translation of a work is a derivative of that work, so MediaKernel is bound by
-the licence of what it was translated from.
+the licences of what it was translated from, and does not get to choose
+differently.
 
-FFmpeg's libavcodec and libavformat are licensed LGPL-2.1-or-later, so that is
-MediaKernel's licence too. This is the honest outcome, and it is also the one
-the author wants: the people whose work this is built on chose the LGPL, and
-MediaKernel does not get to choose differently.
+GPL-3.0-or-later is not a preference. It is the narrowest licence under which
+all of those permissions can be exercised at once, and three of them set it:
 
-In plain terms: you may use MediaKernel in a closed-source application, as long
-as you link it as a library, say that you are using it, and pass on these terms
-and any changes you make to MediaKernel itself.
+  FFmpeg's libavcodec and libavformat are LGPL-2.1-or-later, which permits
+  LGPL-3.0 and therefore GPL-3.0.
+
+  SharpImage, which MediaKernel uses for every image operation, is Apache-2.0.
+  Apache-2.0 is compatible with version 3 of the GPL and not with version 2,
+  which is what rules out staying on the 2.1 line.
+
+  SharpImage contains a translation of x265, which is GPL-2.0-or-later. A GPL
+  component in the distributed whole makes the whole GPL, so the "lesser" in
+  LGPL does not survive the combination either.
+
+In plain terms, and more restrictively than earlier versions of this project:
+an application that links MediaKernel is covered by the GPL as well, so it
+carries these terms and offers its own source. Linking it into something closed
+would need an image library whose own dependencies are not GPL - a change to
+MediaKernel, not a permission anyone here can grant.
 
 
 WHOSE WORK THIS IS BUILT ON
@@ -44,6 +56,17 @@ VideoLAN / VLC - https://www.videolan.org/
 
 dav1d - https://code.videolan.org/videolan/dav1d
     BSD-2-Clause. Used as a reference for the AV1 decoder.
+
+SharpImage - https://github.com/Echostorm44/SharpImage
+    Apache-2.0. Every image operation in MediaKernel: decoding and encoding
+    embedded cover art, and the format conversion that containers with a fixed
+    set of image types require. A managed port of ImageMagick, by the same
+    author. MediaKernel carries no image codec of its own.
+
+x265 - https://bitbucket.org/multicoreware/x265
+    GPL-2.0-or-later. Not called by MediaKernel, and named here because
+    SharpImage contains a translation of it, which puts it in the distributed
+    whole and is the reason this project is GPL rather than LGPL.
 
 Xiph.Org Foundation - https://xiph.org/
     BSD-3-Clause. FLAC, Vorbis, Opus and Speex formats and reference behaviour.

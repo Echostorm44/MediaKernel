@@ -26,6 +26,21 @@ public static class TsStreamType
     public const byte Eac3 = 0x84;      // Private stream - E-AC3
     public const byte DtsHd = 0x85;     // Private stream - DTS-HD
 
+    // The rest of ffmpeg's HDMV_types table. These are Blu-ray's own stream type bytes, and
+    // every one of them was missing: a disc rip's DTS-HD Master Audio track is 0x86, so the
+    // three .m2ts files in TestMedia reported their DTS tracks as codec "unknown" while
+    // ffprobe named them dts. 0xA2 is worth its own line - DTS EXPRESS secondary audio, which
+    // is the LBR extension this project has no stream of; a disc that carries one will say so
+    // here, and the track will be reported rather than silently dropped.
+    public const byte DtsHdMaster = 0x86;   // Private stream - DTS-HD Master Audio
+    public const byte Eac3Secondary = 0xA1; // Private stream - E-AC3 secondary audio
+    public const byte DtsExpressSecondary = 0xA2; // Private stream - DTS Express secondary
+    public const byte PgsSubtitle = 0x90;   // Private stream - HDMV PGS subtitles
+    public const byte TextSubtitle = 0x92;  // Private stream - HDMV text subtitles
+
+    // ffmpeg's MISC_types, which it tries after the HDMV table.
+    public const byte DtsMisc = 0x8A;       // Private stream - DTS
+
     // Private/subtitles
     public const byte PrivateData = 0x06;  // PES private data
     public const byte DvbSubtitle = 0x59;

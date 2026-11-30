@@ -259,6 +259,18 @@ namespace MediaKernel.Core.Audio.Wasapi
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static partial void CoUninitialize();
 
+        /// <summary>
+        /// Frees whatever a PROPVARIANT owns. For the string types that is a separately allocated
+        /// block, and only this call knows which member of the union to look at, so a device name
+        /// read without it leaks once per device per enumeration.
+        /// </summary>
+        [LibraryImport(Ole32)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static partial int PropVariantClear(ref PropVariant pvar);
+
+        /// <summary>STGM_READ, the access mode for opening a device's property store.</summary>
+        public const uint STGM_READ = 0;
+
         public const uint CLSCTX_INPROC_SERVER = 1;
         public const uint CLSCTX_ALL = 23;
         public const uint COINIT_MULTITHREADED = 0;
@@ -272,6 +284,16 @@ namespace MediaKernel.Core.Audio.Wasapi
         public const int AUDCLNT_E_OUT_OF_ORDER = unchecked((int)0x88890007);
         public const int AUDCLNT_E_DEVICE_IN_USE = unchecked((int)0x8889000A);
         public const int AUDCLNT_E_UNSUPPORTED_FORMAT = unchecked((int)0x88890008);
+
+        /// <summary>
+        /// Exclusive mode only: the buffer duration asked for is not a whole number of device
+        /// periods. The documented response is not to give up but to ask the client what size it
+        /// would have used, convert that back to a duration and initialise a fresh client with it.
+        /// </summary>
+        public const int AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED = unchecked((int)0x88890019);
+
+        /// <summary>Exclusive mode is disabled for the endpoint in the Windows sound settings.</summary>
+        public const int AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED = unchecked((int)0x8889000F);
 
         /// <summary>
         /// Reference time units (100-nanosecond intervals).
@@ -579,4 +601,67 @@ namespace MediaKernel.Core.Audio.Wasapi
             }
         }
     }
+
+    /// <summary>
+    /// COM vtable wrapper for IMMDeviceCollection, which is what EnumAudioEndpoints hands back.
+    /// </summary>
+    internal readonly unsafe struct DeviceCollectionVtable
+    {
+        private readonly nint* vtable;
+
+        public DeviceCollectionVtable(nint ptr)
+        {
+            vtable = *(nint**)ptr;
+        }
+
+        public uint Release(nint thisPtr) =>
+            ((delegate* unmanaged[Stdcall]<nint, uint>)vtable[2])(thisPtr);
+
+        // IMMDeviceCollection::GetCount (vtable[3])
+        public int GetCount(nint thisPtr, out uint pcDevices)
+        {
+            fixed (uint* pPcDevices = &pcDevices)
+            {
+                return ((delegate* unmanaged[Stdcall]<nint, uint*, int>)vtable[3])(thisPtr, pPcDevices);
+            }
+        }
+
+        // IMMDeviceCollection::Item (vtable[4])
+        public int Item(nint thisPtr, uint nDevice, out nint ppDevice)
+        {
+            fixed (nint* pPpDevice = &ppDevice)
+            {
+                return ((delegate* unmanaged[Stdcall]<nint, uint, nint*, int>)vtable[4])(
+                    thisPtr, nDevice, pPpDevice);
+            }
+        }
+    }
+
+    /// <summary>
+    /// COM vtable wrapper for IPropertyStore, for reading a device's friendly name.
+    /// </summary>
+    internal readonly unsafe struct PropertyStoreVtable
+    {
+        private readonly nint* vtable;
+
+        public PropertyStoreVtable(nint ptr)
+        {
+            vtable = *(nint**)ptr;
+        }
+
+        public uint Release(nint thisPtr) =>
+            ((delegate* unmanaged[Stdcall]<nint, uint>)vtable[2])(thisPtr);
+
+        // IPropertyStore::GetValue (vtable[5])
+        public int GetValue(nint thisPtr, in PropertyKey key, out PropVariant pv)
+        {
+            fixed (PropertyKey* pKey = &key)
+            fixed (PropVariant* pPv = &pv)
+            {
+                return ((delegate* unmanaged[Stdcall]<nint, PropertyKey*, PropVariant*, int>)vtable[5])(
+                    thisPtr, pKey, pPv);
+            }
+        }
+    }
+
 }

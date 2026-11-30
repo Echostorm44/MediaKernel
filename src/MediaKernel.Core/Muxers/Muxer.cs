@@ -6,6 +6,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Collections.Generic;
+using MediaKernel.Core.Metadata;
 
 namespace MediaKernel.Core.Muxers;
 
@@ -329,8 +330,35 @@ public sealed class WavMuxer : Muxer
         header[39] = (byte)'a';
         // Data size (placeholder - updated in trailer)
         WriteUInt32LE(header, 40, 0);
-        
-        await _outputStream.WriteAsync(header, cancellationToken);
+
+        // THE CONFIGURATION'S METADATA WENT NOWHERE, and WAV was the only output format in the
+        // tree where that was true: the FLAC, MP4, MP3 and Opus encoders all write their own
+        // tags, while a CD ripped to WAV handed Title and Author to this muxer and they were
+        // dropped on the floor. Nothing failed - the file was perfect audio with no name.
+        //
+        // The chunk goes BETWEEN `fmt ` and `data`, which is where wav_write_header puts it, so
+        // the header is written in two pieces with the list in the middle rather than as one
+        // 44-byte block. RiffInfoWriter is the translation of ff_riff_write_info and is shared
+        // with the tag writer, so a WAV this muxer creates and a WAV the tag writer edits carry
+        // the same chunk built by the same code.
+        //
+        // Note what INFO cannot hold: no album, no album artist, no track number, no picture.
+        // That is the format's limit rather than this muxer's, and a caller that needs those
+        // writes them with TagWriter afterwards, which adds an `id3 ` chunk for exactly that
+        // reason.
+        byte[] infoChunk = RiffInfoWriter.Build(InfoTags());
+
+        if (infoChunk.Length == 0)
+        {
+            await _outputStream.WriteAsync(header, cancellationToken);
+        }
+        else
+        {
+            // RIFF, WAVE and the whole `fmt ` chunk, then the list, then the `data` header.
+            await _outputStream.WriteAsync(header.AsMemory(0, 36), cancellationToken);
+            await _outputStream.WriteAsync(infoChunk, cancellationToken);
+            await _outputStream.WriteAsync(header.AsMemory(36, 8), cancellationToken);
+        }
         _dataChunkPosition = _outputStream.Position;
         _headerWritten = true;
     }
@@ -374,6 +402,33 @@ public sealed class WavMuxer : Muxer
         await FlushAsync(cancellationToken);
     }
     
+    /// <summary>
+    /// The configuration's metadata under the generic names <see cref="RiffInfoWriter"/> maps.
+    /// </summary>
+    /// <remarks>
+    /// <c>Author</c> becomes <c>artist</c>, which is the name libavformat uses and therefore the
+    /// one <c>ff_riff_info_conv</c> turns into <c>IART</c>. Calling it <c>author</c> here would
+    /// match nothing and the field would be dropped a second time, silently, which is the shape
+    /// of the fault this exists to fix.
+    /// </remarks>
+    private Dictionary<string, string> InfoTags()
+    {
+        var tags = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        void Add(string key, string? value)
+        {
+            if (!string.IsNullOrEmpty(value))
+                tags[key] = value;
+        }
+
+        Add("title", _config.Title);
+        Add("artist", _config.Author);
+        Add("copyright", _config.Copyright);
+        Add("comment", _config.Comment);
+
+        return tags;
+    }
+
     private static void WriteUInt16LE(Span<byte> buffer, int offset, ushort value)
     {
         buffer[offset] = (byte)(value & 0xFF);
