@@ -958,18 +958,36 @@ public class VorbisDecoder
         }
         else
         {
-            // Multi-channel
-            for (int i = 0; i < samplesPerChannel; i++)
+            // Multi-channel. Vorbis codes its channels in an order of its own, and every other
+            // decoder here hands them on in WAVE order.
+            int channels = identHeader.ChannelCount;
+            ReadOnlySpan<byte> order = OutputOrder(channels);
+
+            for (int ch = 0; ch < channels; ch++)
             {
-                for (int ch = 0; ch < identHeader.ChannelCount; ch++)
-                {
-                    outputBuffer[i * identHeader.ChannelCount + ch] = channelBuffers[ch][i];
-                }
+                float[] source = channelBuffers[order.IsEmpty ? ch : order[ch]];
+                for (int i = 0; i < samplesPerChannel; i++)
+                    outputBuffer[i * channels + ch] = source[i];
             }
         }
         
         return outputBuffer.AsSpan(0, totalSamples);
     }
+
+    /// <summary>
+    /// <c>ff_vorbis_channel_layout_offsets</c>: which coded channel each output channel is.
+    /// Empty over eight channels, where the format defines no order and the coded one stands.
+    /// </summary>
+    internal static ReadOnlySpan<byte> OutputOrder(int channels) => channels switch
+    {
+        3 => [0, 2, 1],
+        4 => [0, 1, 2, 3],
+        5 => [0, 2, 1, 3, 4],
+        6 => [0, 2, 1, 5, 3, 4],
+        7 => [0, 2, 1, 6, 5, 3, 4],
+        8 => [0, 2, 1, 7, 5, 6, 3, 4],
+        _ => [],
+    };
     
     /// <summary>
     /// Resets decoder state for seeking.

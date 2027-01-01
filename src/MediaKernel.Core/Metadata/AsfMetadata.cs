@@ -32,6 +32,24 @@ public static class AsfMetadata
         public byte[]? AttachedPicture { get; set; }
 
         public string? AttachedPictureMimeType { get; set; }
+
+        /// <summary>What the file declares about each picture, without the pictures. See PictureSummary.</summary>
+        public List<PictureSummary> PictureSummaries { get; } = new();
+
+        /// <summary>
+        /// Every WM/Picture in the file, payload included - what a WRITER needs rather than what a
+        /// scan needs.
+        /// </summary>
+        /// <remarks>
+        /// THE SUMMARIES ARE NOT A SUBSTITUTE, which is how this came to be missing for months.
+        /// A caller asking "has this file got art?" is answered completely by
+        /// <see cref="PictureSummaries"/>, so nothing went red - but a read-modify-write hands
+        /// <see cref="MediaMetadata.Pictures"/> back to the writer, and with this empty an ASF
+        /// retag dropped every picture the file had. ASF is the mechanism that states the MOST
+        /// about a picture - type and description both, unlike an MP4's covr - so it is the one
+        /// where losing the payload loses the most.
+        /// </remarks>
+        public List<EmbeddedPicture> Pictures { get; } = new();
     }
 
     // The value types an Extended Content Description entry can carry. ASF_UNICODE is 0, and the
@@ -400,8 +418,31 @@ public static class AsfMetadata
         if (!ReadExactly(stream, picture))
             return;
 
+        // ASF was already the only mechanism here that kept the picture's type and description,
+        // under the two keys below. The summary is the same facts in the shape a scan reads,
+        // without the payload - and the type is a real one rather than Other, because unlike an
+        // MP4's `covr` a WM/Picture states it.
+        tags.PictureSummaries.Add(new PictureSummary(
+            Id3v2Metadata.ToPictureType((byte)type),
+            mime,
+            description.Length > 0 ? description : null,
+            (int)picsize));
+
         tags.AttachedPicture ??= picture;
         tags.AttachedPictureMimeType ??= mime;
+
+        // And the whole picture, for a writer rather than a player. EVERY one of them, where
+        // AttachedPicture above keeps only the first: a file with a cover and a back cover has two
+        // here and one there. The type and the description are the file's own, which is what makes
+        // an ASF picture carryable at all - they are what the writer compares to decide whether a
+        // picture is the one the file already holds.
+        tags.Pictures.Add(new EmbeddedPicture
+        {
+            Type = Id3v2Metadata.ToPictureType((byte)type),
+            MimeType = mime,
+            Description = description.Length > 0 ? description : null,
+            Data = picture,
+        });
 
         // ffmpeg puts these on the attached picture's STREAM, not on the file's metadata, which is
         // why ffprobe reports them under the picture stream - and why they are kept here under
@@ -446,6 +487,27 @@ public static class AsfMetadata
 
         tags.AttachedPicture ??= id3.AttachedPicture;
         tags.AttachedPictureMimeType ??= id3.AttachedPictureMimeType;
+
+
+
+        // An ASF carrying a whole ID3v2 tag inherits its picture summaries too. This is one of
+
+
+        // several places a picture field is copied across by hand, which is a shape this project has
+
+
+        // a note about - the ratings needed the same treatment in four of them.
+
+
+        if (tags.PictureSummaries.Count == 0)
+
+
+            tags.PictureSummaries.AddRange(id3.PictureSummaries);
+
+        // And the payloads, under the same guard and for the same reason as the summaries above.
+        // An ASF whose art arrives this way is still art a retag must carry.
+        if (tags.Pictures.Count == 0)
+            tags.Pictures.AddRange(id3.Pictures);
     }
 
     /// <summary>

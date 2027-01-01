@@ -79,6 +79,9 @@ public sealed class RewindBufferStream : Stream
         set => Seek(value, SeekOrigin.Begin);
     }
 
+    /// <summary>How far back a seek can reach, in bytes.</summary>
+    public int Capacity => buffer.Length;
+
     /// <summary>Earliest offset still reachable by a backward seek.</summary>
     public long EarliestAvailablePosition => bufferStart;
 

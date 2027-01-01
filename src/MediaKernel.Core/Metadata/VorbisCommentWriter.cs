@@ -59,7 +59,7 @@ public static class VorbisCommentWriter
     /// both conventions a few bytes apart: the block header's 24-bit length is big-endian and the
     /// vendor length immediately after it is little-endian.
     /// </remarks>
-    public static byte[] BuildComments(IReadOnlyDictionary<string, string> tags)
+    public static byte[] BuildComments(IEnumerable<KeyValuePair<string, string>> tags)
         => BuildComments(tags, Vendor);
 
     /// <summary>
@@ -75,7 +75,7 @@ public static class VorbisCommentWriter
     /// It is not a knob for callers to fiddle with: every writer in this project passes the
     /// default, and the gates pass ffmpeg's.
     /// </remarks>
-    public static byte[] BuildComments(IReadOnlyDictionary<string, string> tags, string vendorName)
+    public static byte[] BuildComments(IEnumerable<KeyValuePair<string, string>> tags, string vendorName)
     {
         ArgumentNullException.ThrowIfNull(tags);
         ArgumentNullException.ThrowIfNull(vendorName);
@@ -90,12 +90,14 @@ public static class VorbisCommentWriter
         // is skipped - so counting the dictionary would promise more entries than follow, and a
         // reader would then take the first bytes of the audio as the next comment's length.
         var entries = new List<byte[]>();
+        bool stored = tags is StoredComments;
+
         foreach ((string key, string value) in tags)
         {
-            if (value.Length == 0)
+            if (value.Length == 0 && !stored)
                 continue;
 
-            entries.Add(Encoding.UTF8.GetBytes($"{ToVorbisKey(key)}={value}"));
+            entries.Add(Encoding.UTF8.GetBytes($"{(stored ? key : ToVorbisKey(key))}={value}"));
         }
 
         WriteLittleEndian32(payload, (uint)entries.Count);
@@ -127,7 +129,7 @@ public static class VorbisCommentWriter
     /// nothing is lost either way: field names are case-insensitive ASCII, so TITLE and title are
     /// the same field to every conforming reader.
     /// </remarks>
-    private static string ToVorbisKey(string canonical) => canonical.ToLowerInvariant() switch
+    internal static string ToVorbisKey(string canonical) => canonical.ToLowerInvariant() switch
     {
         "album_artist" => "ALBUMARTIST",
         "track" => "TRACKNUMBER",
@@ -139,9 +141,9 @@ public static class VorbisCommentWriter
     /// <summary>
     /// flac_write_block_comment: the payload with a FLAC metadata block header in front.
     /// </summary>
-    public static byte[] BuildFlacCommentBlock(IReadOnlyDictionary<string, string> tags, bool isLast)
+    public static byte[] BuildFlacCommentBlock(IEnumerable<KeyValuePair<string, string>> tags, bool isLast)
     {
-        byte[] payload = BuildComments(tags);
+        byte[] payload = BuildComments(tags, (tags as StoredComments)?.Vendor ?? Vendor);
 
         // `if (len >= ((1<<24) - 4))` in the C - the length field is 24 bits and the header itself
         // is four bytes, so the payload has to leave room for it.
@@ -187,6 +189,36 @@ public static class VorbisCommentWriter
     /// </remarks>
     public static byte[] BuildFlacPictureBlock(PreparedPicture picture, bool isLast)
     {
+        // Built once and prefixed, rather than built twice to ask its length: these bodies are
+        // whole images, so a second call is a second multi-megabyte copy.
+        byte[] body = BuildFlacPictureBody(picture);
+
+        return [.. BlockHeader(BlockTypePicture, isLast, body.Length), .. body];
+    }
+
+    /// <summary>
+    /// The same block WITHOUT its four-byte metadata-block header, which is what a Vorbis comment
+    /// carries base64-encoded under <c>METADATA_BLOCK_PICTURE</c>.
+    /// </summary>
+    /// <remarks>
+    /// ONE BUILDER FOR BOTH ROUTES, because ffmpeg has one reader for both: a native FLAC file
+    /// stores these bytes as a type-6 metadata block and an Ogg Vorbis or Opus file stores exactly
+    /// the same bytes base64-encoded inside a comment, and <c>ff_flac_parse_picture</c> parses
+    /// either. <see cref="VorbisComment.FfFlacParsePicture"/> is the reading half of the same
+    /// arrangement and says so for the same reason. Two builders would be two chances to disagree
+    /// about a 32-bit big-endian field, and the Ogg one would have no reference output to check
+    /// against.
+    ///
+    /// THE 16 MiB CEILING IS KEPT HERE EVEN THOUGH A COMMENT'S OWN LENGTH FIELD IS 32 BITS, so
+    /// this refuses a picture that a Vorbis comment could technically carry. That is deliberate.
+    /// The payload is a FLAC picture block by definition and readers route it through the FLAC
+    /// picture parser, so a block too big to exist in a FLAC file is one whose own declared
+    /// lengths no longer fit the structure it claims to be; and no player expects a 16 MiB cover
+    /// in a comment header, which in Ogg is re-paginated into the front of the file. Relaxing it
+    /// would make the limit differ between two containers holding identical bytes.
+    /// </remarks>
+    public static byte[] BuildFlacPictureBody(PreparedPicture picture)
+    {
         byte[] mime = Encoding.Latin1.GetBytes(picture.MimeType);
         byte[] description = Encoding.UTF8.GetBytes(picture.Description ?? "");
 
@@ -203,8 +235,7 @@ public static class VorbisCommentWriter
                 "(flacenc.c:140); writing it anyway would wrap the length field and send every " +
                 "reader into the audio looking for the next block.");
 
-        var block = new MemoryStream((int)length + 4);
-        block.Write(BlockHeader(BlockTypePicture, isLast, (int)length));
+        var block = new MemoryStream((int)length);
 
         WriteBigEndian32(block, (uint)picture.Type);
 
@@ -224,6 +255,29 @@ public static class VorbisCommentWriter
 
         return block.ToArray();
     }
+
+    /// <summary>
+    /// The comment key under which an Ogg Vorbis or Opus stream carries a picture.
+    /// </summary>
+    /// <remarks>
+    /// Spelled in capitals because that is how Xiph's recommendation spells it and how every
+    /// encoder writes it. The reader matches it case-insensitively, as the specification requires
+    /// of every field name, so the spelling is cosmetic to us and not to a person reading the file.
+    /// </remarks>
+    public const string PictureCommentKey = "METADATA_BLOCK_PICTURE";
+
+    /// <summary>
+    /// A picture as the value of a <see cref="PictureCommentKey"/> comment: the block body, base64.
+    /// </summary>
+    /// <remarks>
+    /// Base64 with padding and no line breaks, which is what <see cref="Convert.ToBase64String"/>
+    /// produces by default and what the reader's <see cref="Convert.FromBase64String"/> requires.
+    /// WRAPPING IT WOULD BE WRONG HERE even though base64 is usually wrapped at 64 or 76 columns:
+    /// this is one field of a binary structure, not a MIME body, and a newline inside the value is
+    /// a newline inside the comment string.
+    /// </remarks>
+    public static string PictureComment(PreparedPicture picture)
+        => Convert.ToBase64String(BuildFlacPictureBody(picture));
 
     /// <summary>
     /// The two rules flac_write_picture enforces about a SET of pictures (flacenc.c:120).

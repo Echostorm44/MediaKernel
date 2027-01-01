@@ -146,6 +146,7 @@ public sealed class OggDemuxer : IDisposable
     {
         public VorbisPacketParser? Vorbis;
         public bool IsOpus;
+        public bool IsFlac;
         public int PreSkip;
 
         /// <summary>
@@ -228,10 +229,17 @@ public sealed class OggDemuxer : IDisposable
 
         // Continue reading header pages until we get data pages
         // (Vorbis has 3 header pages, Opus has 2, etc.)
-        while (TryReadPage(out var header, out var pageData))
+        while (true)
         {
+            long pageStart = inputStream.CanSeek ? inputStream.Position : 0;
+
+            if (!TryReadPage(out var header, out var pageData))
+                break;
+
             if (header.GranulePosition != 0 && header.GranulePosition != -1)
             {
+                AudioStart = pageStart;
+
                 // A data page: the headers are over. Keep it for the first ReadNextPacket
                 // rather than seeking back and reading it again - see the note on
                 // pendingPageData for what this does and does not fix.
@@ -249,6 +257,9 @@ public sealed class OggDemuxer : IDisposable
 
         return isInitialized;
     }
+
+    /// <summary>Where the first data page begins, past the headers and any pictures in them.</summary>
+    public long AudioStart { get; private set; }
 
     /// <summary>
     /// The length of the file in the first stream's sample clock, or zero if it could not be
@@ -371,11 +382,16 @@ public sealed class OggDemuxer : IDisposable
         if (!isInitialized || !inputStream.CanSeek)
             return false;
 
+        // The page read ahead at open must not be mistaken for one found by the search.
+        long resume = inputStream.Position;
+        byte[]? readAhead = pendingPageData;
+        pendingPageData = null;
+
         // Binary search for target granule
         long fileStart = 0;
         long fileEnd = inputStream.Length;
 
-        while (fileEnd - fileStart > 65536)
+        while (fileEnd - fileStart > 8192)
         {
             long mid = (fileStart + fileEnd) / 2;
             inputStream.Position = mid;
@@ -393,26 +409,47 @@ public sealed class OggDemuxer : IDisposable
                 continue;
             }
 
-            if (header.SerialNumber == serialNumber)
+            // Another stream's page, or one that no packet ends on, says nothing about where
+            // this is. The next one along does.
+            bool known = true;
+            while (header.SerialNumber != serialNumber || header.GranulePosition < 0)
             {
-                if (header.GranulePosition < targetGranule)
-                    fileStart = mid;
-                else
-                    fileEnd = mid;
+                known = TryReadPage(out header, out _);
+                if (!known)
+                    break;
             }
-            else
-            {
-                // Different stream, try again
+
+            if (known && header.GranulePosition < targetGranule)
                 fileStart = mid;
-            }
+            else
+                fileEnd = mid;
         }
 
-        // Seek to found position
+        // Too near the start to be worth moving. Reading from byte zero would hand the
+        // codec's header packets out as audio.
+        if (fileStart == 0)
+        {
+            pendingPageData = readAhead;
+            inputStream.Position = resume;
+            return true;
+        }
+
+        // Everything else read ahead belongs to where the stream was.
+        packetQueue.Clear();
+        pendingPackets.Clear();
+        timings.Clear();
+
         inputStream.Position = fileStart;
         SyncToNextPage();
 
         return true;
     }
+
+    /// <summary>
+    /// Whether the last page read carried the end-of-stream flag. False at the end of a file
+    /// that was cut, whose own last page the reader never came to.
+    /// </summary>
+    internal bool LastPageEndsStream { get; private set; }
 
     /// <summary>What one attempt at reading a page found.</summary>
     private enum PageRead
@@ -456,7 +493,10 @@ public sealed class OggDemuxer : IDisposable
             PageRead result = TryReadPageOnce(out header, out pageData);
 
             if (result == PageRead.Ok)
+            {
+                LastPageEndsStream = header.IsEndOfStream;
                 return true;
+            }
             if (result == PageRead.EndOfStream)
                 return false;
 
@@ -669,14 +709,17 @@ public sealed class OggDemuxer : IDisposable
             // durations of this packet and every one after it gives where this one starts. This
             // is the "first packet handling" block of FFmpeg's vorbis_packet and opus_packet,
             // which runs for every packet that does not directly follow a page boundary.
-            if (timing.PendingPts is null && header.GranulePosition >= 0 && !header.IsEndOfStream)
+            // The last page may end inside its last packet, so there it only serves when no page
+            // came before it, and then the sound starts at the beginning: a file of one page.
+            if (timing.PendingPts is null && header.GranulePosition >= 0 && (!header.IsEndOfStream || i == 0))
             {
                 ResetParser(timing);
                 long remaining = 0;
                 for (int j = i; j < pagePackets.Count; j++)
                     remaining += PacketDuration(timing, pagePackets[j].Data);
 
-                timing.PendingPts = header.GranulePosition - remaining - timing.PreSkip;
+                long start = header.GranulePosition - remaining;
+                timing.PendingPts = (header.IsEndOfStream ? Math.Max(0, start) : start) - timing.PreSkip;
                 ResetParser(timing);
             }
 
@@ -723,7 +766,7 @@ public sealed class OggDemuxer : IDisposable
         if (timings.TryGetValue(stream.SerialNumber, out var timing))
             return timing;
 
-        timing = new StreamTiming { IsOpus = stream.CodecType == OggCodecType.Opus, PreSkip = stream.PreSkip };
+        timing = new StreamTiming { IsOpus = stream.CodecType == OggCodecType.Opus, PreSkip = stream.PreSkip, IsFlac = stream.CodecType == OggCodecType.Flac };
 
         if (stream.CodecType == OggCodecType.Vorbis && stream.HeaderPackets.Count >= 3)
         {
@@ -753,10 +796,14 @@ public sealed class OggDemuxer : IDisposable
         }
 
         if (timing.IsOpus)
+            return OpusPacketParser.PacketDuration(packet);
+
+        // flac_packet leaves this to the parser, which reads it from the same place.
+        if (timing.IsFlac)
         {
-            if (!OpusPacketParser.TryParsePacket(packet, out var info))
-                return 0;
-            return OpusPacketParser.GetPacketDuration(info);
+            return Codecs.Audio.Flac.FlacDecoder.ParseFrameHeader(packet, null, out var frame, out _)
+                ? (int)frame.BlockSize
+                : 0;
         }
 
         return 0;
@@ -764,27 +811,27 @@ public sealed class OggDemuxer : IDisposable
 
     private bool SyncToNextPage()
     {
-        Span<byte> syncBuffer = stackalloc byte[4];
-        int bytesRead = 0;
+        // In one read, not one byte at a time with a step back between: each step back threw away
+        // the file stream's buffer, so finding a page took thousands of system calls.
+        const int window = 65536 + 4;
+        long start = inputStream.Position;
+        byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(window);
 
-        while (bytesRead < 65536)
+        try
         {
-            if (inputStream.Read(syncBuffer) != 4)
+            int read = inputStream.ReadAtLeast(buffer.AsSpan(0, window), window,
+                                               throwOnEndOfStream: false);
+            int at = buffer.AsSpan(0, read).IndexOf("OggS"u8);
+            if (at < 0)
                 return false;
 
-            if (syncBuffer[0] == 'O' && syncBuffer[1] == 'g' &&
-                syncBuffer[2] == 'g' && syncBuffer[3] == 'S')
-            {
-                inputStream.Position -= 4;
-                return true;
-            }
-
-            // Shift and continue
-            inputStream.Position -= 3;
-            bytesRead++;
+            inputStream.Position = start + at;
+            return true;
         }
-
-        return false;
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     private OggStream? IdentifyCodec(OggPageHeader header, byte[] pageData)
@@ -855,7 +902,8 @@ public sealed class OggDemuxer : IDisposable
             if (data.Length >= 51)
             {
                 // FLAC in OGG has mapping header + STREAMINFO
-                int streamInfoOffset = 13; // Mapping header is 13 bytes
+                // "\x7FFLAC", two version bytes, a header count, "fLaC" and the block's own header.
+                int streamInfoOffset = 17;
                 if (streamInfoOffset + 34 <= data.Length)
                 {
                     var streamInfo = data.Slice(streamInfoOffset);

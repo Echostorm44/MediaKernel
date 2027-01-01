@@ -59,6 +59,9 @@ public sealed class Ebur128 : IDisposable
 
     private const int HistogramSize = ((AbsoluteUpperThreshold - (int)AbsoluteThreshold) * HistogramGrain) + 1;
 
+    /// <summary>The energy each histogram bin stands for, which the C precomputes per entry too.</summary>
+    private static readonly double[] HistogramEnergies = BuildHistogramEnergies();
+
     /// <summary>Relative gate for integrated loudness. −8 LU in the first EBU standard.</summary>
     private const double IntegratedGateThreshold = -10.0;
 
@@ -188,17 +191,54 @@ public sealed class Ebur128 : IDisposable
     /// <summary>The rate true peak is measured at, following f_ebur128.c.</summary>
     private const int TruePeakRate = 192000;
 
-    /// <summary>Integrated loudness in LUFS, or <see cref="AbsoluteThreshold"/> if nothing passed the gate.</summary>
-    public double IntegratedLoudness { get; private set; } = AbsoluteThreshold;
+    /// <summary>
+    /// Integrated loudness in LUFS, or <see cref="AbsoluteThreshold"/> if nothing passed the gate,
+    /// which <see cref="PassedGate"/> tells from a file that is really that quiet.
+    /// </summary>
+    /// <remarks>
+    /// Worked out when it is read. The C does it every 100 ms because it draws a meter; for a
+    /// measurement of a whole file, going through 8,001 bins ten times a second was most of the
+    /// work.
+    /// </remarks>
+    public double IntegratedLoudness => Integrated(i400.Gate) ?? AbsoluteThreshold;
+
+    /// <summary>Whether any 400 ms of the sound was loud enough to count.</summary>
+    public bool PassedGate => i400.Gate.KeptPowers > 0;
 
     /// <summary>Loudness range in LU.</summary>
-    public double LoudnessRange { get; private set; }
+    public double LoudnessRange => RangeHigh - RangeLow;
 
     /// <summary>The 10th-percentile loudness used for the range, in LUFS.</summary>
-    public double RangeLow { get; private set; }
+    public double RangeLow => Range(i3000.Gate)?.Low ?? 0;
 
     /// <summary>The 95th-percentile loudness used for the range, in LUFS.</summary>
-    public double RangeHigh { get; private set; }
+    public double RangeHigh => Range(i3000.Gate)?.High ?? 0;
+
+    /// <summary>
+    /// Whether a sample that is not a number went in. Everything after it is lost to the filters,
+    /// which remember it, so the loudness figures mean nothing.
+    /// </summary>
+    internal bool IsPoisoned => Array.Exists(z, v => !double.IsFinite(v)) || Array.Exists(i400.Sum, v => !double.IsFinite(v));
+
+    /// <summary>What the gates have collected so far, for pooling with other measurements.</summary>
+    internal Ebur128Blocks Blocks() => new(new(i400.Gate), new(i3000.Gate));
+
+    /// <summary>
+    /// Integrated loudness and range of several measurements as though they were one long one.
+    /// Either is null when nothing passed its gate.
+    /// </summary>
+    internal static (double? Integrated, double? Range) Pool(IEnumerable<Ebur128Blocks> parts)
+    {
+        var momentary = new Gating();
+        var shortTerm = new Gating();
+        foreach (Ebur128Blocks part in parts)
+        {
+            part.Momentary.AddTo(momentary);
+            part.ShortTerm.AddTo(shortTerm);
+        }
+
+        return (Integrated(momentary), Range(shortTerm) is var (low, high) ? high - low : null);
+    }
 
     /// <summary>Momentary loudness over the last 400 ms, in LUFS.</summary>
     public double MomentaryLoudness { get; private set; } = AbsoluteThreshold;
@@ -325,64 +365,75 @@ public sealed class Ebur128 : IDisposable
         MomentaryLoudness = Loudness(power400);
         ShortTermLoudness = Loudness(power3000);
 
-        // ── Integrated loudness ──
         if (MomentaryLoudness >= AbsoluteThreshold)
-        {
-            int gatePosition = i400.GateUpdate(power400, MomentaryLoudness, IntegratedGateThreshold);
+            i400.Gate.Update(power400, MomentaryLoudness);
 
-            double integratedSum = 0.0;
-            long counted = 0;
-            for (int i = gatePosition; i < HistogramSize; i++)
-            {
-                long n = i400.Histogram[i];
-                counted += n;
-                integratedSum += n * HistogramEnergy(i);
-            }
-
-            if (counted > 0)
-                IntegratedLoudness = Loudness(integratedSum / counted);
-        }
-
-        // ── Loudness range ──
         // The C notes that EBU 3342's example code uses ">=" where BS.1770's formula says ">";
         // this follows the C, which follows the example code.
         if (ShortTermLoudness >= AbsoluteThreshold)
+            i3000.Gate.Update(power3000, ShortTermLoudness);
+    }
+
+    /// <summary>Integrated loudness in LUFS from what a gate kept, or null when it kept nothing.</summary>
+    private static double? Integrated(Gating gate)
+    {
+        if (gate.KeptPowers == 0)
+            return null;
+
+        double sum = 0.0;
+        long counted = 0;
+        for (int i = gate.Threshold(IntegratedGateThreshold); i < HistogramSize; i++)
         {
-            int gatePosition = i3000.GateUpdate(power3000, ShortTermLoudness, RangeGateThreshold);
+            long n = gate.Histogram[i];
+            counted += n;
+            sum += n * HistogramEnergies[i];
+        }
 
-            long total = 0;
-            for (int i = gatePosition; i < HistogramSize; i++)
-                total += i3000.Histogram[i];
+        return counted > 0 ? Loudness(sum / counted) : null;
+    }
 
-            if (total > 0)
+    /// <summary>The two percentiles of the loudness range, or null when the gate kept nothing.</summary>
+    private static (double Low, double High)? Range(Gating gate)
+    {
+        if (gate.KeptPowers == 0)
+            return null;
+
+        int gatePosition = gate.Threshold(RangeGateThreshold);
+        long[] histogram = gate.Histogram;
+
+        long total = 0;
+        for (int i = gatePosition; i < HistogramSize; i++)
+            total += histogram[i];
+
+        if (total == 0)
+            return null;
+
+        double low = 0, high = 0;
+        long running = 0;
+        long wanted = (long)(RangeLowerPercentile * total * 0.01 + 0.5);
+        for (int i = gatePosition; i < HistogramSize; i++)
+        {
+            running += histogram[i];
+            if (running >= wanted)
             {
-                long running = 0;
-                long wanted = (long)(RangeLowerPercentile * total * 0.01 + 0.5);
-                for (int i = gatePosition; i < HistogramSize; i++)
-                {
-                    running += i3000.Histogram[i];
-                    if (running >= wanted)
-                    {
-                        RangeLow = HistogramLoudness(i);
-                        break;
-                    }
-                }
-
-                running = total;
-                wanted = (long)(RangeHigherPercentile * total * 0.01 + 0.5);
-                for (int i = HistogramSize - 1; i >= 0; i--)
-                {
-                    running -= Math.Min(running, i3000.Histogram[i]);
-                    if (running < wanted)
-                    {
-                        RangeHigh = HistogramLoudness(i);
-                        break;
-                    }
-                }
-
-                LoudnessRange = RangeHigh - RangeLow;
+                low = HistogramLoudness(i);
+                break;
             }
         }
+
+        running = total;
+        wanted = (long)(RangeHigherPercentile * total * 0.01 + 0.5);
+        for (int i = HistogramSize - 1; i >= 0; i--)
+        {
+            running -= Math.Min(running, histogram[i]);
+            if (running < wanted)
+            {
+                high = HistogramLoudness(i);
+                break;
+            }
+        }
+
+        return (low, high);
     }
 
     /// <summary>
@@ -393,17 +444,7 @@ public sealed class Ebur128 : IDisposable
         if (truePeakResampler is null)
         {
             // Already at the measurement rate: the oversampled signal IS the signal.
-            for (int i = 0; i < interleaved.Length; i++)
-            {
-                int ch = i % channels;
-                double absolute = Math.Abs(interleaved[i]);
-                if (absolute > truePeaks![ch])
-                {
-                    truePeaks[ch] = absolute;
-                    if (absolute > TruePeak)
-                        TruePeak = absolute;
-                }
-            }
+            RaiseTruePeaks(interleaved[..(frames * channels)]);
             return;
         }
 
@@ -420,24 +461,74 @@ public sealed class Ebur128 : IDisposable
 
         int produced = truePeakResampler.Convert(interleaved, frames, truePeakScratch, maxOutFrames);
 
-        int count = produced * channels;
-        for (int i = 0; i < count; i++)
+        RaiseTruePeaks(truePeakScratch.AsSpan(0, produced * channels));
+    }
+
+    private void RaiseTruePeaks(ReadOnlySpan<float> oversampled)
+    {
+        // The largest of the run settles most runs: nothing in them passes the peaks so far, and
+        // which channel a sample belongs to only matters where something does.
+        double least = truePeaks![0];
+        for (int ch = 1; ch < channels; ch++)
+            least = Math.Min(least, truePeaks[ch]);
+
+        if (LargestMagnitude(oversampled) <= least)
+            return;
+
+        for (int i = 0; i < oversampled.Length; i += channels)
         {
-            int ch = i % channels;
-            double absolute = Math.Abs(truePeakScratch[i]);
-            if (absolute > truePeaks![ch])
+            for (int ch = 0; ch < channels; ch++)
             {
-                truePeaks[ch] = absolute;
-                if (absolute > TruePeak)
-                    TruePeak = absolute;
+                double absolute = Math.Abs(oversampled[i + ch]);
+                if (absolute > truePeaks[ch])
+                {
+                    truePeaks[ch] = absolute;
+                    if (absolute > TruePeak)
+                        TruePeak = absolute;
+                }
             }
         }
     }
 
+    private static float LargestMagnitude(ReadOnlySpan<float> samples)
+    {
+        float largest = 0;
+        int i = 0;
+        if (System.Numerics.Vector.IsHardwareAccelerated)
+        {
+            var best = System.Numerics.Vector<float>.Zero;
+            int width = System.Numerics.Vector<float>.Count;
+            for (; i + width <= samples.Length; i += width)
+                best = System.Numerics.Vector.Max(best, System.Numerics.Vector.Abs(new System.Numerics.Vector<float>(samples[i..])));
+            for (int lane = 0; lane < width; lane++)
+                largest = Math.Max(largest, best[lane]);
+        }
+
+        for (; i < samples.Length; i++)
+            largest = Math.Max(largest, Math.Abs(samples[i]));
+
+        // Not a number compares with nothing, so it must not hide what else is in the run.
+        return float.IsNaN(largest) ? float.PositiveInfinity : largest;
+    }
+
     /// <summary>
-    /// Finishes the measurement, taking in any tail shorter than the 100 ms update interval.
+    /// Finishes the measurement. Call it once, after the last samples.
     /// </summary>
-    public void Flush() => Measure();
+    /// <remarks>
+    /// The oversampling runs a few samples behind, so the last of a file never comes out of it. A
+    /// true peak is by definition no lower than the sample peak, which covers those. Loudness has
+    /// nothing to finish: it is counted in steps of 100 ms, and a tail shorter than one is left
+    /// out, as in the C. Counting the last 400 ms once more, as this did, moved short files.
+    /// </remarks>
+    public void Flush()
+    {
+        if (truePeaks is null)
+            return;
+
+        for (int ch = 0; ch < channels; ch++)
+            truePeaks[ch] = Math.Max(truePeaks[ch], samplePeaks[ch]);
+        TruePeak = Math.Max(TruePeak, SamplePeak);
+    }
 
     /// <summary>
     /// Releases the resampler the true-peak measurement uses. Nothing to release otherwise.
@@ -450,8 +541,14 @@ public sealed class Ebur128 : IDisposable
     /// <summary>The loudness a histogram bin stands for.</summary>
     private static double HistogramLoudness(int bin) => bin / (double)HistogramGrain + AbsoluteThreshold;
 
-    /// <summary>E = 10^((L + 0.691)/10) for a bin, which is what the C precomputes per entry.</summary>
-    private static double HistogramEnergy(int bin) => Math.Pow(10.0, (HistogramLoudness(bin) + 0.691) / 10.0);
+    /// <summary>E = 10^((L + 0.691)/10) for every bin.</summary>
+    private static double[] BuildHistogramEnergies()
+    {
+        var energies = new double[HistogramSize];
+        for (int bin = 0; bin < HistogramSize; bin++)
+            energies[bin] = Math.Pow(10.0, (HistogramLoudness(bin) + 0.691) / 10.0);
+        return energies;
+    }
 
     /// <summary>
     /// The two biquads, derived from the sample rate rather than looked up.
@@ -509,18 +606,15 @@ public sealed class Ebur128 : IDisposable
             CacheSize = cacheSize;
             Cache = new double[cacheSize * channels];
             Sum = new double[channels];
-            Histogram = new long[HistogramSize];
         }
 
         public int CacheSize { get; }
         public double[] Cache { get; }
         public double[] Sum { get; }
-        public long[] Histogram { get; }
+        public Gating Gate { get; } = new();
         public bool Filled { get; private set; }
 
         private int cachePosition;
-        private double sumKeptPowers;
-        private long keptPowers;
 
         /// <summary>Moves to the next cache slot, returning the one to write into.</summary>
         public int Advance()
@@ -534,19 +628,32 @@ public sealed class Ebur128 : IDisposable
             return slot;
         }
 
-        /// <summary>
-        /// <c>gate_update</c>: records this block's loudness and returns the histogram position of
-        /// the relative threshold.
-        /// </summary>
-        public int GateUpdate(double power, double loudness, double gateThreshold)
+    }
+
+    /// <summary>
+    /// The blocks that passed the absolute gate, as a histogram of how loud they were, and what is
+    /// needed to work out the relative gate from them.
+    /// </summary>
+    internal sealed class Gating
+    {
+        public long[] Histogram { get; } = new long[HistogramSize];
+        public double SumKeptPowers { get; set; }
+        public long KeptPowers { get; set; }
+
+        /// <summary>The first half of <c>gate_update</c>: records one block.</summary>
+        public void Update(double power, double loudness)
         {
-            int position = Math.Clamp(HistogramPosition(loudness), 0, HistogramSize - 1);
-            Histogram[position]++;
+            Histogram[Math.Clamp(HistogramPosition(loudness), 0, HistogramSize - 1)]++;
+            SumKeptPowers += power;
+            KeptPowers++;
+        }
 
-            sumKeptPowers += power;
-            keptPowers++;
-
-            double relative = sumKeptPowers / keptPowers;
+        /// <summary>
+        /// The second half of <c>gate_update</c>: the histogram position of the relative threshold.
+        /// </summary>
+        public int Threshold(double gateThreshold)
+        {
+            double relative = SumKeptPowers / KeptPowers;
             if (relative == 0)
                 relative = 1e-12;
 
@@ -556,6 +663,51 @@ public sealed class Ebur128 : IDisposable
 
         private static int HistogramPosition(double power) =>
             (int)((power - AbsoluteThreshold) * HistogramGrain);
+    }
+}
+
+/// <summary>
+/// The gated blocks of one measurement, which is all that is needed of it to work out the loudness
+/// of several files played as one.
+/// </summary>
+internal sealed record Ebur128Blocks(Ebur128Blocks.Kept Momentary, Ebur128Blocks.Kept ShortTerm)
+{
+    /// <summary>One gate's histogram without its empty bins.</summary>
+    internal sealed class Kept
+    {
+        private readonly ushort[] bins;
+        private readonly long[] counts;
+        private readonly double sumKeptPowers;
+        private readonly long keptPowers;
+
+        public Kept(Ebur128.Gating gate)
+        {
+            int used = 0;
+            foreach (long n in gate.Histogram)
+                used += n > 0 ? 1 : 0;
+
+            bins = new ushort[used];
+            counts = new long[used];
+            int at = 0;
+            for (int i = 0; i < gate.Histogram.Length; i++)
+            {
+                if (gate.Histogram[i] == 0)
+                    continue;
+                bins[at] = (ushort)i;
+                counts[at++] = gate.Histogram[i];
+            }
+
+            sumKeptPowers = gate.SumKeptPowers;
+            keptPowers = gate.KeptPowers;
+        }
+
+        public void AddTo(Ebur128.Gating gate)
+        {
+            for (int i = 0; i < bins.Length; i++)
+                gate.Histogram[bins[i]] += counts[i];
+            gate.SumKeptPowers += sumKeptPowers;
+            gate.KeptPowers += keptPowers;
+        }
     }
 }
 

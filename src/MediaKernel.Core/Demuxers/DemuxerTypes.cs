@@ -97,6 +97,12 @@ public sealed class DemuxerTrackInfo
     public int ChannelCount { get; init; }
 
     /// <summary>
+    /// What the container says each channel is, in the order they are stored, or null when it
+    /// says nothing that can be used.
+    /// </summary>
+    internal Audio.Ebur128ChannelRole[]? ChannelRoles { get; init; }
+
+    /// <summary>
     /// Bytes one coded block occupies, for a codec whose frames are blocks of fixed size.
     /// </summary>
     /// <remarks>

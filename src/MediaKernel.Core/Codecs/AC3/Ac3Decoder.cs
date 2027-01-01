@@ -1,267 +1,1263 @@
-// AC-3 (Dolby Digital) Decoder
-// Based on ATSC A/52 specification
+// libavcodec/ac3dec.c and ac3dec_float.c: the AC-3 and E-AC-3 decoder. What only E-AC-3 uses, from
+// eac3dec.c, is in Ac3Decoder.Eac3.cs.
+//
+// Not here, and recorded as such in the function registry: the options to downmix inside the
+// decoder, to scale the dynamic range and to aim at a level. Their defaults change nothing.
 
-using MediaKernel.Core.Codecs.H264;
-
-using System.Linq;
+using System;
+using System.Numerics;
+using MediaKernel.Core.AudioResampling.Swr;
+using MediaKernel.Core.Codecs.Audio;
+using MediaKernel.Core.Codecs.Vorbis;
+using MediaKernel.Core.Dsp.Tx;
 
 namespace MediaKernel.Core.Codecs.AC3;
 
-/// <summary>
-/// AC-3 (Dolby Digital) audio decoder.
-/// Decodes 5.1 channel audio from AC-3 bitstreams.
-/// </summary>
-public sealed class Ac3Decoder
+/// <summary>Decodes AC-3 and E-AC-3 to interleaved float samples.</summary>
+public sealed partial class Ac3Decoder
 {
-    /// <summary>Output sample rate (always 48kHz, 44.1kHz, or 32kHz).</summary>
-    public int SampleRate { get; private set; }
-    
-    /// <summary>Number of output channels.</summary>
-    public int ChannelCount { get; private set; }
-    
-    /// <summary>Samples per frame (always 1536).</summary>
-    public const int SamplesPerFrame = Ac3FrameParser.SamplesPerFrame;
-    
-    /// <summary>Maximum number of channels (5.1).</summary>
-    public const int MaxChannels = 6;
-    
-    /// <summary>
-    /// Slot used for the coupling channel's own exponents, bit allocation and mantissas.
-    /// AC-3 codes coupled channels as a shared channel that carries its own everything; it was
-    /// not modelled at all, so its fields were left in the bitstream and every block after the
-    /// first coupled one was read at the wrong offset.
-    /// </summary>
-    private const int CouplingChannel = MaxChannels;
+    /// <summary>The most samples a frame holds for one channel. E-AC-3 frames may hold fewer.</summary>
+    public const int SamplesPerFrame = MaxBlocks * BlockSize;
 
-    private const int MaxCoefficients = 256;
-    private const int BlocksPerFrame = 6;
-    private const int SamplesPerBlock = 256;
-    
-    // Decoder state
-    private Ac3SyncFrame currentFrame;
-    private readonly Ac3ChannelState[] channelStates;
-    private Ac3BitAllocation bitAllocation;
-    
-    // Output buffers
-    private readonly float[] outputBuffer;
-    private readonly float[] imdctWindow;
-    private readonly float[] imdctWorkBuffer;
-    
-    // Mantissa grouping state (for grouped quantization)
-    private int mantissa3Count;
-    private int mantissa3Value;
-    private int mantissa5Count;
-    private int mantissa5Value;
-    private int mantissa11Count;
-    private int mantissa11Value;
-    
     /// <summary>
-    /// Creates a new AC-3 decoder.
+    /// The most channels a frame decodes to, <c>EAC3_MAX_CHANNELS</c>. AC-3 itself has six; the
+    /// dependent frames of E-AC-3 add the rest.
     /// </summary>
-    public Ac3Decoder()
-    {
-        channelStates = new Ac3ChannelState[MaxChannels + 1];
-        for (int i = 0; i <= MaxChannels; i++)
-        {
-            channelStates[i] = new Ac3ChannelState();
-        }
-        
-        bitAllocation = new Ac3BitAllocation(MaxChannels + 1, MaxCoefficients);
-        outputBuffer = new float[SamplesPerFrame * MaxChannels];
-        imdctWindow = GenerateKbdWindow(512);
-        imdctWorkBuffer = new float[512];
-    }
-    
+    public const int MaxChannels = 16;
+
+    private const int MaxBlocks = 6;
+    private const int BlockSize = 256;
+    private const int MaxCoefs = 256;
+
+    /// <summary><c>AC3_MAX_CHANNELS</c>: what one frame codes, the coupling channel included.</summary>
+    private const int CodedChannels = 7;
+
+    private const int CouplingChannel = 0;
+    private const int FrameBufferSize = 32768;
+    private const int PaddingSize = 64;
+
+    private const int ModeDualMono = 0, ModeMono = 1, ModeStereo = 2, Mode3F = 3,
+        Mode2F1R = 4, Mode3F1R = 5, Mode2F2R = 6, Mode3F2R = 7;
+    private const int OutputLfeOn = 8;
+    private const int ExpReuse = 0;
+    private const int DbaNew = 1, DbaNone = 2, DbaReserved = 3;
+
+    private static readonly float[] Window = Dsp.Windows.KbdWindow(5.0f, BlockSize);
+
+    /// <summary><c>dynamic_range_tab</c>, A/52 7.7.1.</summary>
+    private static readonly float[] DynamicRangeTable = BuildDynamicRangeTable();
+
+    private static readonly int[] Bap1Mantissas = BuildGrouped(32, 3, 3);
+    private static readonly int[] Bap2Mantissas = BuildGrouped(128, 5, 3);
+    private static readonly int[] Bap4Mantissas = BuildGrouped(128, 11, 2);
+    private static readonly int[] Bap3Mantissas = BuildSymmetric(7);
+    private static readonly int[] Bap5Mantissas = BuildSymmetric(15);
+
+    /// <summary><c>ff_ac3_quantization_tab</c></summary>
+    private static ReadOnlySpan<byte> QuantizationTab =>
+        [0, 3, 5, 7, 11, 15, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16];
+
+    /// <summary><c>ff_ac3_rematrix_band_tab</c></summary>
+    private static ReadOnlySpan<byte> RematrixBands => [13, 25, 37, 61, 253];
+
+    /// <summary><c>ff_ac3_channel_layout_tab</c></summary>
+    private static ReadOnlySpan<ushort> ChannelLayouts =>
+        [0x3, 0x4, 0x3, 0x7, 0x103, 0x107, 0x603, 0x607];
+
+    /// <summary><c>ff_ac3_dec_channel_map</c>, [mode][lfe][channel].</summary>
+    private static ReadOnlySpan<byte> DecChannelMap =>
+    [
+        0, 1, 0, 0, 0, 0,   0, 1, 2, 0, 0, 0,
+        0, 0, 0, 0, 0, 0,   0, 1, 0, 0, 0, 0,
+        0, 1, 0, 0, 0, 0,   0, 1, 2, 0, 0, 0,
+        0, 2, 1, 0, 0, 0,   0, 2, 1, 3, 0, 0,
+        0, 1, 2, 0, 0, 0,   0, 1, 3, 2, 0, 0,
+        0, 2, 1, 3, 0, 0,   0, 2, 1, 4, 3, 0,
+        0, 1, 2, 3, 0, 0,   0, 1, 4, 2, 3, 0,
+        0, 2, 1, 3, 4, 0,   0, 2, 1, 5, 3, 4,
+    ];
+
+    // Per decoder: a transform keeps scratch of its own for some lengths, and decoders run on
+    // several threads at once.
+    private readonly TxMdct tx128 = TxMdct.Create(128, inverse: true, full: false, scale: 1.0f);
+    private readonly TxMdct tx256 = TxMdct.Create(256, inverse: true, full: false, scale: 1.0f);
+
+    // Bit stream information.
+    private int frameType, substreamId, superframeSize, frameSize, sampleRate, numBlocks;
+    private int bitstreamId, channelMode, channelMap;
+    private bool lfeOn, eac3;
+
+    // Frame syntax.
+    private int snrOffsetStrategy;
+    private bool blockSwitchSyntax, ditherFlagSyntax, bitAllocationSyntax, fastGainSyntax;
+    private bool dbaSyntax, skipSyntax;
+
+    // Coupling.
+    private readonly bool[] cplInUse = new bool[MaxBlocks];
+    private readonly bool[] cplStrategyExists = new bool[MaxBlocks];
+    private readonly bool[] channelInCpl = new bool[CodedChannels];
+    private bool phaseFlagsInUse;
+    private readonly bool[] phaseFlags = new bool[18];
+    private int numCplBands;
+    private readonly byte[] cplBandStruct = new byte[18];
+    private readonly byte[] cplBandSizes = new byte[22];
+    private readonly bool[] firstCplCoords = new bool[CodedChannels];
+    private readonly int[][] cplCoords = Jagged<int>(CodedChannels, 18);
+
+    // Channels.
+    private int fbwChannels, channels, lfeCh, outputMode, prevOutputMode, outChannels;
+    private bool downmixed = true;
+    private readonly float[] dynamicRange = new float[2];
+    private readonly int[] startFreq = new int[CodedChannels];
+    private readonly int[] endFreq = new int[CodedChannels];
+
+    // Rematrixing.
+    private int numRematrixingBands;
+    private readonly bool[] rematrixingFlags = new bool[4];
+
+    // Exponents and bit allocation.
+    private readonly int[] numExpGroups = new int[CodedChannels];
+    private readonly int[][] dexps = Jagged<int>(CodedChannels, MaxCoefs);
+    private readonly int[] expStrategy = new int[MaxBlocks * CodedChannels];
+    private readonly int[] groupedExponents = new int[256];
+    private readonly byte[] bitAllocStages = new byte[CodedChannels];
+    private Ac3BitAllocParameters bitAlloc;
+    private bool firstCplLeak;
+    private readonly int[] snrOffset = new int[CodedChannels];
+    private readonly int[] fastGain = new int[CodedChannels];
+    private readonly int[][] bap = Jagged<int>(CodedChannels, MaxCoefs);
+    private readonly int[][] psd = Jagged<int>(CodedChannels, MaxCoefs);
+    private readonly int[][] bandPsd = Jagged<int>(CodedChannels, Ac3BitAllocator.CriticalBands);
+    private readonly int[][] mask = Jagged<int>(CodedChannels, Ac3BitAllocator.CriticalBands);
+    private readonly int[] excite = new int[Ac3BitAllocator.CriticalBands];
+    private readonly int[] dbaMode = new int[CodedChannels];
+    private readonly int[] dbaSegments = new int[CodedChannels];
+    private readonly byte[][] dbaOffsets = Jagged<byte>(CodedChannels, 8);
+    private readonly byte[][] dbaLengths = Jagged<byte>(CodedChannels, 8);
+    private readonly byte[][] dbaValues = Jagged<byte>(CodedChannels, 8);
+
+    // Mantissas left over from a group, mant_groups.
+    private int b1, b2, b4, b1Mant0, b1Mant1, b2Mant0, b2Mant1, b4Mant;
+
+    private readonly bool[] ditherFlag = new bool[CodedChannels];
+    private readonly Ac3Lfg dither = new(0);
+    private readonly bool[] blockSwitch = new bool[CodedChannels];
+
+    private readonly int[][] fixedCoeffs = Jagged<int>(CodedChannels, MaxCoefs);
+    private readonly float[][] transformCoeffs = Jagged<float>(CodedChannels, MaxCoefs);
+    private readonly float[][] delay = Jagged<float>(MaxChannels, BlockSize);
+    private readonly float[] tmpOutput = new float[BlockSize];
+    private readonly byte[] inputBuffer = new byte[FrameBufferSize + PaddingSize];
+
     /// <summary>
-    /// Resets the decoder state.
+    /// The C's <c>output</c>, one block for each channel kept for concealment, and after it
+    /// <c>output_buffer</c>, one frame for each channel. One array, because <c>outptr</c> and the
+    /// local <c>output</c> point into either.
     /// </summary>
+    private readonly float[] pcm = new float[MaxChannels * (BlockSize + SamplesPerFrame)];
+    private const int OutputBuffer = MaxChannels * BlockSize;
+
+    private readonly int[] outPtr = new int[CodedChannels];
+    private readonly int[] output = new int[CodedChannels];
+    private readonly int[] extendedChannelMap = new int[MaxChannels];
+
+    /// <summary>Sample rate of the last good frame, or 0 before there is one.</summary>
+    public int SampleRate { get; private set; }
+
+    /// <summary>Channels of the last frame, or 0 before there is one.</summary>
+    public int ChannelCount { get; private set; }
+
+    /// <summary>The speakers of the last frame as an <c>AV_CH_*</c> mask, or 0.</summary>
+    public ulong ChannelMask { get; private set; }
+
+    /// <summary>
+    /// How the stream wants to be mixed down, <c>AVDownmixInfo</c>, or null when it has no more
+    /// than two channels.
+    /// </summary>
+    internal AudioMixLevels? MixLevels { get; private set; }
+
+    private Ac3HeaderInfo header;
+
+    /// <summary>Why the last frame was refused or had to be concealed, or null.</summary>
+    public string? LastError { get; private set; }
+
+    /// <summary>
+    /// Whether the last frame was damaged and the previous sound was repeated in its place,
+    /// <c>FF_DECODE_ERROR_INVALID_BITSTREAM</c>.
+    /// </summary>
+    public bool LastFrameWasConcealed { get; private set; }
+
+    /// <summary>
+    /// <c>cons_noisegen</c>: seed the noise from the frame, so that a frame sounds the same
+    /// wherever decoding started.
+    /// </summary>
+    public bool ConsistentNoiseGeneration { get; set; }
+
+    /// <summary><c>ac3_decode_flush</c></summary>
     public void Reset()
     {
-        for (int i = 0; i <= MaxChannels; i++)
-        {
-            channelStates[i].Reset();
-        }
-        
-        Array.Clear(outputBuffer);
-        ResetMantissaGrouping();
+        frameType = substreamId = superframeSize = frameSize = sampleRate = numBlocks = 0;
+        bitstreamId = channelMode = channelMap = 0;
+        lfeOn = eac3 = false;
+        snrOffsetStrategy = 0;
+        blockSwitchSyntax = ditherFlagSyntax = bitAllocationSyntax = fastGainSyntax = false;
+        dbaSyntax = skipSyntax = phaseFlagsInUse = firstCplLeak = false;
+        numCplBands = numRematrixingBands = 0;
+        fbwChannels = channels = lfeCh = outputMode = prevOutputMode = outChannels = 0;
+        downmixed = false;
+        bitAlloc = default;
+        b1 = b2 = b4 = 0;
+
+        Array.Clear(cplInUse);
+        Array.Clear(cplStrategyExists);
+        Array.Clear(channelInCpl);
+        Array.Clear(phaseFlags);
+        Array.Clear(cplBandStruct);
+        Array.Clear(cplBandSizes);
+        Array.Clear(firstCplCoords);
+        Array.Clear(dynamicRange);
+        Array.Clear(startFreq);
+        Array.Clear(endFreq);
+        Array.Clear(rematrixingFlags);
+        Array.Clear(numExpGroups);
+        Array.Clear(expStrategy);
+        Array.Clear(snrOffset);
+        Array.Clear(fastGain);
+        Array.Clear(dbaMode);
+        Array.Clear(dbaSegments);
+        Array.Clear(ditherFlag);
+        Array.Clear(blockSwitch);
+        Array.Clear(pcm);
+        Array.Clear(inputBuffer);
+        ClearAll(cplCoords);
+        ClearAll(dexps);
+        ClearAll(bap);
+        ClearAll(psd);
+        ClearAll(bandPsd);
+        ClearAll(mask);
+        ClearAll(dbaOffsets);
+        ClearAll(dbaLengths);
+        ClearAll(dbaValues);
+        ClearAll(fixedCoeffs);
+        ClearAll(transformCoeffs);
+        ClearAll(delay);
+        ResetEac3();
+
+        dither.Init(0);
     }
-    
+
     /// <summary>
-    /// Decodes an AC-3 frame.
+    /// Decodes one frame: a sync frame, with the dependent E-AC-3 frames that belong to it.
     /// </summary>
-    /// <param name="frameData">Complete AC-3 frame data including sync word.</param>
-    /// <param name="output">Output buffer for decoded samples (interleaved).</param>
-    /// <param name="samplesDecoded">Number of samples decoded per channel.</param>
-    /// <returns>True if decoding succeeded.</returns>
+    /// <param name="frameData">The frame, starting at its sync word or a few bytes before.</param>
+    /// <param name="output">
+    /// Receives the samples, interleaved. <see cref="SamplesPerFrame"/> times
+    /// <see cref="MaxChannels"/> is always enough.
+    /// </param>
+    /// <param name="samplesDecoded">Samples for each channel, or 0.</param>
+    /// <returns>False if no sound came out; <see cref="LastError"/> says why.</returns>
     public bool DecodeFrame(ReadOnlySpan<byte> frameData, Span<float> output, out int samplesDecoded)
     {
-        samplesDecoded = 0;
-        
-        if (!Ac3FrameParser.TryParseHeader(frameData, out currentFrame))
-            return false;
-        
-        SampleRate = currentFrame.SampleRate;
-        ChannelCount = currentFrame.TotalChannels;
-        
-        if (output.Length < SamplesPerFrame * ChannelCount)
-            return false;
-        
-        if (ConsistentNoiseGeneration)
-            dither.InitFromData(frameData[..Math.Min(frameData.Length, 32768)]);
-
-        var reader = new BitstreamReader(frameData);
-
-        // syncinfo (syncword 16 + crc1 16 + fscod 2 + frmsizecod 6 = 40 bits), then the first
-        // three BSI fields that TryParseHeader already extracted from its own view of the data:
-        // bsid (5) + bsmod (3) + acmod (3). Skipping only the 40-bit syncinfo left the reader
-        // 11 bits short of the mix-level fields, desynchronising every frame from the start.
-        reader.SkipBits(40 + 5 + 3 + 3);
-
-        Mark("after acmod", reader.BitPosition);
-        // Skip to audio blocks
-        if (!SkipBsiFields(ref reader, currentFrame))
-            return false;
-        
-        Mark("end of BSI", reader.BitPosition);
-
-        // Decode each of the 6 audio blocks
-        for (int block = 0; block < BlocksPerFrame; block++)
-        {
-            if (!DecodeAudioBlock(ref reader, block))
-                return false;
-            
-            // FFmpeg initialises downmixed = 1 unconditionally (ac3dec.c:132), so the first block
-            // that mixes long and short transforms runs ac3_upmix_delay even when nothing was ever
-            // downmixed. That rearranges the delay buffers, and reproducing it is required for
-            // bit-exactness — without it the first such block starts from the wrong overlap.
-            if (currentBlockDifferentTransforms && delayIsDownmixed)
-            {
-                delayIsDownmixed = false;
-                UpmixDelay();
-            }
-
-            // Apply IMDCT and overlap-add for each channel
-            for (int ch = 0; ch < currentFrame.TotalChannels; ch++)
-            {
-                ApplyImdct(ch, block);
-            }
-
-        }
-        
-        // Interleave output
-        InterleaveOutput(output, ChannelCount);
-        samplesDecoded = SamplesPerFrame;
-        
-        return true;
+        DecodePacket(frameData, output, out samplesDecoded);
+        return samplesDecoded > 0;
     }
-    
+
     /// <summary>
-    /// Skips BSI (Bit Stream Information) fields.
+    /// <c>ac3_decode_frame</c>. Returns how many bytes of the packet were used, below zero for an
+    /// error; the caller comes back with the rest.
     /// </summary>
-    private bool SkipBsiFields(ref BitstreamReader reader, Ac3SyncFrame frame)
+    internal int DecodePacket(ReadOnlySpan<byte> packet, Span<float> destination, out int samplesDecoded)
     {
-        // bsid + bsmod already read in header
-        // Skip remaining BSI fields
-        
-        // cmixlev (2 bits) if center channel exists
-        if (((int)frame.AudioCodingMode & 0x01) != 0 && frame.AudioCodingMode != Ac3AudioCodingMode.Mono)
-            reader.SkipBits(2);
-        
-        // surmixlev (2 bits) if surround exists
-        if (((int)frame.AudioCodingMode & 0x04) != 0)
-            reader.SkipBits(2);
-        
-        // dsurmod (2 bits) if stereo
-        if (frame.AudioCodingMode == Ac3AudioCodingMode.Stereo)
-            reader.SkipBits(2);
-        
-        // lfeon (1 bit)
-        reader.SkipBits(1);
-        
-        // dialnorm (5 bits)
-        reader.SkipBits(5);
-        
-        // compre + compr (1 + 8 bits)
-        if (reader.ReadBit() == 1)
-            reader.SkipBits(8);
-        
-        // langcode + langcod (1 + 8 bits)
-        if (reader.ReadBit() == 1)
-            reader.SkipBits(8);
-        
-        // audprodie + mixlevel + roomtyp (1 + 5 + 2 bits)
-        if (reader.ReadBit() == 1)
-            reader.SkipBits(7);
-        
-        // Additional fields for dual mono
-        if (frame.AudioCodingMode == Ac3AudioCodingMode.DualMono)
+        samplesDecoded = 0;
+        superframeSize = 0;
+        LastError = null;
+        LastFrameWasConcealed = false;
+
+        int start = Ac3HeaderParser.FindSyncWord(packet);
+        if (start < 0)
+            return Refuse("there is no AC-3 sync word in the packet");
+        if (start > 10)
+            return start;
+
+        ReadOnlySpan<byte> data = packet[start..];
+        int size = data.Length;
+        int kept = Math.Min(size, FrameBufferSize);
+
+        // Copied so that damaged input cannot be read past its end.
+        if (size >= 2 && data[0] == 0x77 && data[1] == 0x0B)
         {
-            reader.SkipBits(5); // dialnorm2
-            if (reader.ReadBit() == 1)
-                reader.SkipBits(8); // compr2
-            if (reader.ReadBit() == 1)
-                reader.SkipBits(8); // langcod2
-            if (reader.ReadBit() == 1)
-                reader.SkipBits(7); // audprodi2e
+            for (int i = 0; i + 1 < kept; i += 2)
+            {
+                inputBuffer[i] = data[i + 1];
+                inputBuffer[i + 1] = data[i];
+            }
         }
-        
-        // copyrightb + origbs (1 + 1 bits)
-        reader.SkipBits(2);
-        
-        // timecod1e/timecod2e
-        if (reader.ReadBit() == 1)
-            reader.SkipBits(14);
-        if (reader.ReadBit() == 1)
-            reader.SkipBits(14);
-        
-        // addbsie (1 bit) + addbsil + addbsi
-        if (reader.ReadBit() == 1)
+        else
         {
-            int addbsil = (int)reader.ReadBits(6);
-            reader.SkipBits((addbsil + 1) * 8);
+            data[..kept].CopyTo(inputBuffer);
         }
-        
+
+        if (ConsistentNoiseGeneration)
+            dither.InitFromData(inputBuffer.AsSpan(0, kept));
+
+        // The C bounds the reader by the packet, which may be longer than the buffer it copied
+        // into. Everything past 32 KB is then outside the buffer, so the buffer bounds it here.
+        size = kept;
+
+        int at = 0;
+        bool gotIndependentFrame = false;
+        int skip = 0;
+        bool damaged;
+        int offset;
+
+        while (true)
+        {
+            var gb = new Ac3BitReader(inputBuffer.AsSpan(at), size);
+
+            int err = ParseFrameHeader(ref gb);
+            damaged = err != 0;
+
+            switch (err)
+            {
+                case 0:
+                    if (frameSize > size)
+                    {
+                        LastError = $"the frame is cut short: {size} of {frameSize} bytes";
+                        damaged = true;
+                    }
+                    break;
+                case Ac3HeaderParser.ErrorSync:
+                    return Refuse("the frame does not start with a sync word");
+                case Ac3HeaderParser.ErrorChannelMap:
+                    return Refuse("the frame states an impossible channel map");
+                case Ac3HeaderParser.ErrorBsid:
+                    LastError = "the frame states an unknown bit stream id";
+                    break;
+                case Ac3HeaderParser.ErrorSampleRate:
+                    LastError = "the frame states an unknown sample rate";
+                    break;
+                case Ac3HeaderParser.ErrorFrameSize:
+                    LastError = "the frame states an impossible size";
+                    break;
+                case Ac3HeaderParser.ErrorFrameType:
+                    if (substreamId != 0)
+                        return size; // Another program of the same stream; the first is decoded.
+                    LastError = "the frame states an unknown type";
+                    break;
+                default:
+                    return Refuse(LastError ?? "the frame header could not be read");
+            }
+
+            if (frameType == Ac3HeaderParser.FrameTypeDependent && !gotIndependentFrame)
+            {
+                LastError = "a dependent frame came without the frame it belongs to";
+                return Math.Min(packet.Length, frameSize);
+            }
+
+            if (!damaged || (channels != 0 && outChannels != channels))
+            {
+                outChannels = channels;
+                outputMode = channelMode | (lfeOn ? OutputLfeOn : 0);
+            }
+            else if (channels == 0)
+            {
+                return Refuse(LastError ?? "no channel mode is known yet");
+            }
+
+            ChannelMask = Layout(outputMode);
+
+            // Decode the audio blocks. outPtr[position] is where the channel for that position of
+            // the output goes; the map takes AC-3's channel order to it.
+            ReadOnlySpan<byte> map = MapFor(outputMode & ~OutputLfeOn, lfeOn);
+            offset = frameType == Ac3HeaderParser.FrameTypeDependent ? CodedChannels : 0;
+
+            for (int ch = 0; ch < CodedChannels; ch++)
+                output[ch] = outPtr[ch] = (ch + offset) * BlockSize;
+            for (int ch = 0; ch < channels && ch < outChannels; ch++)
+                outPtr[map[ch]] = OutputBuffer + (ch + offset) * SamplesPerFrame;
+
+            for (int blk = 0; blk < numBlocks; blk++)
+            {
+                if (!damaged && !DecodeAudioBlock(ref gb, blk, offset))
+                    damaged = true;
+
+                if (damaged)
+                    for (int ch = 0; ch < outChannels; ch++)
+                        pcm.AsSpan(output[ch], BlockSize).CopyTo(pcm.AsSpan(
+                            OutputBuffer + (ch + offset) * SamplesPerFrame + BlockSize * blk));
+
+                for (int ch = 0; ch < outChannels; ch++)
+                    output[ch] = outPtr[map[ch]];
+                for (int ch = 0; ch < outChannels; ch++)
+                    if (ch == 0 || map[ch] != 0)
+                        outPtr[map[ch]] += BlockSize;
+            }
+
+            // Keep the last block for concealment in the next frame.
+            for (int ch = 0; ch < outChannels; ch++)
+                pcm.AsSpan(output[ch], BlockSize).CopyTo(pcm.AsSpan((ch + offset) * BlockSize));
+
+            if (size <= frameSize)
+                break;
+
+            if (size - frameSize <= 16)
+            {
+                skip = size - frameSize;
+                break;
+            }
+
+            var next = new Ac3BitReader(inputBuffer.AsSpan(at + frameSize), size - frameSize);
+            if (Ac3HeaderParser.Parse(ref next, out Ac3HeaderInfo hdr) != 0)
+                return Refuse("what follows the frame in its packet is not an AC-3 frame");
+
+            if (hdr.FrameType != Ac3HeaderParser.FrameTypeDependent
+                || hdr.NumBlocks != numBlocks || hdr.SampleRate != sampleRate)
+                break;
+
+            at += frameSize;
+            size -= frameSize;
+            prevOutputMode = outputMode;
+            gotIndependentFrame = true;
+        }
+
+        LastFrameWasConcealed = damaged;
+        // FFmpeg has the rate from its parser before the first frame is decoded, damaged or not.
+        if (!damaged || SampleRate == 0)
+            SampleRate = sampleRate;
+
+        for (int ch = 0; ch < MaxChannels; ch++)
+            extendedChannelMap[ch] = ch;
+
+        if (frameType == Ac3HeaderParser.FrameTypeDependent && !ExtendLayout(offset))
+            return Refuse("the dependent frame states an impossible channel map");
+
+        ChannelCount = BitOperations.PopCount(ChannelMask);
+        samplesDecoded = numBlocks * BlockSize;
+        MixLevels = channelMode > ModeStereo && (outputMode & ~OutputLfeOn) > ModeStereo ? StatedMixLevels() : null;
+
+        for (int ch = 0; ch < ChannelCount; ch++)
+        {
+            ReadOnlySpan<float> from = pcm.AsSpan(
+                OutputBuffer + extendedChannelMap[ch] * SamplesPerFrame, samplesDecoded);
+            for (int i = 0, to = ch; i < from.Length; i++, to += ChannelCount)
+                destination[to] = from[i];
+        }
+
+        // The C leaves out the bytes before the sync word, and then reports as many bytes at the
+        // end of the packet as an error.
+        return Math.Min(packet.Length, start + (superframeSize != 0 ? superframeSize : frameSize) + skip);
+    }
+
+    /// <summary>
+    /// The end of <c>ac3_decode_frame</c>, and what af_aresample.c makes of it.
+    /// </summary>
+    private AudioMixLevels StatedMixLevels()
+    {
+        ReadOnlySpan<float> gain = Ac3HeaderParser.GainLevels;
+        float lfe = header.LfeMixLevel < 0 ? 0 : Ac3HeaderParser.LfeGainLevels[header.LfeMixLevel];
+
+        return header.PreferredDownmix is 1 or 3
+            ? new AudioMixLevels(gain[header.CentreMixLevelLtRt], gain[header.SurroundMixLevelLtRt], lfe,
+                header.PreferredDownmix == 1 ? SwrMatrixEncoding.Dolby : SwrMatrixEncoding.DolbyProLogicII)
+            : new AudioMixLevels(gain[header.CentreMixLevel], gain[header.SurroundMixLevel], lfe, SwrMatrixEncoding.None);
+    }
+
+    private int Refuse(string why)
+    {
+        LastError = why;
+        return -1;
+    }
+
+    private static ulong Layout(int mode) =>
+        ChannelLayouts[mode & ~OutputLfeOn] | ((mode & OutputLfeOn) != 0 ? 0x8UL : 0);
+
+    private static ReadOnlySpan<byte> MapFor(int mode, bool lfe) =>
+        DecChannelMap.Slice((mode * 2 + (lfe ? 1 : 0)) * 6, 6);
+
+    /// <summary><c>parse_frame_header</c></summary>
+    private int ParseFrameHeader(ref Ac3BitReader gb)
+    {
+        int err = Ac3HeaderParser.Parse(ref gb, out Ac3HeaderInfo hdr);
+        if (err != 0)
+            return err;
+
+        header = hdr;
+        bitAlloc.SampleRateCode = hdr.SampleRateCode;
+        bitAlloc.SampleRateShift = hdr.SampleRateShift;
+        bitstreamId = hdr.BitstreamId;
+        channelMode = hdr.ChannelMode;
+        lfeOn = hdr.LfeOn;
+        sampleRate = hdr.SampleRate;
+        channels = hdr.Channels;
+        fbwChannels = channels - (lfeOn ? 1 : 0);
+        lfeCh = fbwChannels + 1;
+        frameSize = hdr.FrameSize;
+        superframeSize += hdr.FrameSize;
+        numBlocks = hdr.NumBlocks;
+        frameType = hdr.FrameType;
+        substreamId = hdr.SubstreamId;
+
+        if (lfeOn)
+        {
+            startFreq[lfeCh] = 0;
+            endFreq[lfeCh] = 7;
+            numExpGroups[lfeCh] = 2;
+            channelInCpl[lfeCh] = false;
+        }
+
+        eac3 = bitstreamId > 10;
+        if (eac3)
+            return ParseEac3Header(ref gb, in hdr);
+
+        snrOffsetStrategy = 2;
+        blockSwitchSyntax = true;
+        ditherFlagSyntax = true;
+        bitAllocationSyntax = true;
+        fastGainSyntax = false;
+        firstCplLeak = false;
+        dbaSyntax = true;
+        skipSyntax = true;
+        Array.Clear(channelUsesAht);
+        return 0;
+    }
+
+    private bool Broken(string what)
+    {
+        LastError = what;
+        return false;
+    }
+
+    /// <summary><c>decode_audio_block</c>. False for a block that cannot be right.</summary>
+    private bool DecodeAudioBlock(ref Ac3BitReader gb, int blk, int offset)
+    {
+        byte[] stages = bitAllocStages;
+        Array.Clear(stages);
+
+        bool differentTransforms = false;
+        if (blockSwitchSyntax)
+        {
+            for (int ch = 1; ch <= fbwChannels; ch++)
+            {
+                blockSwitch[ch] = gb.Flag();
+                if (ch > 1 && blockSwitch[ch] != blockSwitch[1])
+                    differentTransforms = true;
+            }
+        }
+
+        if (ditherFlagSyntax)
+            for (int ch = 1; ch <= fbwChannels; ch++)
+                ditherFlag[ch] = gb.Flag();
+
+        // Dynamic range. In dual mono the first value is the second channel's slot.
+        for (int i = channelMode == ModeDualMono ? 1 : 0; i >= 0; i--)
+        {
+            if (gb.Flag())
+                dynamicRange[i] = DynamicRangeTable[gb.Get(8)];
+            else if (blk == 0)
+                dynamicRange[i] = 1.0f;
+        }
+
+        if (eac3 && (blk == 0 || gb.Flag()))
+        {
+            spxInUse = gb.Flag();
+            if (spxInUse && !SpxStrategy(ref gb, blk))
+                return false;
+        }
+
+        if (!eac3 || !spxInUse)
+        {
+            spxInUse = false;
+            for (int ch = 1; ch <= fbwChannels; ch++)
+            {
+                channelUsesSpx[ch] = false;
+                firstSpxCoords[ch] = true;
+            }
+        }
+
+        if (spxInUse)
+            SpxCoordinates(ref gb);
+
+        if (eac3 ? cplStrategyExists[blk] : gb.Flag())
+        {
+            if (!CouplingStrategy(ref gb, blk, stages))
+                return false;
+        }
+        else if (!eac3)
+        {
+            if (blk == 0)
+                return Broken("the first block has no coupling strategy");
+            cplInUse[blk] = cplInUse[blk - 1];
+        }
+
+        bool coupling = cplInUse[blk];
+        int first = coupling ? CouplingChannel : 1;
+
+        if (coupling && !CouplingCoordinates(ref gb, blk))
+            return false;
+
+        // Stereo rematrixing strategy and band structure.
+        if (channelMode == ModeStereo)
+        {
+            if ((eac3 && blk == 0) || gb.Flag())
+            {
+                numRematrixingBands = 4;
+                if (coupling && startFreq[CouplingChannel] <= 61)
+                    numRematrixingBands -= 1 + (startFreq[CouplingChannel] == 37 ? 1 : 0);
+                else if (spxInUse && spxSrcStartFreq <= 61)
+                    numRematrixingBands--;
+                for (int bnd = 0; bnd < numRematrixingBands; bnd++)
+                    rematrixingFlags[bnd] = gb.Flag();
+            }
+            else if (blk == 0)
+            {
+                numRematrixingBands = 0;
+            }
+        }
+
+        Span<int> strategy = expStrategy.AsSpan(blk * CodedChannels, CodedChannels);
+        for (int ch = first; ch <= channels; ch++)
+        {
+            if (!eac3)
+                strategy[ch] = gb.Get(ch == lfeCh && lfeOn ? 1 : 2);
+            if (strategy[ch] != ExpReuse)
+                stages[ch] = 3;
+        }
+
+        for (int ch = 1; ch <= fbwChannels; ch++)
+        {
+            startFreq[ch] = 0;
+            if (strategy[ch] == ExpReuse)
+                continue;
+
+            int previous = endFreq[ch];
+            if (channelInCpl[ch])
+            {
+                endFreq[ch] = startFreq[CouplingChannel];
+            }
+            else if (channelUsesSpx[ch])
+            {
+                endFreq[ch] = spxSrcStartFreq;
+            }
+            else
+            {
+                int code = gb.Get(6);
+                if (code > 60)
+                    return Broken($"bandwidth code {code} is out of range");
+                endFreq[ch] = code * 3 + 73;
+            }
+
+            int groupSize = 3 << (strategy[ch] - 1);
+            numExpGroups[ch] = (endFreq[ch] + groupSize - 4) / groupSize;
+            if (blk > 0 && endFreq[ch] != previous)
+                stages.AsSpan().Fill(3);
+        }
+
+        if (coupling && strategy[CouplingChannel] != ExpReuse)
+            numExpGroups[CouplingChannel] =
+                (endFreq[CouplingChannel] - startFreq[CouplingChannel])
+                / (3 << (strategy[CouplingChannel] - 1));
+
+        for (int ch = first; ch <= channels; ch++)
+        {
+            if (strategy[ch] == ExpReuse)
+                continue;
+
+            int absolute = gb.Get(4) << (ch == CouplingChannel ? 1 : 0);
+            dexps[ch][0] = absolute;
+            if (!DecodeExponents(ref gb, strategy[ch], numExpGroups[ch], absolute,
+                                 dexps[ch].AsSpan(startFreq[ch] + (ch != CouplingChannel ? 1 : 0))))
+                return false;
+            if (ch != CouplingChannel && !(lfeOn && ch == lfeCh))
+                gb.Skip(2); // gainrng
+        }
+
+        if (!ReadBitAllocation(ref gb, blk, coupling, first, stages) || !AllocateBits(first, stages))
+            return false;
+
+        if (skipSyntax && gb.Flag())
+            gb.Skip(8 * gb.Get(9));
+
+        DecodeTransformCoeffs(ref gb, blk);
+
+        if (channelMode == ModeStereo)
+            DoRematrixing();
+
+        for (int ch = 1; ch <= channels; ch++)
+        {
+            int program = channelMode == ModeDualMono && ch <= 2 ? 2 - ch : 0;
+            float gain = dynamicRange[program] * (1.0f / 4194304.0f);
+            int[] from = fixedCoeffs[ch];
+            float[] to = transformCoeffs[ch];
+            for (int i = 0; i < to.Length && i < from.Length; i++)
+                to[i] = from[i] * gain;
+        }
+
+        if (spxInUse)
+            ApplySpectralExtension();
+
+        if (differentTransforms && downmixed)
+        {
+            downmixed = false;
+            UpmixDelay();
+        }
+
+        DoImdct(offset);
         return true;
     }
-    
-    /// <summary>
-    /// Decodes one audio block.
-    /// </summary>
-    /// <summary>Which full-bandwidth channels are coupled, and the coupling frequency range.</summary>
-    private readonly bool[] channelInCoupling = new bool[MaxChannels];
-    private readonly bool[] rematrixingFlags = new bool[4];
-    private int rematrixingBands;
-    private bool couplingInUse;
-    private int couplingStartFreq;
-    private int couplingEndFreq;
-    private int couplingBandCount;
-    private bool phaseFlagsInUse;
-    private float dynamicRangeGain = 1f;
+
+    /// <summary>The part of <c>decode_audio_block</c> that reads the bit allocation side information.</summary>
+    private bool ReadBitAllocation(ref Ac3BitReader gb, int blk, bool coupling, int first, byte[] stages)
+    {
+        if (bitAllocationSyntax)
+        {
+            if (gb.Flag())
+            {
+                bitAlloc.SlowDecay = Ac3Tables.SlowDecayTable[gb.Get(2)] >> bitAlloc.SampleRateShift;
+                bitAlloc.FastDecay = Ac3Tables.FastDecayTable[gb.Get(2)] >> bitAlloc.SampleRateShift;
+                bitAlloc.SlowGain = Ac3Tables.SlowGainTable[gb.Get(2)];
+                bitAlloc.DbPerBit = Ac3Tables.DbPerBitTable[gb.Get(2)];
+                bitAlloc.Floor = Ac3Tables.FloorTable[gb.Get(3)];
+                for (int ch = first; ch <= channels; ch++)
+                    AtLeast(stages, ch, 2);
+            }
+            else if (blk == 0)
+            {
+                return Broken("the first block has no bit allocation information");
+            }
+        }
+
+        // Signal to noise ratio offsets and, in AC-3, fast gains.
+        if (!eac3 || blk == 0)
+        {
+            if (snrOffsetStrategy != 0 && gb.Flag())
+            {
+                int snr = 0;
+                int coarse = (gb.Get(6) - 15) << 4;
+                for (int ch = first; ch <= channels; ch++)
+                {
+                    if (ch == first || snrOffsetStrategy == 2)
+                        snr = (coarse + gb.Get(4)) << 2;
+                    if (blk != 0 && snrOffset[ch] != snr)
+                        AtLeast(stages, ch, 1);
+                    snrOffset[ch] = snr;
+
+                    if (!eac3)
+                        ReadFastGain(ref gb, blk, ch, stages);
+                }
+            }
+            else if (!eac3 && blk == 0)
+            {
+                return Broken("the first block has no signal to noise ratio offsets");
+            }
+        }
+
+        if (fastGainSyntax && gb.Flag())
+        {
+            for (int ch = first; ch <= channels; ch++)
+                ReadFastGain(ref gb, blk, ch, stages);
+        }
+        else if (eac3 && blk == 0)
+        {
+            for (int ch = first; ch <= channels; ch++)
+                fastGain[ch] = Ac3Tables.FastGainTable[4];
+        }
+
+        if (frameType == Ac3HeaderParser.FrameTypeIndependent && gb.Flag())
+            gb.Skip(10); // converter signal to noise ratio offset
+
+        if (coupling)
+        {
+            if (firstCplLeak || gb.Flag())
+            {
+                int fast = gb.Get(3);
+                int slow = gb.Get(3);
+                if (blk != 0 && (fast != bitAlloc.CouplingFastLeak || slow != bitAlloc.CouplingSlowLeak))
+                    AtLeast(stages, CouplingChannel, 2);
+                bitAlloc.CouplingFastLeak = fast;
+                bitAlloc.CouplingSlowLeak = slow;
+            }
+            else if (!eac3 && blk == 0)
+            {
+                return Broken("the first block has no coupling leak information");
+            }
+
+            firstCplLeak = false;
+        }
+
+        if (dbaSyntax && gb.Flag())
+        {
+            for (int ch = first; ch <= fbwChannels; ch++)
+            {
+                dbaMode[ch] = gb.Get(2);
+                if (dbaMode[ch] == DbaReserved)
+                    return Broken("the delta bit allocation strategy is the reserved one");
+                AtLeast(stages, ch, 2);
+            }
+
+            for (int ch = first; ch <= fbwChannels; ch++)
+            {
+                if (dbaMode[ch] != DbaNew)
+                    continue;
+
+                dbaSegments[ch] = gb.Get(3) + 1;
+                for (int seg = 0; seg < dbaSegments[ch]; seg++)
+                {
+                    dbaOffsets[ch][seg] = (byte)gb.Get(5);
+                    dbaLengths[ch][seg] = (byte)gb.Get(4);
+                    dbaValues[ch][seg] = (byte)gb.Get(3);
+                }
+            }
+        }
+        else if (blk == 0)
+        {
+            for (int ch = 0; ch <= channels; ch++)
+                dbaMode[ch] = DbaNone;
+        }
+
+        return true;
+    }
+
+    private void ReadFastGain(ref Ac3BitReader gb, int blk, int ch, byte[] stages)
+    {
+        int previous = fastGain[ch];
+        fastGain[ch] = Ac3Tables.FastGainTable[gb.Get(3)];
+        if (blk != 0 && previous != fastGain[ch])
+            AtLeast(stages, ch, 2);
+    }
+
+    private static void AtLeast(byte[] stages, int ch, byte stage)
+    {
+        if (stages[ch] < stage)
+            stages[ch] = stage;
+    }
+
+    /// <summary>The part of <c>decode_audio_block</c> that turns exponents into bit counts.</summary>
+    private bool AllocateBits(int first, byte[] stages)
+    {
+        for (int ch = first; ch <= channels; ch++)
+        {
+            int start = startFreq[ch], end = endFreq[ch];
+
+            if (stages[ch] > 2)
+                Ac3BitAllocator.CalculatePsd(dexps[ch], start, end, psd[ch], bandPsd[ch]);
+
+            if (stages[ch] > 1 && !Ac3BitAllocator.CalculateMask(
+                    in bitAlloc, bandPsd[ch], start, end, fastGain[ch], lfeOn && ch == lfeCh,
+                    dbaMode[ch], dbaSegments[ch], dbaOffsets[ch], dbaLengths[ch], dbaValues[ch],
+                    mask[ch], excite))
+                return Broken("the bit allocation is impossible");
+
+            if (stages[ch] > 0)
+                Ac3BitAllocator.CalculateBap(
+                    mask[ch], psd[ch], start, end, snrOffset[ch], bitAlloc.Floor,
+                    channelUsesAht[ch] ? Eac3Tables.HebapTable : Ac3Tables.BapTable, bap[ch]);
+        }
+
+        return true;
+    }
+
+    /// <summary><c>decode_exponents</c>, A/52 7.1.3.</summary>
+    private bool DecodeExponents(ref Ac3BitReader gb, int strategy, int groups, int absolute, Span<int> to)
+    {
+        int[] grouped = groupedExponents;
+        int count = 0;
+        for (int grp = 0; grp < groups; grp++)
+        {
+            int acc = gb.Get(7);
+            if (acc >= 125)
+                return Broken($"exponent group {acc} is out of range");
+            grouped[count++] = acc / 25;
+            grouped[count++] = acc % 25 / 5;
+            grouped[count++] = acc % 25 % 5;
+        }
+
+        int repeat = strategy + (strategy == 3 ? 1 : 0);
+        int exponent = absolute;
+        for (int i = 0, j = 0; i < count; i++)
+        {
+            exponent += grouped[i] - 2;
+            if ((uint)exponent > 24)
+                return Broken($"exponent {exponent} is out of range");
+            for (int k = 0; k < repeat; k++)
+                to[j++] = exponent;
+        }
+
+        return true;
+    }
+
+    /// <summary><c>coupling_strategy</c></summary>
+    private bool CouplingStrategy(ref Ac3BitReader gb, int blk, byte[] stages)
+    {
+        stages.AsSpan().Fill(3);
+        if (!eac3)
+            cplInUse[blk] = gb.Flag();
+
+        if (!cplInUse[blk])
+        {
+            for (int ch = 1; ch <= fbwChannels; ch++)
+            {
+                channelInCpl[ch] = false;
+                firstCplCoords[ch] = true;
+            }
+
+            firstCplLeak = eac3;
+            phaseFlagsInUse = false;
+            return true;
+        }
+
+        if (channelMode < ModeStereo)
+            return Broken("coupling is used with a single channel");
+
+        if (eac3 && gb.Flag())
+            return Broken("the frame uses enhanced coupling, which is not supported");
+
+        if (eac3 && channelMode == ModeStereo)
+        {
+            channelInCpl[1] = true;
+            channelInCpl[2] = true;
+        }
+        else
+        {
+            for (int ch = 1; ch <= fbwChannels; ch++)
+                channelInCpl[ch] = gb.Flag();
+        }
+
+        if (channelMode == ModeStereo)
+            phaseFlagsInUse = gb.Flag();
+
+        int start = gb.Get(4);
+        int end = spxInUse ? (spxSrcStartFreq - 37) / 12 : gb.Get(4) + 3;
+        if (start >= end)
+            return Broken($"the coupling range {start} to {end} is impossible");
+
+        startFreq[CouplingChannel] = start * 12 + 37;
+        endFreq[CouplingChannel] = end * 12 + 37;
+
+        numCplBands = DecodeBandStructure(
+            ref gb, blk, start, end, Eac3Tables.DefaultCplBandStruct, cplBandSizes, cplBandStruct);
+        return true;
+    }
 
     /// <summary>
-    /// Dither generator. FFmpeg seeds this once (av_lfg_init(&s->dith_state, 0)) and lets it run
-    /// for the whole stream, so it must not be reset per frame.
+    /// <c>decode_band_structure</c>, without the enhanced coupling its callers refuse. Returns
+    /// the number of bands.
     /// </summary>
-    private readonly Ac3Lfg dither = new(0);
+    private int DecodeBandStructure(
+        ref Ac3BitReader gb, int blk, int startSubband, int endSubband,
+        ReadOnlySpan<byte> defaults, Span<byte> bandSizes, Span<byte> structure)
+    {
+        int subbands = endSubband - startSubband;
 
-    /// <summary>Per-channel dither flags for the current block.</summary>
-    private readonly bool[] ditherEnabled = new bool[MaxChannels + 1];
+        if (blk == 0)
+            defaults.CopyTo(structure);
 
-    /// <summary>Per-channel blksw bits for the block being decoded; bit <c>ch</c> set = short transform.</summary>
-    private int currentBlockSwitch;
+        structure = structure[(startSubband + 1)..];
 
-    /// <summary>True when this block's channels do not all use the same transform length.</summary>
-    private bool currentBlockDifferentTransforms;
+        if (!eac3 || gb.Flag())
+            for (int i = 0; i < subbands - 1; i++)
+                structure[i] = (byte)gb.Get(1);
 
-    /// <summary>Mirrors FFmpeg's <c>downmixed</c>, which starts set even when no downmix happens.</summary>
-    private bool delayIsDownmixed = true;
+        int bands = subbands;
+        int band = 0;
+        bandSizes[0] = 12;
+        for (int i = 1; i < subbands; i++)
+        {
+            if (structure[i - 1] != 0)
+            {
+                bands--;
+                bandSizes[band] += 12;
+            }
+            else
+            {
+                bandSizes[++band] = 12;
+            }
+        }
 
+        return bands;
+    }
+
+    /// <summary><c>coupling_coordinates</c></summary>
+    private bool CouplingCoordinates(ref Ac3BitReader gb, int blk)
+    {
+        bool exist = false;
+
+        for (int ch = 1; ch <= fbwChannels; ch++)
+        {
+            if (!channelInCpl[ch])
+            {
+                firstCplCoords[ch] = true;
+            }
+            else if ((eac3 && firstCplCoords[ch]) || gb.Flag())
+            {
+                firstCplCoords[ch] = false;
+                exist = true;
+                int master = 3 * gb.Get(2);
+                for (int bnd = 0; bnd < numCplBands; bnd++)
+                {
+                    int exponent = gb.Get(4);
+                    int mantissa = gb.Get(4);
+                    int coordinate = exponent == 15 ? mantissa << 22 : (mantissa + 16) << 21;
+                    cplCoords[ch][bnd] = coordinate >> (exponent + master);
+                }
+            }
+            else if (blk == 0)
+            {
+                return Broken("the first block has no coupling coordinates");
+            }
+        }
+
+        if (channelMode == ModeStereo && exist)
+            for (int bnd = 0; bnd < numCplBands; bnd++)
+                phaseFlags[bnd] = phaseFlagsInUse && gb.Flag();
+
+        return true;
+    }
+
+    /// <summary><c>calc_transform_coeffs_cpl</c>, A/52 7.4.3.</summary>
+    private void CalcTransformCoeffsCpl()
+    {
+        int[] shared = fixedCoeffs[CouplingChannel];
+        int bin = startFreq[CouplingChannel];
+
+        for (int band = 0; band < numCplBands; band++)
+        {
+            int bandStart = bin;
+            int bandEnd = bin + cplBandSizes[band];
+            for (int ch = 1; ch <= fbwChannels; ch++)
+            {
+                if (!channelInCpl[ch])
+                    continue;
+
+                int[] to = fixedCoeffs[ch];
+                int coordinate = cplCoords[ch][band] << 5;
+                for (bin = bandStart; bin < bandEnd; bin++)
+                    to[bin] = (int)((long)(shared[bin] * 16) * coordinate >> 32);
+
+                if (ch == 2 && phaseFlags[band])
+                    for (bin = bandStart; bin < bandEnd; bin++)
+                        to[bin] = -to[bin];
+            }
+
+            bin = bandEnd;
+        }
+    }
+
+    /// <summary><c>ac3_decode_transform_coeffs_ch</c>, A/52 7.3.</summary>
+    private void DecodeMantissas(ref Ac3BitReader gb, int ch)
+    {
+        int end = endFreq[ch];
+        int[] baps = bap[ch];
+        int[] exponents = dexps[ch];
+        int[] coeffs = fixedCoeffs[ch];
+        bool dithered = ch == CouplingChannel || ditherFlag[ch];
+
+        for (int freq = startFreq[ch]; freq < end; freq++)
+        {
+            int mantissa;
+            int code = baps[freq];
+            switch (code)
+            {
+                case 0:
+                    mantissa = dithered ? dither.NextDitherMantissa() : 0;
+                    break;
+                case 1:
+                    if (b1 != 0)
+                    {
+                        mantissa = --b1 == 0 ? b1Mant0 : b1Mant1;
+                    }
+                    else
+                    {
+                        int at = gb.Get(5) * 3;
+                        mantissa = Bap1Mantissas[at];
+                        b1Mant1 = Bap1Mantissas[at + 1];
+                        b1Mant0 = Bap1Mantissas[at + 2];
+                        b1 = 2;
+                    }
+                    break;
+                case 2:
+                    if (b2 != 0)
+                    {
+                        mantissa = --b2 == 0 ? b2Mant0 : b2Mant1;
+                    }
+                    else
+                    {
+                        int at = gb.Get(7) * 3;
+                        mantissa = Bap2Mantissas[at];
+                        b2Mant1 = Bap2Mantissas[at + 1];
+                        b2Mant0 = Bap2Mantissas[at + 2];
+                        b2 = 2;
+                    }
+                    break;
+                case 3:
+                    mantissa = Bap3Mantissas[gb.Get(3)];
+                    break;
+                case 4:
+                    if (b4 != 0)
+                    {
+                        b4 = 0;
+                        mantissa = b4Mant;
+                    }
+                    else
+                    {
+                        int at = gb.Get(7) * 2;
+                        mantissa = Bap4Mantissas[at];
+                        b4Mant = Bap4Mantissas[at + 1];
+                        b4 = 1;
+                    }
+                    break;
+                case 5:
+                    mantissa = Bap5Mantissas[gb.Get(4)];
+                    break;
+                default:
+                    int bits = QuantizationTab[Math.Min(code, 15)];
+                    mantissa = gb.GetSigned(bits) << (24 - bits);
+                    break;
+            }
+
+            coeffs[freq] = mantissa >> exponents[freq];
+        }
+    }
+
+    /// <summary><c>decode_transform_coeffs_ch</c></summary>
+    private void DecodeTransformCoeffsCh(ref Ac3BitReader gb, int blk, int ch)
+    {
+        if (!channelUsesAht[ch])
+        {
+            DecodeMantissas(ref gb, ch);
+            return;
+        }
+
+        // The mantissas of every block are in the first one.
+        if (blk == 0)
+            DecodeTransformCoeffsAht(ref gb, ch);
+        for (int bin = startFreq[ch]; bin < endFreq[ch]; bin++)
+            fixedCoeffs[ch][bin] = preMantissa[ch][bin * MaxBlocks + blk] >> dexps[ch][bin];
+    }
+
+    /// <summary><c>decode_transform_coeffs</c></summary>
+    private void DecodeTransformCoeffs(ref Ac3BitReader gb, int blk)
+    {
+        bool gotCoupling = false;
+        b1 = b2 = b4 = 0;
+
+        for (int ch = 1; ch <= channels; ch++)
+        {
+            DecodeTransformCoeffsCh(ref gb, blk, ch);
+
+            // The coupling channel comes right after the first coupled one.
+            int end = endFreq[ch];
+            if (channelInCpl[ch])
+            {
+                if (!gotCoupling)
+                {
+                    DecodeTransformCoeffsCh(ref gb, blk, CouplingChannel);
+                    CalcTransformCoeffsCpl();
+                    gotCoupling = true;
+                }
+
+                end = endFreq[CouplingChannel];
+            }
+
+            fixedCoeffs[ch].AsSpan(end).Clear();
+        }
+
+        RemoveDithering();
+    }
 
     /// <summary>
-    /// A/52 7.7.1 dynamic range codes to linear gain, matching FFmpeg's dynamic_range_tab:
-    /// 2^((i&gt;&gt;5) - ((i&gt;&gt;7)&lt;&lt;3) - 5) * ((i &amp; 0x1F) | 0x20).
+    /// <c>remove_dithering</c>: the noise in the coupling channel is not for a coupled channel
+    /// that asked for none. A/52 7.3.4.
     /// </summary>
-    private static readonly float[] DynamicRangeTable = BuildDynamicRangeTable();
+    private void RemoveDithering()
+    {
+        for (int ch = 1; ch <= fbwChannels; ch++)
+        {
+            if (ditherFlag[ch] || !channelInCpl[ch])
+                continue;
+            for (int i = startFreq[CouplingChannel]; i < endFreq[CouplingChannel]; i++)
+                if (bap[CouplingChannel][i] == 0)
+                    fixedCoeffs[ch][i] = 0;
+        }
+    }
+
+    /// <summary><c>do_rematrixing</c>, A/52 7.5.4.</summary>
+    private void DoRematrixing()
+    {
+        int end = Math.Min(endFreq[1], endFreq[2]);
+        int[] left = fixedCoeffs[1], right = fixedCoeffs[2];
+
+        for (int bnd = 0; bnd < numRematrixingBands; bnd++)
+        {
+            if (!rematrixingFlags[bnd])
+                continue;
+            int bandEnd = Math.Min(end, RematrixBands[bnd + 1]);
+            for (int i = RematrixBands[bnd]; i < bandEnd; i++)
+            {
+                int was = left[i];
+                left[i] += right[i];
+                right[i] = was - right[i];
+            }
+        }
+    }
+
+    /// <summary><c>do_imdct</c>, A/52 7.9.4.</summary>
+    private void DoImdct(int offset)
+    {
+        for (int ch = 1; ch <= channels; ch++)
+        {
+            float[] coeffs = transformCoeffs[ch];
+            float[] tail = delay[ch - 1 + offset];
+            Span<float> to = pcm.AsSpan(outPtr[ch - 1], BlockSize);
+
+            if (blockSwitch[ch])
+            {
+                Span<float> half = tmpOutput.AsSpan(128, 128);
+                for (int i = 0; i < 128; i++)
+                    half[i] = coeffs[2 * i];
+                tx128.Transform(tmpOutput.AsSpan(0, 128), half);
+                VorbisMdct.VectorFmulWindow(to, tail, tmpOutput, Window, 128);
+
+                for (int i = 0; i < 128; i++)
+                    half[i] = coeffs[2 * i + 1];
+                tx128.Transform(tail.AsSpan(0, 128), half);
+            }
+            else
+            {
+                tx256.Transform(tmpOutput, coeffs);
+                VorbisMdct.VectorFmulWindow(to, tail, tmpOutput, Window, 128);
+                tmpOutput.AsSpan(128, 128).CopyTo(tail);
+            }
+        }
+    }
+
+    /// <summary><c>ac3_upmix_delay</c></summary>
+    private void UpmixDelay()
+    {
+        switch (channelMode)
+        {
+            case ModeDualMono:
+            case ModeStereo:
+                delay[0].AsSpan().CopyTo(delay[1]);
+                break;
+            case Mode2F2R:
+                Array.Clear(delay[3]);
+                Array.Clear(delay[2]);
+                break;
+            case Mode2F1R:
+                Array.Clear(delay[2]);
+                break;
+            case Mode3F2R:
+                Array.Clear(delay[4]);
+                goto case Mode3F1R;
+            case Mode3F1R:
+                Array.Clear(delay[3]);
+                goto case Mode3F;
+            case Mode3F:
+                delay[1].AsSpan().CopyTo(delay[2]);
+                Array.Clear(delay[1]);
+                break;
+        }
+    }
 
     private static float[] BuildDynamicRangeTable()
     {
@@ -269,1071 +1265,58 @@ public sealed class Ac3Decoder
         for (int i = 0; i < 256; i++)
         {
             int v = (i >> 5) - ((i >> 7) << 3) - 5;
-            table[i] = MathF.Pow(2f, v) * ((i & 0x1F) | 0x20);
+            table[i] = MathF.ScaleB(1.0f, v) * ((i & 0x1F) | 0x20);
         }
+
         return table;
     }
 
-    /// <summary>Per-channel, per-band coupling coordinates and their band sizes.</summary>
-    private readonly int[,] couplingCoords = new int[MaxChannels, 32];
-    private readonly int[] couplingBandSizes = new int[32];
-    private readonly bool[] couplingPhaseFlags = new bool[32];
-    private int couplingFastLeak;
-    private int couplingSlowLeak;
-
     /// <summary>
-    /// Parses the AC-3 coupling strategy (FFmpeg <c>coupling_strategy</c>).
+    /// <c>ff_ac3_bap1/2/4_mantissas</c>: the group's values, most significant first. Codes past
+    /// the last whole group still index the C's tables, so they are worked out the same way.
     /// </summary>
-    private bool ParseCouplingStrategy(ref BitstreamReader reader, int fullBandChannels)
+    private static int[] BuildGrouped(int codes, int levels, int values)
     {
-        // Coupling is not permitted in mono or dual-mono.
-        if (currentFrame.AudioCodingMode < Ac3AudioCodingMode.Stereo)
-            return false;
-
-        for (int ch = 0; ch < fullBandChannels; ch++)
-            channelInCoupling[ch] = reader.ReadBit() == 1;
-
-        if (currentFrame.AudioCodingMode == Ac3AudioCodingMode.Stereo)
-            phaseFlagsInUse = reader.ReadBit() == 1;
-
-        int startSubband = (int)reader.ReadBits(4);
-        int endSubband = (int)reader.ReadBits(4) + 3;
-        if (startSubband >= endSubband)
-            return false;
-
-        couplingStartFreq = startSubband * 12 + 37;
-        couplingEndFreq = endSubband * 12 + 37;
-
-        // Band structure: for plain AC-3 the flags are always present, one per subband gap.
-        int subbandCount = endSubband - startSubband;
-        Span<bool> joined = stackalloc bool[32];
-        int bandCount = subbandCount;
-        for (int i = 0; i < subbandCount - 1; i++)
+        var table = new int[codes * values];
+        for (int i = 0; i < codes; i++)
         {
-            joined[i] = reader.ReadBit() == 1;
-            if (joined[i])
-                bandCount--;
-        }
-        couplingBandCount = bandCount;
-
-        // Band sizes: each subband spans 12 bins; a set flag merges it into the previous band.
-        Array.Clear(couplingBandSizes, 0, couplingBandSizes.Length);
-        int band = 0;
-        couplingBandSizes[0] = 12;
-        for (int sub = 1; sub < subbandCount; sub++)
-        {
-            if (joined[sub - 1]) couplingBandSizes[band] += 12;
-            else couplingBandSizes[++band] = 12;
-        }
-        return true;
-    }
-
-    /// <summary>
-    /// Parses the per-channel coupling coordinates (FFmpeg <c>coupling_coordinates</c>).
-    /// Values are consumed for bitstream alignment; coupling reconstruction is not applied yet.
-    /// </summary>
-    private bool ParseCouplingCoordinates(ref BitstreamReader reader, int fullBandChannels, int blockNumber)
-    {
-        bool coordsExist = false;
-        for (int ch = 0; ch < fullBandChannels; ch++)
-        {
-            if (!channelInCoupling[ch])
-                continue;
-
-            if (reader.ReadBit() == 1) // cplcoe
+            if (values == 3)
             {
-                coordsExist = true;
-                int master = 3 * (int)reader.ReadBits(2); // mstrcplco
-                for (int bnd = 0; bnd < couplingBandCount; bnd++)
-                {
-                    int exp = (int)reader.ReadBits(4);  // cplcoexp
-                    int mant = (int)reader.ReadBits(4); // cplcomant
-                    // A/52 7.4.3: a 15 exponent means no implicit leading one. Kept in FFmpeg's
-                    // integer form — the shift truncates, and computing the equivalent in float
-                    // keeps bits FFmpeg has already discarded.
-                    int coord = exp == 15 ? mant << 22 : (mant + 16) << 21;
-                    couplingCoords[ch, bnd] = coord >> (exp + master);
-                }
-            }
-            else if (blockNumber == 0)
-            {
-                return false; // coordinates are mandatory in block 0
-            }
-        }
-
-        if (currentFrame.AudioCodingMode == Ac3AudioCodingMode.Stereo && coordsExist && phaseFlagsInUse)
-        {
-            for (int bnd = 0; bnd < couplingBandCount; bnd++)
-                couplingPhaseFlags[bnd] = reader.ReadBit() == 1;
-        }
-
-        return true;
-    }
-
-    /// <summary>
-    /// Why the most recent <see cref="DecodeFrame"/> returned false, or null if it succeeded.
-    /// A silent false return is impossible to diagnose from a test log.
-    /// </summary>
-    public string? LastError { get; private set; }
-
-    /// <summary>
-    /// Reseed the dither generator from each frame's own bytes instead of letting it run across
-    /// the stream, matching FFmpeg's <c>-cons_noisegen</c>. Off by default, as in FFmpeg.
-    /// </summary>
-    public bool ConsistentNoiseGeneration { get; set; }
-
-
-
-
-    /// <summary>Diagnostic bit-position trace; set to a list to capture, null to disable.</summary>
-    public System.Collections.Generic.List<(string Name, int Bit)>? Trace;
-
-    private void Mark(string name, int bit) => Trace?.Add((name, bit));
-
-    private bool DecodeAudioBlock(ref BitstreamReader reader, int blockNumber)
-    {
-        int fullBandChannels = currentFrame.FullBandwidthChannels;
-        
-        // Block switch flags (1 bit per channel)
-        int blockSwitchFlags = 0;
-        for (int ch = 0; ch < fullBandChannels; ch++)
-        {
-            if (reader.ReadBit() == 1)
-                blockSwitchFlags |= 1 << ch;
-        }
-        // Reconstruction needs these: a switched channel uses two half-length transforms for
-        // this block instead of one long one. They used to be parsed and thrown away.
-        currentBlockSwitch = blockSwitchFlags;
-        currentBlockDifferentTransforms = fullBandChannels > 1 && blockSwitchFlags != 0 &&
-                                          blockSwitchFlags != (1 << fullBandChannels) - 1;
-        
-        // Dither flags (1 bit per channel)
-        int ditherFlags = 0;
-        for (int ch = 0; ch < fullBandChannels; ch++)
-        {
-            bool on = reader.ReadBit() == 1;
-            ditherEnabled[ch] = on;
-            if (on) ditherFlags |= 1 << ch;
-        }
-        // FFmpeg: dither = (ch == CPL_CH) || dither_flag[ch] — the coupling channel always dithers.
-        ditherEnabled[CouplingChannel] = true;
-        if (currentFrame.LfeOn) ditherEnabled[fullBandChannels] = false;
-        
-        Mark($"b{blockNumber} after dith blksw={blockSwitchFlags} dith={ditherFlags}", reader.BitPosition);
-        // Dynamic range control. The gain byte was previously read and thrown away; FFmpeg
-        // applies it to every coefficient (ac3dec.c: gain = s->dynamic_range[audio_channel]),
-        // and it changes per block, which showed up as a few percent of level drift per frame.
-        if (reader.ReadBit() == 1)
-            dynamicRangeGain = DynamicRangeTable[(int)reader.ReadBits(8)];
-        else if (blockNumber == 0)
-            dynamicRangeGain = 1f;
-        
-        // Coupling strategy. Spec 5.4.2.4 / FFmpeg coupling_strategy(). The previous
-        // SkipCouplingParams read the wrong fields in the wrong order, so any stream using
-        // coupling — which is most real AC-3 at moderate bitrates — desynchronised here.
-        Mark($"b{blockNumber} after dynrng", reader.BitPosition);
-        // cplstre is present in EVERY block; block 0 merely requires it to be 1. Treating it as
-        // absent in block 0 consumed one bit too few and shifted the rest of the block.
-        if (reader.ReadBit() == 1) // cplstre
-        {
-            couplingInUse = reader.ReadBit() == 1;
-            if (couplingInUse)
-            {
-                if (!ParseCouplingStrategy(ref reader, fullBandChannels))
-                { LastError = $"blk{blockNumber}: coupling strategy"; return false; }
-            }
-            if (!couplingInUse)
-            {
-                Array.Clear(channelInCoupling, 0, channelInCoupling.Length);
-                phaseFlagsInUse = false;
-            }
-        }
-        else if (blockNumber == 0)
-        { LastError = "blk0: no coupling strategy"; return false; }
-
-        Mark($"b{blockNumber} after cplstrat cplinu={(couplingInUse?1:0)}", reader.BitPosition);
-        // Coupling coordinates
-        if (couplingInUse && !ParseCouplingCoordinates(ref reader, fullBandChannels, blockNumber))
-        { LastError = $"blk{blockNumber}: coupling coords"; return false; }
-
-        Mark($"b{blockNumber} after cplcoords", reader.BitPosition);
-        // Rematrixing (stereo only)
-        if (currentFrame.AudioCodingMode == Ac3AudioCodingMode.Stereo)
-        {
-            if (reader.ReadBit() == 1) // rematstr — present in every block
-            {
-                // FFmpeg ac3dec.c: 4 bands, reduced when coupling starts low enough.
-                rematrixingBands = 4;
-                if (couplingInUse && couplingStartFreq <= 61)
-                    rematrixingBands -= 1 + (couplingStartFreq == 37 ? 1 : 0);
-                for (int b = 0; b < rematrixingBands; b++)
-                    rematrixingFlags[b] = reader.ReadBit() == 1;
-            }
-        }
-        
-        Mark($"b{blockNumber} after remat", reader.BitPosition);
-        // Exponent strategy
-        var expStrategies = new Ac3ExponentStrategy[MaxChannels + 1];
-        if (couplingInUse)
-            expStrategies[CouplingChannel] = (Ac3ExponentStrategy)reader.ReadBits(2); // cplexpstr
-        for (int ch = 0; ch < fullBandChannels; ch++)
-        {
-            expStrategies[ch] = (Ac3ExponentStrategy)reader.ReadBits(2);
-        }
-
-        if (currentFrame.LfeOn)
-        {
-            expStrategies[fullBandChannels] = (Ac3ExponentStrategy)reader.ReadBits(1);
-        }
-
-        Mark($"b{blockNumber} after expstr", reader.BitPosition);
-        // Channel bandwidth (chbwcod). Spec 5.4.2.9 / FFmpeg ac3dec.c: present for every
-        // full-bandwidth channel whose exponent strategy is not reuse and which is not coupled.
-        // This field was never read, which desynchronised the bitstream immediately — and the
-        // resulting end frequency was hardcoded to the 253 maximum, so far too many exponent
-        // groups were consumed and the reader ran off the end of the frame on block 0.
-        for (int ch = 0; ch < fullBandChannels; ch++)
-        {
-            if (expStrategies[ch] == Ac3ExponentStrategy.Reuse)
-                continue;
-
-            if (couplingInUse && channelInCoupling[ch])
-            {
-                bitAllocation.EndFreq[ch] = couplingStartFreq;
+                int square = levels * levels;
+                table[i * 3] = Ac3Dequantizer.SymmetricDequant(i / square, levels);
+                table[i * 3 + 1] = Ac3Dequantizer.SymmetricDequant(i % square / levels, levels);
+                table[i * 3 + 2] = Ac3Dequantizer.SymmetricDequant(i % square % levels, levels);
             }
             else
             {
-                int bandwidthCode = (int)reader.ReadBits(6);
-                if (bandwidthCode > 60)
-                { LastError = $"blk{blockNumber}: bwcod={bandwidthCode} ch={ch}"; return false; }
-                bitAllocation.EndFreq[ch] = bandwidthCode * 3 + 73;
+                table[i * 2] = Ac3Dequantizer.SymmetricDequant(i / levels, levels);
+                table[i * 2 + 1] = Ac3Dequantizer.SymmetricDequant(i % levels, levels);
             }
         }
 
-        Mark($"b{blockNumber} after chbwcod", reader.BitPosition);
-
-        if (currentFrame.LfeOn)
-            bitAllocation.EndFreq[fullBandChannels] = 7;
-
-        if (couplingInUse)
-            bitAllocation.EndFreq[CouplingChannel] = couplingEndFreq;
-
-        // Decode exponents. The coupling channel goes first and spans
-        // [couplingStartFreq, couplingEndFreq); it carries no gainrng field.
-        if (couplingInUse && expStrategies[CouplingChannel] != Ac3ExponentStrategy.Reuse)
-        {
-            DecodeCouplingExponents(ref reader, expStrategies[CouplingChannel]);
-        }
-
-        for (int ch = 0; ch < currentFrame.TotalChannels; ch++)
-        {
-            if (expStrategies[ch] != Ac3ExponentStrategy.Reuse)
-            {
-                DecodeExponents(ref reader, ch, expStrategies[ch], ch < fullBandChannels);
-
-                // gainrng — 2 bits per full-bandwidth channel, immediately after its exponents.
-                // Also previously unread, compounding the desync.
-                if (ch < fullBandChannels)
-                    reader.SkipBits(2);
-            }
-        }
-        
-        Mark($"b{blockNumber} after exponents", reader.BitPosition);
-        // Bit allocation parameters
-        if (reader.ReadBit() == 1) // baie — present in every block
-        {
-            bitAllocation.SlowDecayCode = (int)reader.ReadBits(2);
-            bitAllocation.FastDecayCode = (int)reader.ReadBits(2);
-            bitAllocation.SlowGainCode = (int)reader.ReadBits(2);
-            bitAllocation.DbPerBitCode = (int)reader.ReadBits(2);
-            bitAllocation.FloorCode = (int)reader.ReadBits(3);
-        }
-        
-        Mark($"b{blockNumber} after baie", reader.BitPosition);
-        // SNR offset. FFmpeg ac3dec.c: csnr = (get_bits(6) - 15) << 4, then per channel
-        // snr = (csnr + get_bits(4)) << 2. The offset is per-channel — writing it to one shared
-        // field left every channel using the last channel's value.
-        if (reader.ReadBit() == 1) // snroffste — present in every block
-        {
-            bitAllocation.CoarseSnrOffset = (int)reader.ReadBits(6);
-            int coarse = (bitAllocation.CoarseSnrOffset - 15) << 4;
-
-            if (couplingInUse)
-            {
-                bitAllocation.SnrOffsets[CouplingChannel] = (coarse + (int)reader.ReadBits(4)) << 2;
-                bitAllocation.FastGains[CouplingChannel] = (int)reader.ReadBits(3);
-            }
-
-            for (int ch = 0; ch < currentFrame.TotalChannels; ch++)
-            {
-                int fine = (int)reader.ReadBits(4);
-                bitAllocation.SnrOffsets[ch] = (coarse + fine) << 2;
-                bitAllocation.FastGains[ch] = (int)reader.ReadBits(3);
-            }
-        }
-        
-        Mark($"b{blockNumber} after snroffst", reader.BitPosition);
-        // Coupling leak information. FFmpeg gates the unconditional read on first_cpl_leak,
-        // which it sets to s->eac3 — so for plain AC-3 the cplleake flag is always present.
-        if (couplingInUse && reader.ReadBit() == 1) // cplleake
-        {
-            couplingFastLeak = (int)reader.ReadBits(3);
-            couplingSlowLeak = (int)reader.ReadBits(3);
-        }
-
-        Mark($"b{blockNumber} after cplleak", reader.BitPosition);
-        // Calculate bit allocation
-        CalculateBitAllocation();
-        
-        // Skip delta bit allocation if present
-        if (reader.ReadBit() == 1) // deltbaie
-        {
-            // Two passes, matching FFmpeg: every channel's mode first, then every channel's
-            // segments. Reading each channel's segments immediately after its own mode
-            // interleaved the fields and desynchronised the rest of the block.
-            Span<int> dbaMode = stackalloc int[MaxChannels + 1];
-            if (couplingInUse)
-                dbaMode[CouplingChannel] = (int)reader.ReadBits(2);
-            for (int ch = 0; ch < fullBandChannels; ch++)
-                dbaMode[ch] = (int)reader.ReadBits(2);
-
-            if (couplingInUse && dbaMode[CouplingChannel] == 1)
-            {
-                int cplSegments = (int)reader.ReadBits(3) + 1;
-                for (int seg = 0; seg < cplSegments; seg++)
-                    reader.SkipBits(5 + 4 + 3);
-            }
-
-            for (int ch = 0; ch < fullBandChannels; ch++)
-            {
-                if (dbaMode[ch] != 1) // only DBA_NEW carries segments
-                    continue;
-                int segments = (int)reader.ReadBits(3) + 1;
-                for (int seg = 0; seg < segments; seg++)
-                    reader.SkipBits(5 + 4 + 3); // deltoffst + deltlen + deltba
-            }
-        }
-        
-        Mark($"b{blockNumber} after deltba", reader.BitPosition);
-        // skiple — present in every block, not just block 0.
-        if (reader.ReadBit() == 1)
-        {
-            int skipl = (int)reader.ReadBits(9);
-            reader.SkipBits(skipl * 8);
-        }
-        
-        Mark($"b{blockNumber} after skipfld (mantissas start)", reader.BitPosition);
-        // Reset mantissa grouping
-        ResetMantissaGrouping();
-        
-        // Decode mantissas. AC-3 emits the shared coupling channel's mantissas inline, once,
-        // at the first channel that is coupled — not as a separate trailing block.
-        bool couplingMantissasRead = false;
-        for (int ch = 0; ch < currentFrame.TotalChannels; ch++)
-        {
-            DecodeMantissas(ref reader, ch, 0, bitAllocation.EndFreq[ch]);
-
-            if (couplingInUse && ch < fullBandChannels && channelInCoupling[ch] && !couplingMantissasRead)
-            {
-                DecodeMantissas(ref reader, CouplingChannel, couplingStartFreq, couplingEndFreq);
-                couplingMantissasRead = true;
-            }
-        }
-
-
-        // Reconstruction must happen after every channel has been read: DecodeMantissas zeroes
-        // each channel's coefficients above its own end frequency, which would wipe the coupling
-        // contribution for any channel processed after the coupling channel was decoded.
-        if (couplingInUse && couplingMantissasRead)
-            ApplyCouplingCoordinates(fullBandChannels);
-
-        ApplyRematrixing();
-
-        // Convert to float exactly once, as FFmpeg does with int32_to_float_fmul_scalar.
-        float coefficientScale = dynamicRangeGain / 4194304f;
-        for (int ch = 0; ch < currentFrame.TotalChannels; ch++)
-        {
-            var fixedCoefficients = channelStates[ch].FixedCoefficients;
-            var coefficients = channelStates[ch].Coefficients;
-            for (int bin = 0; bin < MaxCoefficients; bin++)
-                coefficients[bin] = fixedCoefficients[bin] * coefficientScale;
-        }
-
-        
-        return true;
-    }
-    
-    private void SkipCouplingParams(ref BitstreamReader reader, int channels)
-    {
-        // Simplified coupling parameter skipping
-        for (int ch = 0; ch < channels; ch++)
-        {
-            reader.SkipBits(1); // cplcoe
-        }
-        
-        reader.SkipBits(4); // cplbegf
-        reader.SkipBits(4); // cplendf
-        
-        // More coupling params would go here
-    }
-    
-    /// <summary>
-    /// Decodes the coupling channel's exponents, which span the coupling frequency range rather
-    /// than starting at bin 0, and whose absolute exponent is scaled by 2 (FFmpeg's
-    /// <c>get_bits(4) &lt;&lt; !ch</c> for the CPL channel).
-    /// </summary>
-    private void DecodeCouplingExponents(ref BitstreamReader reader, Ac3ExponentStrategy strategy)
-    {
-        var state = channelStates[CouplingChannel];
-        int span = couplingEndFreq - couplingStartFreq;
-        if (span <= 0)
-            return;
-
-        state.AbsoluteExponent = (int)reader.ReadBits(4) << 1;
-
-        int groupSize = 3 << ((int)strategy - 1);
-        int groupCount = span / groupSize;
-
-        for (int g = 0; g < groupCount && g < state.GroupedExponents.Length; g++)
-            state.GroupedExponents[g] = (byte)reader.ReadBits(7);
-
-        // UnpackExponents fills from index 0; the coupling channel's coefficients live at
-        // [couplingStartFreq, couplingEndFreq), and both bit allocation and mantissa reading
-        // index by absolute bin, so shift them into place.
-        Span<int> relative = stackalloc int[MaxCoefficients];
-        Ac3Tables.UnpackExponents(
-            strategy, groupCount, state.GroupedExponents, state.AbsoluteExponent, relative);
-
-        // UnpackExponents stores the seed at index 0 and the expanded values from index 1, which
-        // is what FFmpeg does for normal channels (dexps[ch][0] = absexp, expansion at
-        // dexps[ch][start + !!ch]). For the coupling channel !!ch is 0, so its expanded values
-        // begin exactly at couplingStartFreq — skip the seed when shifting them into place.
-        Array.Clear(state.Exponents, 0, state.Exponents.Length);
-        for (int i = 0; i < span && couplingStartFreq + i < state.Exponents.Length; i++)
-            state.Exponents[couplingStartFreq + i] = relative[i + 1];
-
-        state.ExponentCount = couplingEndFreq;
+        return table;
     }
 
-    /// <summary>
-    /// Decodes exponents for a channel.
-    /// </summary>
-    private void DecodeExponents(ref BitstreamReader reader, int channel, Ac3ExponentStrategy strategy, bool fullBandwidth)
+    /// <summary>The values for one mantissa, and a zero where the code is one past the last.</summary>
+    private static int[] BuildSymmetric(int levels)
     {
-        var state = channelStates[channel];
-
-        // End frequency comes from the channel bandwidth code (or the coupling start frequency
-        // for coupled channels). It was hardcoded to the 253 maximum, which made every channel
-        // decode the largest possible number of exponent groups regardless of the stream.
-        int coeffCount = fullBandwidth ? bitAllocation.EndFreq[channel] : 7;
-        if (coeffCount <= 0)
-            coeffCount = fullBandwidth ? 253 : 7;
-
-        // Read absolute exponent
-        state.AbsoluteExponent = (int)reader.ReadBits(4);
-
-        // FFmpeg ac3dec.c: group_size = 3 << (exp_strategy - 1);
-        //                  num_exp_groups = (end_freq + group_size - 4) / group_size;
-        int groupSize = 3 << ((int)strategy - 1);
-        int groupCount = (coeffCount + groupSize - 4) / groupSize;
-        
-        // Read grouped exponents
-        for (int g = 0; g < groupCount && g < state.GroupedExponents.Length; g++)
-        {
-            state.GroupedExponents[g] = (byte)reader.ReadBits(7);
-        }
-        
-        // Unpack exponents
-        Ac3Tables.UnpackExponents(
-            strategy,
-            groupCount,
-            state.GroupedExponents,
-            state.AbsoluteExponent,
-            state.Exponents);
-        
-        state.ExponentCount = coeffCount;
-    }
-    
-    /// <summary>
-    /// Calculates bit allocation for all channels.
-    /// </summary>
-    private void CalculateBitAllocation()
-    {
-        // FFmpeg applies the sample-rate shift to the decay values; sr_shift is 1 for 32 kHz
-        // (fscod 2) and 0 otherwise.
-        int srShift = currentFrame.SampleRateCode == 2 ? 1 : 0;
-
-        var p = new Ac3BitAllocParameters
-        {
-            SlowDecay = Ac3Tables.SlowDecayTable[bitAllocation.SlowDecayCode] >> srShift,
-            FastDecay = Ac3Tables.FastDecayTable[bitAllocation.FastDecayCode] >> srShift,
-            SlowGain = Ac3Tables.SlowGainTable[bitAllocation.SlowGainCode],
-            DbPerBit = Ac3Tables.DbPerBitTable[bitAllocation.DbPerBitCode],
-            Floor = Ac3Tables.FloorTable[bitAllocation.FloorCode],
-            CouplingFastLeak = couplingFastLeak,
-            CouplingSlowLeak = couplingSlowLeak,
-            SampleRateCode = currentFrame.SampleRateCode,
-            SampleRateShift = srShift,
-        };
-
-        Span<int> psd = stackalloc int[Ac3BitAllocator.MaxCoefficients];
-        Span<int> bandPsd = stackalloc int[Ac3BitAllocator.CriticalBands];
-        Span<int> mask = stackalloc int[Ac3BitAllocator.CriticalBands];
-
-        int lfeChannel = currentFrame.LfeOn ? currentFrame.FullBandwidthChannels : -1;
-
-        for (int ch = 0; ch <= MaxChannels; ch++)
-        {
-            bool isCoupling = ch == CouplingChannel;
-            if (isCoupling && !couplingInUse) continue;
-            if (!isCoupling && ch >= currentFrame.TotalChannels) continue;
-
-            var state = channelStates[ch];
-            int start = isCoupling ? couplingStartFreq : 0;
-            int end = isCoupling ? couplingEndFreq : bitAllocation.EndFreq[ch];
-            if (end <= start) continue;
-
-            psd.Clear();
-            bandPsd.Clear();
-            mask.Clear();
-
-            Ac3BitAllocator.CalculatePsd(state.Exponents, start, end, psd, bandPsd);
-
-            if (!Ac3BitAllocator.CalculateMask(
-                    in p, bandPsd, start, end,
-                    Ac3Tables.FastGainTable[bitAllocation.FastGains[ch]],
-                    isLfe: ch == lfeChannel,
-                    dbaMode: 2, // DBA_NONE — delta bit allocation is parsed but not applied yet
-                    dbaSegments: 0,
-                    ReadOnlySpan<byte>.Empty, ReadOnlySpan<byte>.Empty, ReadOnlySpan<byte>.Empty,
-                    mask))
-            {
-                continue;
-            }
-
-            Ac3BitAllocator.CalculateBap(
-                mask, psd, start, end,
-                bitAllocation.SnrOffsets[ch], p.Floor, state.BitAllocationPointers);
-        }
-    }
-    
-    /// <summary>
-    /// Decodes mantissas for a channel.
-    /// </summary>
-    /// <summary>
-    /// Decodes one channel's mantissas into coefficients.
-    /// </summary>
-    /// <remarks>
-    /// Mantissas are kept as FFmpeg does — 24-bit signed fixed point — and the exponent is
-    /// applied as an arithmetic right shift, exactly matching
-    /// <c>coeffs[freq] = mantissa &gt;&gt; exps[freq]</c> in ac3dec.c. Doing this in floating point
-    /// as <c>mantissa * 2^-exponent</c> looks equivalent but is not: for quiet bins the shifted
-    /// result is a very small integer, so the truncation the reference performs is a large part
-    /// of the value. That difference is what left the all-dither surround channel uncorrelated
-    /// with the reference even when every mantissa and exponent matched.
-    /// </remarks>
-    private void DecodeMantissas(ref BitstreamReader reader, int channel, int startBin, int endBin)
-    {
-        var state = channelStates[channel];
-
-        // FFmpeg converts fixed_coeffs to float with gain / 2^22.
-        float coefficientScale = dynamicRangeGain / 4194304f;
-
-        for (int bin = startBin; bin < endBin; bin++)
-        {
-            int bap = state.BitAllocationPointers[bin];
-            int mantissa;
-
-            switch (bap)
-            {
-                case 0:
-                    // No bits transmitted. FFmpeg draws one LFG value per dithered bin and
-                    // leaves the generator untouched when the channel's dither flag is clear,
-                    // so the call pattern itself is part of matching its output.
-                    mantissa = ditherEnabled[channel] ? dither.NextDitherMantissa() : 0;
-                    break;
-
-                case 1: // 3 levels, three mantissas in 5 bits
-                    mantissa = DecodeGrouped3(ref reader);
-                    break;
-
-                case 2: // 5 levels, three mantissas in 7 bits
-                    mantissa = DecodeGrouped5(ref reader);
-                    break;
-
-                case 3: // 7 levels, 3 bits
-                    mantissa = Ac3Dequantizer.SymmetricDequant((int)reader.ReadBits(3), 7);
-                    break;
-
-                case 4: // 11 levels, two mantissas in 7 bits
-                    mantissa = DecodeGrouped11(ref reader);
-                    break;
-
-                case 5: // 15 levels, 4 bits
-                    mantissa = Ac3Dequantizer.SymmetricDequant((int)reader.ReadBits(4), 15);
-                    break;
-
-                default: // 6-15: linear quantisation, sign-extended and left-aligned to 24 bits
-                    int bits = Ac3Tables.BitsPerMantissa[bap];
-                    mantissa = Ac3Dequantizer.LinearDequant((int)reader.ReadBits(bits), bits);
-                    break;
-            }
-
-            state.FixedCoefficients[bin] = mantissa >> state.Exponents[bin];
-        }
-
-        // Zero coefficients outside the coded range
-        for (int bin = 0; bin < startBin; bin++)
-            state.FixedCoefficients[bin] = 0;
-        for (int bin = endBin; bin < MaxCoefficients; bin++)
-            state.FixedCoefficients[bin] = 0;
-    }
-    
-    /// <summary>
-    /// Rebuilds each coupled channel's high-frequency coefficients from the shared coupling
-    /// channel, scaled by that channel's per-band coupling coordinate (A/52 7.4.3).
-    /// </summary>
-    private void ApplyCouplingCoordinates(int fullBandChannels)
-    {
-        var cpl = channelStates[CouplingChannel];
-        int bin = couplingStartFreq;
-
-        for (int band = 0; band < couplingBandCount; band++)
-        {
-            int bandStart = bin;
-            int bandEnd = Math.Min(bandStart + couplingBandSizes[band], couplingEndFreq);
-
-            for (int ch = 0; ch < fullBandChannels; ch++)
-            {
-                if (!channelInCoupling[ch])
-                    continue;
-
-                // FFmpeg: MULH(fixed_coeffs[CPL][bin] * (1 << 4), cpl_coords[ch][band] << 5).
-                int coord = couplingCoords[ch, band] << 5;
-                var dst = channelStates[ch].FixedCoefficients;
-                for (int b = bandStart; b < bandEnd; b++)
-                    dst[b] = MulH(cpl.FixedCoefficients[b] * (1 << 4), coord);
-
-                // The right channel is inverted where the phase flag is set.
-                if (ch == 1 && couplingPhaseFlags[band])
-                {
-                    for (int b = bandStart; b < bandEnd; b++)
-                        dst[b] = -dst[b];
-                }
-            }
-            bin = bandEnd;
-        }
+        var table = new int[levels + 1];
+        for (int i = 0; i < levels; i++)
+            table[i] = Ac3Dequantizer.SymmetricDequant(i, levels);
+        return table;
     }
 
-    /// <summary>Stereo rematrixing (A/52 7.5.4): undoes the encoder's sum/difference coding.</summary>
-    private void ApplyRematrixing()
+    private static T[][] Jagged<T>(int rows, int columns)
     {
-        if (currentFrame.AudioCodingMode != Ac3AudioCodingMode.Stereo || rematrixingBands == 0)
-            return;
-
-        ReadOnlySpan<byte> bandTab = [13, 25, 37, 61, 253];
-        var left = channelStates[0].FixedCoefficients;
-        var right = channelStates[1].FixedCoefficients;
-        // FFmpeg's do_rematrixing stops at min(end_freq[1], end_freq[2]) and nothing more. For a
-        // coupled channel that end frequency is the coupling start, so rematrixing never reaches
-        // into the coupling range. Extending it to the coupling end corrupted every coupled band
-        // of a stereo stream.
-        int end = Math.Min(bitAllocation.EndFreq[0], bitAllocation.EndFreq[1]);
-
-        for (int bnd = 0; bnd < rematrixingBands; bnd++)
-        {
-            if (!rematrixingFlags[bnd])
-                continue;
-
-            int bandEnd = Math.Min(end, bandTab[bnd + 1]);
-            for (int i = bandTab[bnd]; i < bandEnd; i++)
-            {
-                int tmp = left[i];
-                left[i] = tmp + right[i];
-                right[i] = tmp - right[i];
-            }
-        }
+        var rowsOf = new T[rows][];
+        for (int i = 0; i < rows; i++)
+            rowsOf[i] = new T[columns];
+        return rowsOf;
     }
 
-    private void ResetMantissaGrouping()
+    private static void ClearAll<T>(T[][] rows)
     {
-        mantissa3Count = 0;
-        mantissa5Count = 0;
-        mantissa11Count = 0;
-    }
-    
-    // Grouped mantissas pack their values most-significant first: a 3-level group of three is
-    // coded as 9a + 3b + c, so a is v/9 and c is v%3. Serving v%3 first returned the group in
-    // reverse order, scrambling every bap 1/2/4 coefficient.
-    private readonly int[] groupedValues = new int[3];
-
-    private int DecodeGrouped3(ref BitstreamReader reader)
-    {
-        if (mantissa3Count == 0)
-        {
-            int v = (int)reader.ReadBits(5);
-            groupedValues[0] = v / 9;
-            groupedValues[1] = (v / 3) % 3;
-            groupedValues[2] = v % 3;
-            mantissa3Value = 0;
-            mantissa3Count = 3;
-        }
-
-        int quantIndex = groupedValues[mantissa3Value++];
-        mantissa3Count--;
-        return Ac3Dequantizer.SymmetricDequant(quantIndex, 3);
-    }
-    
-    private readonly int[] grouped5Values = new int[3];
-
-    private int DecodeGrouped5(ref BitstreamReader reader)
-    {
-        if (mantissa5Count == 0)
-        {
-            int v = (int)reader.ReadBits(7);
-            grouped5Values[0] = v / 25;
-            grouped5Values[1] = (v / 5) % 5;
-            grouped5Values[2] = v % 5;
-            mantissa5Value = 0;
-            mantissa5Count = 3;
-        }
-
-        int quantIndex = grouped5Values[mantissa5Value++];
-        mantissa5Count--;
-        return Ac3Dequantizer.SymmetricDequant(quantIndex, 5);
-    }
-    
-    private readonly int[] grouped11Values = new int[2];
-
-    private int DecodeGrouped11(ref BitstreamReader reader)
-    {
-        if (mantissa11Count == 0)
-        {
-            int v = (int)reader.ReadBits(7);
-            grouped11Values[0] = v / 11;
-            grouped11Values[1] = v % 11;
-            mantissa11Value = 0;
-            mantissa11Count = 2;
-        }
-
-        int quantIndex = grouped11Values[mantissa11Value++];
-        mantissa11Count--;
-        return Ac3Dequantizer.SymmetricDequant(quantIndex, 11);
-    }
-    
-    
-    /// <summary>
-    /// Applies IMDCT to transform coefficients to time domain.
-    /// </summary>
-    private void ApplyImdct(int channel, int block)
-    {
-        var state = channelStates[channel];
-        int outputOffset = block * SamplesPerBlock + channel * SamplesPerFrame;
-
-
-        // Only the full-bandwidth channels carry a blksw bit; the coupling channel and the LFE
-        // always use the long transform.
-        if (channel < currentFrame.FullBandwidthChannels && (currentBlockSwitch & (1 << channel)) != 0)
-        {
-            ApplyShortImdct(state, outputOffset);
-            return;
-        }
-
-        Imdct256(state.Coefficients, state.ImdctOutput);
-
-        for (int i = 0; i < SamplesPerBlock; i++)
-        {
-            // Window and overlap with previous
-            float sample = state.ImdctOutput[i] * imdctWindow[i] + 
-                          state.OverlapBuffer[i];
-            
-            outputBuffer[outputOffset + i] = sample;
-            
-            // Store overlap for next block
-            state.OverlapBuffer[i] = state.ImdctOutput[i + SamplesPerBlock] * 
-                                     imdctWindow[SamplesPerBlock + i];
-        }
-    }
-
-    /// <summary>
-    /// Port of FFmpeg's ac3_upmix_delay. Rearranges the per-channel overlap buffers as though they
-    /// held a stereo downmix that now has to be spread back over the full layout. Our overlap
-    /// entries are FFmpeg's delay samples scaled by the window, so a copy or a clear carries over
-    /// unchanged.
-    /// </summary>
-    private void UpmixDelay()
-    {
-        switch (currentFrame.AudioCodingMode)
-        {
-            case Ac3AudioCodingMode.DualMono:
-            case Ac3AudioCodingMode.Stereo:
-                Array.Copy(channelStates[0].OverlapBuffer, channelStates[1].OverlapBuffer, SamplesPerBlock);
-                break;
-
-            case Ac3AudioCodingMode.TwoFrontTwoSurround:
-                Array.Clear(channelStates[3].OverlapBuffer, 0, SamplesPerBlock);
-                goto case Ac3AudioCodingMode.TwoFrontOneSurround;
-
-            case Ac3AudioCodingMode.TwoFrontOneSurround:
-                Array.Clear(channelStates[2].OverlapBuffer, 0, SamplesPerBlock);
-                break;
-
-            case Ac3AudioCodingMode.ThreeFrontTwoSurround:
-                Array.Clear(channelStates[4].OverlapBuffer, 0, SamplesPerBlock);
-                goto case Ac3AudioCodingMode.ThreeFrontOneSurround;
-
-            case Ac3AudioCodingMode.ThreeFrontOneSurround:
-                Array.Clear(channelStates[3].OverlapBuffer, 0, SamplesPerBlock);
-                goto case Ac3AudioCodingMode.ThreeFront;
-
-            case Ac3AudioCodingMode.ThreeFront:
-                Array.Copy(channelStates[1].OverlapBuffer, channelStates[2].OverlapBuffer, SamplesPerBlock);
-                Array.Clear(channelStates[1].OverlapBuffer, 0, SamplesPerBlock);
-                break;
-        }
-    }
-
-    private readonly float[] shortImdctEven = new float[SamplesPerBlock];
-    private readonly float[] shortImdctOdd = new float[SamplesPerBlock];
-
-    /// <summary>
-    /// Reconstructs one block of a channel whose blksw bit is set. The 256 coefficients are
-    /// de-interleaved into two 128-coefficient halves; the even half overlaps with the previous
-    /// block and the odd half becomes the overlap carried into the next one (A/52 7.9.4.2).
-    /// </summary>
-    /// <remarks>
-    /// FFmpeg reaches the same result through av_tx, whose inverse MDCT of length L emits only
-    /// samples L/2 .. 3L/2-1 of the full 2L-point transform and recovers the rest inside
-    /// vector_fmul_window. Here the full 2L points are computed and indexed directly, which is
-    /// why the offsets below are 64-based rather than 0-based.
-    /// </remarks>
-    private void ApplyShortImdct(Ac3ChannelState state, int outputOffset)
-    {
-        Imdct128(state.Coefficients, 0, shortImdctEven);
-        Imdct128(state.Coefficients, 1, shortImdctOdd);
-
-        const int half = SamplesPerBlock / 2; // 128
-
-        for (int u = 0; u < half; u++)
-        {
-            float even = shortImdctEven[191 - u];
-            outputBuffer[outputOffset + u] =
-                state.OverlapBuffer[u] - even * imdctWindow[u];
-            outputBuffer[outputOffset + SamplesPerBlock - 1 - u] =
-                state.OverlapBuffer[SamplesPerBlock - 1 - u] + even * imdctWindow[SamplesPerBlock - 1 - u];
-        }
-
-        for (int u = 0; u < half; u++)
-        {
-            float odd = shortImdctOdd[half / 2 + u];
-            state.OverlapBuffer[u] = odd * imdctWindow[SamplesPerBlock - 1 - u];
-            state.OverlapBuffer[SamplesPerBlock - 1 - u] = odd * imdctWindow[u];
-        }
-    }
-
-    /// <summary>
-    /// AC-3 short-block inverse MDCT: the 128 coefficients at <paramref name="parity"/> (every
-    /// other bin) to 256 time samples. Same definition as <see cref="Imdct256"/> at half length.
-    /// </summary>
-    /// <summary>Port of FFmpeg's MULH: the high 32 bits of a 32x32 signed product.</summary>
-    private static int MulH(int a, int b) => (int)(((long)a * b) >> 32);
-
-    private static void Imdct128(float[] input, int parity, float[] output)
-    {
-        const int n = 256;
-        const int coefficients = n / 2;   // 128
-        const int quarter = n / 4;
-        const float scale = -1.0f;
-
-        for (int k = 0; k < n; k++)
-        {
-            double sum = 0;
-            double phase = Math.PI / coefficients * (k + 0.5 + quarter);
-            for (int m = 0; m < coefficients; m++)
-                sum += input[2 * m + parity] * Math.Cos(phase * (m + 0.5));
-            output[k] = (float)sum * scale;
-        }
-    }
-    
-    /// <summary>
-    /// 256-point IMDCT.
-    /// </summary>
-    /// <summary>
-    /// AC-3 long-block inverse MDCT: 256 frequency coefficients to 512 time samples.
-    /// </summary>
-    /// <remarks>
-    /// The previous version summed only the first 128 coefficients and wrote only 256 outputs,
-    /// so it discarded every coefficient at or above bin 128 — including most of the coupling
-    /// range — and left the upper half of the overlap buffer untouched.
-    /// </remarks>
-    private void Imdct256(float[] input, float[] output)
-    {
-        const int n = 512;      // transform length
-        const int half = n / 2; // 256 coefficients
-        const int quarter = n / 4;
-
-        // FFmpeg initialises its inverse MDCT with scale 1.0 (av_tx_init(..., &scale) where
-        // scale == 1.0f), i.e. no 1/N normalisation, and the coefficients carry the level.
-        // The sign is negative per A/52 7.9.4.1. Calibrated against ffmpeg's own output:
-        // with dynamic range applied the residual gain was exactly 2^8, which is the 1/256
-        // this used to divide by.
-        const float scale = -1.0f;
-        for (int k = 0; k < n; k++)
-        {
-            double sum = 0;
-            double phase = Math.PI / half * (k + 0.5 + quarter);
-            for (int m = 0; m < half; m++)
-                sum += input[m] * Math.Cos(phase * (m + 0.5));
-            output[k] = (float)sum * scale;
-        }
-    }
-    
-    /// <summary>
-    /// Generates Kaiser-Bessel derived window.
-    /// </summary>
-    /// <summary>
-    /// Builds AC-3's 512-point transform window: a Kaiser-Bessel-derived window of length 256
-    /// (alpha 5.0, matching FFmpeg's ff_kbd_window_init) mirrored into the second half.
-    /// </summary>
-    /// <remarks>
-    /// The previous generator used a different parameterisation entirely
-    /// (x = 4n^2/h^2 - 1) and produced the wrong shape.
-    /// </remarks>
-    private static float[] GenerateKbdWindow(int length)
-    {
-        const int n = 256;
-        const double alpha = 5.0;
-
-        double alpha2 = 4 * (alpha * Math.PI / n) * (alpha * Math.PI / n);
-        var temp = new double[n / 2 + 1];
-        double scale = 0.0;
-
-        for (int i = 0; i <= n / 2; i++)
-        {
-            double tmp = (double)i * (n - i) * alpha2;
-            temp[i] = Bessel0(Math.Sqrt(tmp));
-            scale += temp[i] * (1 + ((i != 0 && i < n / 2) ? 1 : 0));
-        }
-        scale = 1.0 / (scale + 1);
-
-        var half = new float[n];
-        double sum = 0.0;
-        int k = 0;
-        for (; k <= n / 2; k++)
-        {
-            sum += temp[k];
-            half[k] = (float)Math.Sqrt(sum * scale);
-        }
-        for (; k < n; k++)
-        {
-            sum += temp[n - k];
-            half[k] = (float)Math.Sqrt(sum * scale);
-        }
-
-        // Full 512-point symmetric window.
-        var window = new float[length];
-        for (int i = 0; i < n && i < length; i++)
-        {
-            window[i] = half[i];
-            if (n + i < length)
-                window[n + i] = half[n - 1 - i];
-        }
-        return window;
-    }
-    
-    /// <summary>
-    /// Modified Bessel function of the first kind, order 0.
-    /// </summary>
-    /// <summary>
-    /// Modified Bessel function of the first kind, order 0, used to build the KBD window.
-    /// </summary>
-    /// <remarks>
-    /// Runs in double precision and iterates until the terms stop contributing. The previous
-    /// version summed a fixed 15 terms in float; for alpha 5 the argument reaches about 15.7,
-    /// where the series is nowhere near converged, so the window it produced was noticeably off.
-    /// </remarks>
-    private static double Bessel0(double x)
-    {
-        double sum = 1.0;
-        double term = 1.0;
-        double x2 = x * x * 0.25;
-
-        for (int k = 1; k < 60; k++)
-        {
-            term *= x2 / ((double)k * k);
-            sum += term;
-            if (term < sum * 1e-17)
-                break;
-        }
-        return sum;
-    }
-    
-    /// <summary>
-    /// Interleaves channel buffers to output.
-    /// </summary>
-    /// <summary>
-    /// AC-3 codes channels in acmod order (L, C, R, Ls, Rs) with LFE last; decoders emit them in
-    /// WAV order (L, R, C, LFE, Ls, Rs). This is FFmpeg's ff_ac3_dec_channel_map, indexed
-    /// [acmod][lfeOn], giving the decoded channel for each output position.
-    /// </summary>
-    private static ReadOnlySpan<byte> ChannelMap(int acmod, bool lfeOn) => (acmod, lfeOn) switch
-    {
-        (0, false) => [0, 1],          (0, true) => [0, 1, 2],
-        (1, false) => [0],             (1, true) => [0, 1],
-        (2, false) => [0, 1],          (2, true) => [0, 1, 2],
-        (3, false) => [0, 2, 1],       (3, true) => [0, 2, 1, 3],
-        (4, false) => [0, 1, 2],       (4, true) => [0, 1, 3, 2],
-        (5, false) => [0, 2, 1, 3],    (5, true) => [0, 2, 1, 4, 3],
-        (6, false) => [0, 1, 2, 3],    (6, true) => [0, 1, 4, 2, 3],
-        (7, false) => [0, 2, 1, 3, 4], (7, true) => [0, 2, 1, 5, 3, 4],
-        _ => [0, 1],
-    };
-
-    private void InterleaveOutput(Span<float> output, int channels)
-    {
-        ReadOnlySpan<byte> map = ChannelMap((int)currentFrame.AudioCodingMode, currentFrame.LfeOn);
-
-        for (int s = 0; s < SamplesPerFrame; s++)
-        {
-            for (int ch = 0; ch < channels; ch++)
-            {
-                int src = ch < map.Length ? map[ch] : ch;
-                output[s * channels + ch] = outputBuffer[src * SamplesPerFrame + s];
-            }
-        }
-    }
-    
-    /// <summary>
-    /// Per-channel decoder state.
-    /// </summary>
-    private sealed class Ac3ChannelState
-    {
-        public int AbsoluteExponent;
-        public int ExponentCount;
-        public readonly byte[] GroupedExponents = new byte[Ac3Tables.MaxExponentGroups];
-        public readonly int[] Exponents = new int[MaxCoefficients];
-        public readonly int[] BitAllocationPointers = new int[MaxCoefficients];
-        /// <summary>
-        /// Transform coefficients before scaling, as integers. FFmpeg keeps these fixed-point all
-        /// the way through coupling and rematrixing and converts to float exactly once, so doing
-        /// that arithmetic in float instead loses the low bits and shifts samples by up to an LSB.
-        /// </summary>
-        public readonly int[] FixedCoefficients = new int[MaxCoefficients];
-        public readonly float[] Coefficients = new float[MaxCoefficients];
-        public readonly float[] ImdctOutput = new float[512];
-        public readonly float[] OverlapBuffer = new float[SamplesPerBlock];
-        
-        public void Reset()
-        {
-            AbsoluteExponent = 0;
-            ExponentCount = 0;
-            Array.Clear(GroupedExponents);
-            Array.Clear(Exponents);
-            Array.Clear(BitAllocationPointers);
-            Array.Clear(FixedCoefficients);
-            Array.Clear(Coefficients);
-            Array.Clear(ImdctOutput);
-            Array.Clear(OverlapBuffer);
-        }
+        foreach (T[] row in rows)
+            Array.Clear(row);
     }
 }

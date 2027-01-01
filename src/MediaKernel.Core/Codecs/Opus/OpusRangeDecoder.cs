@@ -89,8 +89,8 @@ public ref struct OpusRangeDecoder
     /// <param name="bytes">Number of bytes available for raw reading from end of frame.</param>
     public void InitRaw(uint bytes)
     {
-        // rawPosition starts at the end of the data
-        rawPosition = data.Length;
+        // A hybrid frame can have another frame behind this one, so its end is not the end of the data.
+        rawPosition = (int)bytes;
         rawBytes = bytes;
         rawCacheLen = 0;
         rawCacheVal = 0;

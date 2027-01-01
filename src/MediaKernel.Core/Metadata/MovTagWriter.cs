@@ -35,6 +35,7 @@
 // and the caller is told why.
 
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -175,57 +176,107 @@ public static class MovTagWriter
         return atom.ToArray();
     }
 
+    /// <summary>movenc's order, then the fields it has no atom for in the order iTunes lists them.</summary>
+    private static readonly (string Atom, string[] Fields)[] IlstFields =
+    [
+        ("©nam", ["title"]), ("©ART", ["artist"]), ("aART", ["album_artist"]),
+        ("©wrt", ["composer"]), ("©alb", ["album"]), ("©day", ["date"]), ("©cmt", ["comment"]),
+        ("©gen", ["genre"]), ("cprt", ["copyright"]), ("©too", ["encoder"]),
+        ("desc", ["description"]), ("trkn", ["track"]), ("disk", ["disc"]),
+        ("©grp", CanonicalTags.GroupingKeys), ("©lyr", ["lyrics"]), ("ldes", ["synopsis"]),
+        ("sonm", CanonicalTags.SortTitleKeys), ("soar", CanonicalTags.SortArtistKeys),
+        ("soal", CanonicalTags.SortAlbumKeys), ("soaa", CanonicalTags.SortAlbumArtistKeys),
+        ("soco", CanonicalTags.SortComposerKeys), ("tmpo", CanonicalTags.BpmKeys),
+        ("cpil", CanonicalTags.CompilationKeys),
+    ];
+
+    /// <summary>Where a field goes among the ones being added.</summary>
+    internal static int IlstOrder(string field)
+    {
+        int at = Array.FindIndex(IlstFields,
+            f => f.Fields.Contains(field, StringComparer.OrdinalIgnoreCase));
+        return at < 0 ? IlstFields.Length : at;
+    }
+
     /// <summary>
-    /// The `ilst` atom: every field, in the order movenc writes them.
+    /// The atom for one field, in the shape of the one it replaces when there is one.
     /// </summary>
     /// <remarks>
-    /// The names come straight from `mov_write_ilst_tag`, including the copyright-sign prefix that
-    /// Stage 1's reader had to learn to compare as an integer rather than a string. They are
-    /// written here as the four BYTES they are - 0xA9 is not a character and never was.
+    /// A field with no atom of its own becomes a freeform one, which is where iTunes, Mp3tag and
+    /// Picard keep such fields. They used to be dropped without a word.
     /// </remarks>
-    public static byte[] BuildIlst(IReadOnlyDictionary<string, string> tags,
-                                   IReadOnlyList<PreparedPicture>? pictures = null,
-                                   byte[]? verbatimCover = null)
+    internal static byte[]? FieldAtom(string field, string value, IlstEntry? replaced)
     {
-        ArgumentNullException.ThrowIfNull(tags);
+        // A numbered entry means whatever the file's own key table says, so it is not rebuilt here.
+        if (replaced is not null && replaced.Type.Any(c => c < ' '))
+            return null;
 
-        var body = new List<byte>();
+        if (replaced?.Type == "----")
+            return FreeformAtom(field, value, FreeformMean(replaced.Bytes));
 
-        void Text(string name, string key)
+        int order = IlstOrder(field);
+        string? type = order < IlstFields.Length ? IlstFields[order].Atom : replaced?.Type;
+
+        switch (type)
         {
-            if (tags.TryGetValue(key, out string? value) && value.Length > 0)
-                body.AddRange(StringAtom(name, value));
+            case null:
+                return FreeformAtom(field, value, FreeformMeanOfItunes);
+
+            case "trkn" or "disk":
+            {
+                var pair = new List<byte>();
+                AddPair(pair, type, new Dictionary<string, string> { [field] = value }, field);
+                return pair.Count > 0 ? [.. pair] : null;
+            }
+
+            case "tmpo":
+                return ushort.TryParse(value, out ushort beats)
+                    ? IntegerAtom(type, BigEndian16(beats))
+                    : FreeformAtom("BPM", value, FreeformMeanOfItunes);
+
+            case "cpil" or "pgap" or "pcst" or "stik" or "rtng" or "hdvd" or "akID" or "egid":
+                return byte.TryParse(value, out byte number) ? IntegerAtom(type, [number]) : null;
+
+            case "tves" or "tvsn":
+                return int.TryParse(value, out int episode)
+                    ? IntegerAtom(type, BigEndian32(episode))
+                    : null;
+
+            default:
+                return StringAtom(type, value);
         }
-
-        // movenc's order, which is worth keeping so the output can be compared atom by atom
-        // against ffmpeg's own.
-        Text("©nam", "title");
-        Text("©ART", "artist");
-        Text("aART", "album_artist");
-        Text("©wrt", "composer");
-        Text("©alb", "album");
-        Text("©day", "date");
-        Text("©cmt", "comment");
-        Text("©gen", "genre");
-        Text("cprt", "copyright");
-        Text("©too", "encoder");
-        Text("desc", "description");
-
-        AddPair(body, "trkn", tags, "track");
-        AddPair(body, "disk", tags, "disc");
-
-        // mov_write_ilst_tag calls mov_write_covr last, after every text atom and the pairs.
-        //
-        // Either the caller's pictures or a covr atom carried over from the tag being replaced,
-        // never both: two covr atoms in one ilst is not a shape any reader is promised, and the
-        // caller's pictures are an instruction to replace what was there.
-        if (pictures is { Count: > 0 })
-            body.AddRange(CoverAtom(pictures));
-        else if (verbatimCover is { Length: > 0 })
-            body.AddRange(verbatimCover);
-
-        return [.. BigEndian32(8 + body.Count), .. "ilst"u8, .. body];
     }
+
+    private const string FreeformMeanOfItunes = "com.apple.iTunes";
+
+    /// <summary>A named atom holding a big-endian integer, which is data type 21.</summary>
+    private static byte[] IntegerAtom(string type, byte[] value) =>
+        Wrap(type, Wrap("data", [.. BigEndian32(21), .. BigEndian32(0), .. value]));
+
+    private static byte[] FreeformAtom(string name, string value, string mean) =>
+        Wrap("----",
+        [
+            .. Wrap("mean", [.. BigEndian32(0), .. Encoding.UTF8.GetBytes(mean)]),
+            .. Wrap("name", [.. BigEndian32(0), .. Encoding.UTF8.GetBytes(name)]),
+            .. StringDataAtom(value),
+        ]);
+
+    /// <summary>Whose name a freeform atom carries, so that a changed value stays theirs.</summary>
+    private static string FreeformMean(byte[] atom)
+    {
+        using var stream = new MemoryStream(atom);
+
+        return Find(ReadAtoms(stream, 8, atom.Length), "mean") is { } mean && mean.Length > 12
+            ? Encoding.UTF8.GetString(atom, (int)mean.PayloadOffset + 4, (int)mean.Length - 12)
+            : FreeformMeanOfItunes;
+    }
+
+    /// <summary>The <c>rate</c> atom, whose value is text.</summary>
+    internal static byte[] RateAtom(string value) => StringAtom("rate", value);
+
+    /// <summary>The <c>covr</c> atom, or nothing when there are no pictures.</summary>
+    internal static byte[] Cover(IReadOnlyList<PreparedPicture> pictures) =>
+        pictures.Count > 0 ? CoverAtom(pictures) : [];
 
     private static void AddPair(List<byte> body, string name,
                                 IReadOnlyDictionary<string, string> tags, string key)
@@ -236,12 +287,15 @@ public static class MovTagWriter
         int slash = value.IndexOf('/');
         string first = slash < 0 ? value : value[..slash];
 
-        if (!int.TryParse(first.Trim(), out int number) || number == 0)
-            return;
-
         int total = 0;
         if (slash >= 0 && slash + 1 < value.Length)
             int.TryParse(value[(slash + 1)..].Trim(), out total);
+
+        // "/1" is a total without a number, which the atom has room for.
+        if (!int.TryParse(first.Trim(), out int number) && first.Trim().Length > 0)
+            return;
+        if (number == 0 && total == 0)
+            return;
 
         body.AddRange(TrackNumberAtom(name, number, total));
     }
@@ -335,6 +389,129 @@ public static class MovTagWriter
     public static byte[] Wrap(string type, byte[] payload) =>
         [.. BigEndian32(8 + payload.Length), .. AtomType(type), .. payload];
 
+    /// <summary>
+    /// The name Windows stores a star rating under, inside `Xtra`.
+    /// </summary>
+    public const string SharedUserRatingName = "WM/SharedUserRating";
+
+    /// <summary>
+    /// An `Xtra` atom carrying <paramref name="value"/> as the rating, keeping every other entry
+    /// the file already had.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// THIS IS THE RATING CONVENTION THIS WRITER PUTS IN AN MP4, and the choice is the user's
+    /// rather than this code's. Four conventions can carry one - `rate` inside `ilst`, a freeform
+    /// `----:com.apple.iTunes:RATING`, `rtng` (which is not a rating at all) and this - and only
+    /// this one is displayed by the operating system the files live on. It was measured, not
+    /// assumed: an entry hand-built at VARTYPE 19 in eight little-endian bytes reads back through
+    /// the Windows shell as stars, and the same value at VARTYPE 3 in four bytes reads back
+    /// "Unrated". So eight bytes at type 19 is what is written here, and nothing else.
+    /// </para>
+    /// <para>
+    /// EVERY OTHER ENTRY IS COPIED BYTE FOR BYTE RATHER THAN RE-ENCODED. An `Xtra` atom holds
+    /// whatever Windows Media Player and the Zune software put in it - WM/SubTitle, WM/Mood, a
+    /// ZuneCollectionID holding a 16-byte VT_CLSID GUID - and this writer understands exactly one
+    /// of those names. Re-serialising an entry whose value type it cannot decode would be
+    /// inventing bytes; splicing the old entry's declared span through unchanged cannot.
+    /// </para>
+    /// <para>
+    /// A WALK THAT CANNOT BE TRUSTED IS REFUSED, NOT REPAIRED. If an entry's declared size does
+    /// not fit the atom the old entries are not copied at all and the write throws, because the
+    /// alternative is writing a file whose `Xtra` is half the old one and half new - and the
+    /// reader, following ExifTool, stops its walk at the first bad size and would simply not see
+    /// the rating that was just written.
+    /// </para>
+    /// </remarks>
+    /// <param name="existing">The whole old `Xtra` atom including its header, or empty for none.</param>
+    /// <param name="value">The rating, 0 to 99, as Windows scales it.</param>
+    public static byte[] XtraAtom(ReadOnlySpan<byte> existing, ulong value)
+    {
+        if (value > 99)
+        {
+            throw new ArgumentOutOfRangeException(nameof(value), value,
+                "A Windows shared user rating runs from 0 to 99 - the shell writes 0, 1, 25, 50, "
+                + "75 and 99 for zero through five stars - and a wider value would be stored "
+                + "faithfully and then displayed as something nobody chose.");
+        }
+
+        var body = new List<byte>();
+
+        if (!existing.IsEmpty)
+            body.AddRange(XtraEntriesOtherThanTheRating(existing));
+
+        // The entry: its own size, the name length, the name, one value, and that value's length
+        // (which counts its own four bytes and the two type bytes, so eight bytes of data makes
+        // fourteen), the VARTYPE, and the data LITTLE-endian inside this big-endian container.
+        byte[] name = Encoding.ASCII.GetBytes(SharedUserRatingName);
+        int entrySize = 4 + 4 + name.Length + 4 + 4 + 2 + 8;
+
+        body.AddRange(BigEndian32(entrySize));
+        body.AddRange(BigEndian32(name.Length));
+        body.AddRange(name);
+        body.AddRange(BigEndian32(1));
+        body.AddRange(BigEndian32(4 + 2 + 8));
+        body.AddRange(BigEndian16(19));
+
+        byte[] little = new byte[8];
+        BinaryPrimitives.WriteUInt64LittleEndian(little, value);
+        body.AddRange(little);
+
+        return Wrap("Xtra", body.ToArray());
+    }
+
+    /// <summary>
+    /// The old atom's entries, verbatim, with any <c>WM/SharedUserRating</c> entry left out.
+    /// </summary>
+    /// <remarks>
+    /// The framing is the one MovMetadata.MovReadXtra reads, and deliberately the same bounds:
+    /// an entry is a 32-bit size including itself, a 32-bit name length, the name, and then the
+    /// value block. Nothing inside the value block is parsed here - only the entry's declared
+    /// span, because that is all a verbatim copy needs - but the name must be read to know
+    /// whether to drop the entry, and ExifTool's <c>nameLength + 18 &gt; size</c> bound is what
+    /// says a name length is believable.
+    /// </remarks>
+    private static List<byte> XtraEntriesOtherThanTheRating(ReadOnlySpan<byte> atom)
+    {
+        if (atom.Length < 8)
+        {
+            throw new ArgumentException(
+                $"An Xtra atom is at least its own eight-byte header and this one is "
+                + $"{atom.Length} bytes. Refusing to rewrite a rating into an atom that cannot "
+                + "be walked.", nameof(atom));
+        }
+
+        var kept = new List<byte>();
+        int at = 8;
+
+        while (atom.Length - at >= 8)
+        {
+            int entryStart = at;
+            int size = ReadBigEndian32(atom, at);
+            int nameLength = ReadBigEndian32(atom, at + 4);
+
+            if (size < 8 || entryStart + size > atom.Length || nameLength < 0
+                || nameLength + 18 > size)
+            {
+                throw new InvalidDataException(
+                    $"The Xtra atom's entry at byte {entryStart} declares a size of {size} and a "
+                    + $"name length of {nameLength}, which do not fit the {atom.Length}-byte "
+                    + "atom. The reader stops its walk at exactly this point, so writing a "
+                    + "rating after it would store a rating nothing can read. The file has not "
+                    + "been modified.");
+            }
+
+            string name = Encoding.UTF8.GetString(
+                atom.Slice(at + 8, nameLength)).TrimEnd('\0');
+
+            if (!string.Equals(name, SharedUserRatingName, StringComparison.Ordinal))
+                kept.AddRange(atom.Slice(entryStart, size));
+
+            at = entryStart + size;
+        }
+
+        return kept;
+    }
     /// <summary>A `free` atom of a given total length, which is slack and nothing else.</summary>
     public static byte[] FreeAtom(int totalLength)
     {

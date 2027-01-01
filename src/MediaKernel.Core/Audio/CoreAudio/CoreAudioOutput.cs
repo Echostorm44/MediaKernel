@@ -547,10 +547,10 @@ public sealed class CoreAudioOutput : IAudioOutput
     }
 
     /// <inheritdoc/>
-    public bool SetDevice(string deviceId)
+    public bool SetDevice(string? deviceId)
     {
         // Default output only - full device enumeration requires AudioHardware API
-        return deviceId == "default";
+        return deviceId is null or "default";
     }
 
     private void DisposeAudioUnit()

@@ -34,6 +34,82 @@ public interface IElementaryAudioSource : IDisposable
     TimeSpan Duration { get; }
 
     /// <summary>
+    /// Whether <see cref="Duration"/> was estimated rather than counted or declared.
+    /// </summary>
+    /// <remarks>
+    /// A DEFAULT IMPLEMENTATION BECAUSE ONLY ONE SOURCE CAN ANSWER YES. Every other elementary
+    /// format here either declares its length in a header or does not claim one at all. The MPEG
+    /// audio case is specific: no Xing and no VBRI header, with a bitrate that actually varies, so
+    /// the length follows only from a frame count. Putting this on the interface without a default
+    /// would be a dozen implementations of <c>false</c> for the benefit of one.
+    /// </remarks>
+    bool DurationIsEstimated => false;
+
+    /// <summary>
+    /// Whether the file states how long it is, so that one which ends early can be told from one
+    /// that is simply that long.
+    /// </summary>
+    bool DeclaresLength => Duration > TimeSpan.Zero && !DurationIsEstimated;
+
+    /// <summary>
+    /// Whether that statement counts samples rather than bytes, so that audio lost on the way
+    /// through the file shows as a difference from it.
+    /// </summary>
+    bool DeclaresSamples => false;
+
+    /// <summary>What each channel is, where the format says so. Null otherwise.</summary>
+    Audio.Ebur128ChannelRole[]? ChannelRoles => null;
+
+    /// <summary>
+    /// Bits a second of the coded audio, over the whole stream, or zero when it cannot be told.
+    /// </summary>
+    /// <param name="start">Where a tag in front of the audio ends, in bytes.</param>
+    /// <param name="end">Where the tags behind the audio begin.</param>
+    /// <remarks>
+    /// The default is for a file that holds audio and tags and nothing else. A format that also
+    /// stores pictures or other chunks beside its audio answers for itself.
+    /// </remarks>
+    double AverageBitRate(long start, long end)
+    {
+        (long from, long to) = AudioRegion(start, end);
+        return Duration > TimeSpan.Zero ? Math.Max(0, to - from) * 8.0 / Duration.TotalSeconds : 0;
+    }
+
+    /// <summary>
+    /// The bytes of the file that are coded audio, given the ones that are not tags.
+    /// </summary>
+    (long Start, long End) AudioRegion(long start, long end) => (start, end);
+
+    /// <summary>
+    /// Whether the file ends over a second before the audio its own header declares.
+    /// </summary>
+    /// <param name="start">Where a tag in front of the audio ends, in bytes.</param>
+    /// <param name="end">Where the tags behind the audio begin.</param>
+    /// <param name="fileLength">The length of the file.</param>
+    bool IsCutShort(long start, long end, long fileLength)
+    {
+        (long from, long to) = AudioRegion(start, end);
+        return EndsEarly(from, to - from, fileLength, Duration);
+    }
+
+    /// <summary>
+    /// What a writer that could not go back and fill in the size leaves there: ffmpeg all ones,
+    /// sox a little under two gigabytes. Neither is a length.
+    /// </summary>
+    internal static bool IsUnfilled(long declared) =>
+        declared is >= 0x7F00_0000 and <= 0x8000_0000 or >= 0xFFFF_F000 and <= 0xFFFF_FFFF;
+
+    /// <summary>Whether a declared run of bytes passes the end of the file by over a second.</summary>
+    protected static bool EndsEarly(long from, long declared, long fileLength, TimeSpan duration)
+    {
+        if (IsUnfilled(declared))
+            return false;
+
+        return declared > 0 && duration > TimeSpan.Zero
+            && from + declared - fileLength > declared / duration.TotalSeconds;
+    }
+
+    /// <summary>
     /// Returns the next frame, or null at end of stream.
     /// </summary>
     /// <remarks>
@@ -46,6 +122,25 @@ public interface IElementaryAudioSource : IDisposable
     /// payload has to copy it.
     /// </remarks>
     DemuxerPacket? ReadFrame();
+
+    /// <summary>
+    /// Whether a seek may read past packets without decoding them, up to the pre-roll before
+    /// the place asked for.
+    /// </summary>
+    /// <remarks>
+    /// True only where a packet states its own length and the decoder needs no more of the past
+    /// than <see cref="DecodePipeline"/>'s pre-roll gives it. It stays false for Shorten, whose
+    /// packets are slices of one continuous bitstream, for Musepack, whose scale factors are
+    /// deltas from the frame before, and for block-coded WAV, whose timestamps count blocks.
+    /// </remarks>
+    bool PacketsCanBeSkipped => false;
+
+    /// <summary>
+    /// Moves close to a position without reading what lies between, for a format where that can
+    /// be worked out. The next packet starts at or before the position and states its true time.
+    /// </summary>
+    /// <returns>False when the source did not move, which leaves the caller to read forward.</returns>
+    bool TrySeek(long targetTicks) => false;
 
     /// <summary>
     /// Bytes in one coded block, for a format whose decoder cannot work it out: ADPCM carries
@@ -88,8 +183,17 @@ internal sealed class MpegAudioSource(MpegAudioDemuxer demuxer) : IElementaryAud
     public int SampleRate => demuxer.SampleRate;
     public int ChannelCount => demuxer.ChannelCount;
     public TimeSpan Duration => demuxer.Duration;
+    public bool DurationIsEstimated => demuxer.DurationIsEstimated;
+    public bool PacketsCanBeSkipped => true;
+
     public DemuxerPacket? ReadFrame() => demuxer.ReadFrame();
     public void Dispose() => demuxer.Dispose();
+
+    public double AverageBitRate(long start, long end) => demuxer.AverageBitRate(end);
+    public (long Start, long End) AudioRegion(long start, long end) => (demuxer.FirstAudioFrame, end);
+    public bool DeclaresLength => demuxer.HasLengthHeader;
+    public bool DeclaresSamples => demuxer.HasLengthHeader;
+    public bool IsCutShort(long start, long end, long fileLength) => demuxer.IsCutShort(end);
 
     /// <summary>The LAME tag's encoder priming plus the MP3 decoder's own delay.</summary>
     public long StartSkipSamples => demuxer.StartSkipSamples;
@@ -101,6 +205,11 @@ internal sealed class AdtsAudioSource(AacDemuxer demuxer) : IElementaryAudioSour
     public int SampleRate => demuxer.SampleRate;
     public int ChannelCount => demuxer.ChannelCount;
     public TimeSpan Duration => demuxer.Duration;
+    public bool DurationIsEstimated => demuxer.DurationIsEstimated;
+    public bool DeclaresLength => false;
+    public bool PacketsCanBeSkipped => true;
+    public (long Start, long End) AudioRegion(long start, long end) => (demuxer.DataStart, end);
+
     public DemuxerPacket? ReadFrame() => demuxer.ReadFrame();
     public void Dispose() => demuxer.Dispose();
 }
@@ -125,6 +234,10 @@ internal sealed class Ac3AudioSource(Ac3Demuxer demuxer) : IElementaryAudioSourc
     public int SampleRate => demuxer.SampleRate;
     public int ChannelCount => demuxer.ChannelCount;
     public TimeSpan Duration => demuxer.Duration;
+    public bool DeclaresLength => false;
+    public bool PacketsCanBeSkipped => true;
+    public (long Start, long End) AudioRegion(long start, long end) => (demuxer.DataStart, end);
+
     public DemuxerPacket? ReadFrame() => demuxer.ReadFrame();
     public void Dispose() => demuxer.Dispose();
 }
@@ -193,6 +306,10 @@ internal sealed class WavAudioSource : IElementaryAudioSource
         if (CodecId == "adpcm_g726" && BitsPerCodedSample > 0)
             packetBytes = Math.Max(1, packetBytes / BitsPerCodedSample) * BitsPerCodedSample;
 
+        // BlockAlign means nothing here, and whoever writes one puts something else in it.
+        if (HoldsCodedFrames)
+            packetBytes = 4096;
+
         buffer = new byte[packetBytes];
     }
 
@@ -204,6 +321,12 @@ internal sealed class WavAudioSource : IElementaryAudioSource
     private bool IsBlockCoded =>
         (CodecId.StartsWith("adpcm", StringComparison.Ordinal) && CodecId != "adpcm_g726")
         || CodecId is "gsm" or "gsm_ms";
+
+    /// <summary>
+    /// Whether this is a run of coded frames that packets cut anywhere, which wavdec.c has
+    /// parsed (<c>AVSTREAM_PARSE_FULL_RAW</c>). MPEG audio never gets here.
+    /// </summary>
+    internal bool HoldsCodedFrames => CodecId is "aac" or "ac3" or "eac3" or "dts";
 
     public string CodecId { get; }
 
@@ -221,6 +344,12 @@ internal sealed class WavAudioSource : IElementaryAudioSource
     public int BitsPerCodedSample { get; }
 
     public TimeSpan Duration => TimeSpan.FromSeconds(demuxer.DurationSeconds);
+
+    public bool DeclaresLength => Duration > TimeSpan.Zero
+        && AudioRegion(0, 0) is var (from, to) && !IElementaryAudioSource.IsUnfilled(to - from);
+
+    public Audio.Ebur128ChannelRole[]? ChannelRoles =>
+        Audio.ChannelRoles.FromMask(demuxer.Format.ChannelMask, ChannelCount);
 
     /// <summary>
     /// The ffmpeg codec name for a WAV format chunk: <c>ff_wav_codec_get_id</c> over
@@ -267,15 +396,40 @@ internal sealed class WavAudioSource : IElementaryAudioSource
               + "codec to name. Reading it as PCM would produce noise rather than an error.");
     }
 
+    public bool TrySeek(long targetTicks)
+    {
+        // Samples and blocks are the same thing only for PCM; see ReadFrame.
+        if (IsBlockCoded || HoldsCodedFrames || CodecId == "adpcm_g726" || SampleRate <= 0)
+            return false;
+
+        long frame = targetTicks * SampleRate / TimeSpan.TicksPerSecond;
+        if (!demuxer.SeekToSample(frame))
+            return false;
+
+        samplesRead = demuxer.CurrentSamplePosition;
+        return true;
+    }
+
+    /// <summary>Of the data chunk, as far as the file really holds it.</summary>
+    public (long Start, long End) AudioRegion(long start, long end) => (demuxer.DataChunkOffset, Math.Min(end, demuxer.DataChunkOffset + demuxer.DataChunkSize));
+
+    public bool IsCutShort(long start, long end, long fileLength) =>
+        IElementaryAudioSource.EndsEarly(demuxer.DataChunkOffset, demuxer.DataChunkSize, fileLength, Duration);
+
     public DemuxerPacket? ReadFrame()
     {
-        int read = demuxer.ReadSamples(buffer);
+        int read = HoldsCodedFrames ? demuxer.ReadBytes(buffer) : demuxer.ReadSamples(buffer);
         if (read <= 0) return null;
 
         // For a block-coded stream bytesPerFrame is a whole block, so this counts blocks and
         // the timestamps below are in blocks rather than samples. They stay monotonic, and a
         // packet's own sample count comes from the decoder.
         long frames = read / bytesPerFrame;
+
+        // AC-3, DTS and AAC are a run of bytes here, and only the byte rate says how long one is.
+        if (HoldsCodedFrames && demuxer.Format.BytesPerSecond > 0)
+            frames = read * (long)SampleRate / demuxer.Format.BytesPerSecond;
+
         long ptsTicks = SampleRate > 0
             ? samplesRead * TimeSpan.TicksPerSecond / SampleRate
             : 0;
@@ -328,6 +482,11 @@ internal sealed class AiffAudioSource : IElementaryAudioSource
     public TimeSpan Duration => SampleRate > 0
         ? TimeSpan.FromSeconds((double)demuxer.Info.NumSampleFrames / SampleRate)
         : TimeSpan.Zero;
+
+    public Audio.Ebur128ChannelRole[]? ChannelRoles => demuxer.ChannelRoles;
+
+    /// <summary>Of the sound chunk alone.</summary>
+    public (long Start, long End) AudioRegion(long start, long end) => (demuxer.Info.DataOffset, demuxer.Info.DataOffset + demuxer.Info.DataSize);
 
     /// <summary>
     /// The ffmpeg codec name for an AIFF COMM chunk. AIFF-C names its compression in a four
@@ -387,6 +546,16 @@ internal sealed class AiffAudioSource : IElementaryAudioSource
         }
     }
 
+    public bool TrySeek(long targetTicks)
+    {
+        if (SampleRate <= 0
+            || !demuxer.SeekToSampleFrame(targetTicks * SampleRate / TimeSpan.TicksPerSecond))
+            return false;
+
+        samplesRead = demuxer.CurrentSampleFrame;
+        return true;
+    }
+
     public DemuxerPacket? ReadFrame()
     {
         int read = demuxer.ReadSamples(buffer);
@@ -401,7 +570,7 @@ internal sealed class AiffAudioSource : IElementaryAudioSource
         samplesRead += frames;
 
         return new DemuxerPacket(
-            0, ptsTicks, ptsTicks, durationTicks, true, buffer.AsSpan(0, read).ToArray());
+            0, ptsTicks, ptsTicks, durationTicks, true, buffer.AsMemory(0, read));
     }
 
     public void Dispose() => demuxer.Dispose();
@@ -460,6 +629,16 @@ internal sealed class AuAudioSource : IElementaryAudioSource
           + "decoder, and reading one as linear PCM would produce noise rather than an error."),
     };
 
+    public bool TrySeek(long targetTicks)
+    {
+        if (SampleRate <= 0
+            || !demuxer.SeekToSampleFrame(targetTicks * SampleRate / TimeSpan.TicksPerSecond))
+            return false;
+
+        samplesRead = demuxer.CurrentSampleFrame;
+        return true;
+    }
+
     public DemuxerPacket? ReadFrame()
     {
         int read = demuxer.ReadSamples(buffer);
@@ -471,7 +650,7 @@ internal sealed class AuAudioSource : IElementaryAudioSource
         samplesRead += frames;
 
         return new DemuxerPacket(
-            0, ptsTicks, ptsTicks, durationTicks, true, buffer.AsSpan(0, read).ToArray());
+            0, ptsTicks, ptsTicks, durationTicks, true, buffer.AsMemory(0, read));
     }
 
     public void Dispose() => demuxer.Dispose();
@@ -497,9 +676,22 @@ internal sealed class AuAudioSource : IElementaryAudioSource
 /// </remarks>
 internal sealed class FlacAudioSource : IElementaryAudioSource
 {
+    /// <summary>
+    /// The sample depth from STREAMINFO, which is where FLAC states it and the only place.
+    /// </summary>
+    /// <remarks>
+    /// Left at the interface's default of zero until the lossless trimmer asked for it and was
+    /// told a 16-bit FLAC had no bit depth. A FLAC frame header may leave the depth as "see
+    /// STREAMINFO", so the header chain is the only answer - and this class already holds it.
+    /// </remarks>
+    public int BitsPerCodedSample => streamInfo.BitsPerSample;
+
     private readonly Stream stream;
     private readonly FlacStreamInfo streamInfo;
-    private readonly FlacParser parser;
+    private readonly CodecStreamInfo codecStreamInfo;
+    private readonly long audioStart;
+    private FlacParser parser;
+    private bool clockFromHeader;
     private readonly byte[] readBuffer = new byte[16 * 1024];
     private long samplesEmitted;
     private bool endOfStream;
@@ -508,7 +700,9 @@ internal sealed class FlacAudioSource : IElementaryAudioSource
     {
         this.stream = stream;
         streamInfo = file.StreamInfo;
-        parser = new FlacParser(ToCodecStreamInfo(streamInfo));
+        codecStreamInfo = ToCodecStreamInfo(streamInfo);
+        parser = new FlacParser(codecStreamInfo);
+        audioStart = stream.CanSeek ? stream.Position : 0;
 
         // The header chain, for the decoder. The stream is positioned at the first frame.
         CodecPrivate = new byte[file.AudioDataOffset];
@@ -546,6 +740,48 @@ internal sealed class FlacAudioSource : IElementaryAudioSource
 
     public TimeSpan Duration => streamInfo.Duration;
 
+    public bool DeclaresSamples => true;
+
+    /// <summary>From the first frame, because the pictures are in the chain before it.</summary>
+    public (long Start, long End) AudioRegion(long start, long end) => (audioStart, end);
+
+    /// <summary>
+    /// STREAMINFO counts samples and not bytes, so the last frame of the file is asked for its number.
+    /// </summary>
+    public bool IsCutShort(long start, long end, long fileLength)
+    {
+        long total = (long)streamInfo.TotalSamples;
+        if (total <= 0 || SampleRate <= 0 || end <= audioStart)
+            return false;
+
+        int size = Math.Clamp((int)streamInfo.MaxFrameSize * 2, 64 * 1024, 1024 * 1024);
+        byte[] window = System.Buffers.ArrayPool<byte>.Shared.Rent(size);
+        long resume = stream.Position;
+
+        try
+        {
+            stream.Position = Math.Max(audioStart, end - size);
+            int want = (int)Math.Min(size, end - stream.Position);
+            int read = stream.ReadAtLeast(window.AsSpan(0, want), want, throwOnEndOfStream: false);
+
+            for (int i = read - LongestHeader; i >= 0; i--)
+            {
+                if (IsFrame(window.AsSpan(i, read - i), out var header)
+                    && FirstSampleOf(header) is var first && first < total)
+                {
+                    return total - first - header.BlockSize > SampleRate;
+                }
+            }
+
+            return false;
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(window);
+            stream.Position = resume;
+        }
+    }
+
     public DemuxerPacket? ReadFrame()
     {
         while (true)
@@ -576,6 +812,116 @@ internal sealed class FlacAudioSource : IElementaryAudioSource
             pendingOffset = 0;
         }
     }
+
+    public bool PacketsCanBeSkipped => true;
+
+    /// <summary>
+    /// Bisects the file on the sample number every FLAC frame header states.
+    /// </summary>
+    /// <remarks>
+    /// A SEEKTABLE is optional, commonly absent and sometimes wrong, and the frame headers are
+    /// neither. A header is believed when it carries the right CRC-8, agrees with STREAMINFO and
+    /// numbers itself between its neighbours. A false one that passed all three would cost some
+    /// decoding and not the position, because the clock is taken again from the first frame the
+    /// parser proves with a CRC-16.
+    /// </remarks>
+    public bool TrySeek(long targetTicks)
+    {
+        if (!stream.CanSeek || SampleRate <= 0)
+            return false;
+
+        const int closeEnough = 64 * 1024;
+        long target = targetTicks * SampleRate / TimeSpan.TicksPerSecond;
+        long low = audioStart, high = stream.Length;
+        long lowSample = 0;
+        long highSample = streamInfo.TotalSamples > 0 ? (long)streamInfo.TotalSamples : long.MaxValue;
+        byte[] window = System.Buffers.ArrayPool<byte>.Shared.Rent(closeEnough);
+
+        try
+        {
+            while (high - low > closeEnough)
+            {
+                long middle = low + (high - low) / 2;
+                if (!FindFrame(window.AsSpan(0, closeEnough), middle, high, lowSample, highSample,
+                               out long at, out long sample))
+                {
+                    high = middle;
+                }
+                else if (sample <= target)
+                {
+                    low = at;
+                    lowSample = sample;
+                }
+                else
+                {
+                    high = middle;
+                    highSample = sample;
+                }
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(window);
+        }
+
+        stream.Position = low;
+        parser = new FlacParser(codecStreamInfo);
+        pending = default;
+        pendingOffset = 0;
+        endOfStream = false;
+        clockFromHeader = true;
+        return true;
+    }
+
+    private bool FindFrame(Span<byte> window, long from, long limit, long lowSample,
+                           long highSample, out long at, out long sample)
+    {
+        while (from < limit)
+        {
+            stream.Position = from;
+            int want = (int)Math.Min(window.Length, limit - from);
+            int read = stream.ReadAtLeast(window[..want], want, throwOnEndOfStream: false);
+
+            for (int i = 0; i + LongestHeader <= read; i++)
+            {
+                if (!IsFrame(window[i..read], out var header))
+                    continue;
+
+                long number = FirstSampleOf(header);
+                if (number < lowSample || number > highSample)
+                    continue;
+
+                at = from + i;
+                sample = number;
+                return true;
+            }
+
+            if (read < want || read <= LongestHeader)
+                break;
+            from += read - LongestHeader + 1;
+        }
+
+        at = sample = 0;
+        return false;
+    }
+
+    private const int LongestHeader = 16;
+
+    /// <summary>Whether a frame header with the right CRC, agreeing with STREAMINFO, begins here.</summary>
+    private bool IsFrame(ReadOnlySpan<byte> at, out MediaKernel.Core.Codecs.Audio.Flac.FlacFrameHeader header)
+    {
+        header = default;
+        return at[0] == 0xFF && (at[1] & 0xFE) == 0xF8
+            && FlacDecoder.ParseFrameHeader(at, codecStreamInfo, out header, out _)
+            && header.SampleRate == codecStreamInfo.SampleRate
+            && header.ChannelCount == codecStreamInfo.ChannelCount
+            && header.BitsPerSample == codecStreamInfo.BitsPerSample;
+    }
+
+    /// <summary>A fixed-block-size stream numbers its frames, a variable one its samples.</summary>
+    private long FirstSampleOf(in MediaKernel.Core.Codecs.Audio.Flac.FlacFrameHeader header) => header.VariableBlockSize
+        ? (long)header.FrameOrSampleNumber
+        : (long)header.FrameOrSampleNumber * streamInfo.MaxBlockSize;
 
     private Memory<byte> pending;
     private int pendingOffset;
@@ -616,6 +962,11 @@ internal sealed class FlacAudioSource : IElementaryAudioSource
     private DemuxerPacket MakePacket(ReadOnlyMemory<byte> frame)
     {
         long blockSize = parser.CurrentFrameHeader.BlockSize;
+        if (clockFromHeader)
+        {
+            samplesEmitted = FirstSampleOf(parser.CurrentFrameHeader);
+            clockFromHeader = false;
+        }
         long ptsTicks = SampleRate > 0 ? samplesEmitted * TimeSpan.TicksPerSecond / SampleRate : 0;
         long durationTicks = SampleRate > 0 ? blockSize * TimeSpan.TicksPerSecond / SampleRate : 0;
         samplesEmitted += blockSize;
@@ -708,6 +1059,8 @@ internal sealed class DtsAudioSource : IElementaryAudioSource
     /// <see cref="TimeSpan.Zero"/> means to every caller of this interface.
     /// </summary>
     public TimeSpan Duration => TimeSpan.Zero;
+
+    public bool PacketsCanBeSkipped => true;
 
     public DemuxerPacket? ReadFrame()
     {
@@ -1004,6 +1357,8 @@ internal sealed class CafAudioSource : IElementaryAudioSource
 
     public byte[]? CodecPrivate => caf.Extradata;
 
+    public Audio.Ebur128ChannelRole[]? ChannelRoles => caf.ChannelRoles;
+
     /// <summary>Encoder delay in sample frames, zero when the file declares none.</summary>
     public int InitialPadding => caf.InitialPadding;
 
@@ -1013,6 +1368,9 @@ internal sealed class CafAudioSource : IElementaryAudioSource
     public TimeSpan Duration => caf.SampleRate > 0 && caf.StreamDuration > 0
         ? TimeSpan.FromSeconds(caf.StreamDuration / (double)caf.SampleRate)
         : TimeSpan.Zero;
+
+    /// <summary>Of the data chunk alone.</summary>
+    public (long Start, long End) AudioRegion(long start, long end) => (caf.DataStart, caf.DataSize > 0 ? caf.DataStart + caf.DataSize : end);
 
     public DemuxerPacket? ReadFrame()
     {
@@ -1212,6 +1570,16 @@ internal sealed class TtaAudioSource : IElementaryAudioSource
         ? TimeSpan.FromSeconds(tta.NbSamples / (double)tta.SampleRate)
         : TimeSpan.Zero;
 
+    public bool DeclaresSamples => true;
+
+    /// <summary>The frames, which the seek table in front of them measures.</summary>
+    public (long Start, long End) AudioRegion(long start, long end) => tta.FrameRegion;
+
+    public bool PacketsCanBeSkipped => true;
+
+    public bool TrySeek(long targetTicks) => tta.SampleRate > 0 && tta.CanSeek
+        && tta.ReadSeek(targetTicks * tta.SampleRate / TimeSpan.TicksPerSecond);
+
     public DemuxerPacket? ReadFrame()
     {
         if (!tta.ReadPacket(ref buffer, out int size, out long dts, out int duration))
@@ -1274,6 +1642,12 @@ internal sealed class WavPackAudioSource : IElementaryAudioSource
         ? TimeSpan.FromSeconds(wv.TotalSamples / (double)wv.SampleRate)
         : TimeSpan.Zero;
 
+    public bool DeclaresSamples => true;
+
+    public Audio.Ebur128ChannelRole[]? ChannelRoles => Audio.ChannelRoles.FromMask(wv.ChannelMask, ChannelCount);
+
+    public bool PacketsCanBeSkipped => true;
+
     public DemuxerPacket? ReadFrame()
     {
         if (!wv.ReadPacket(ref buffer, out int size, out long pts, out int duration))
@@ -1335,9 +1709,22 @@ internal sealed class ApeAudioSource : IElementaryAudioSource
     /// <summary>Version, compression level and format flags. The decoder refuses without it.</summary>
     public byte[]? CodecPrivate => ape.Extradata;
 
+    public bool DeclaresSamples => true;
+
     public TimeSpan Duration => ape.SampleRate > 0 && ape.Duration > 0
         ? TimeSpan.FromSeconds(ape.Duration / (double)ape.SampleRate)
         : TimeSpan.Zero;
+
+    /// <summary>From the first frame, past the seek table and the stored WAV header.</summary>
+    public (long Start, long End) AudioRegion(long start, long end) => (ape.FirstFramePosition, end);
+
+    /// <summary>The seek table says where every frame begins; the last must be in the file.</summary>
+    public bool IsCutShort(long start, long end, long fileLength) => ape.LastFramePosition >= fileLength;
+
+    public bool PacketsCanBeSkipped => true;
+
+    public bool TrySeek(long targetTicks) => ape.SampleRate > 0
+        && ape.Seek(targetTicks * ape.SampleRate / TimeSpan.TicksPerSecond, out _);
 
     public DemuxerPacket? ReadFrame()
     {
@@ -1399,6 +1786,8 @@ internal sealed class MpcAudioSource : IElementaryAudioSource
 
     public byte[]? CodecPrivate => mpc.Extradata;
 
+    public bool DeclaresSamples => true;
+
     public TimeSpan Duration => mpc.SampleRate > 0 && mpc.Duration > 0
         ? TimeSpan.FromSeconds(mpc.Duration / (double)mpc.SampleRate)
         : TimeSpan.Zero;
@@ -1455,6 +1844,8 @@ internal sealed class Mpc8AudioSource : IElementaryAudioSource
     public int BitsPerCodedSample => mpc8.BitsPerCodedSample;
 
     public byte[]? CodecPrivate => mpc8.Extradata;
+
+    public bool DeclaresSamples => true;
 
     public TimeSpan Duration => mpc8.SampleRate > 0 && mpc8.Duration > 0
         ? TimeSpan.FromSeconds(mpc8.Duration / (double)mpc8.SampleRate)
@@ -1522,9 +1913,14 @@ internal sealed class DsfAudioSource : IElementaryAudioSource
     /// <summary>None. The bit order is carried by the codec id instead.</summary>
     public byte[]? CodecPrivate => null;
 
+    /// <summary>The data chunk. The ID3v2 tag is behind it, where no other format has one.</summary>
+    public (long Start, long End) AudioRegion(long start, long end) => dsf.DataRegion;
+
     public TimeSpan Duration => dsf.SampleRate > 0 && dsf.Duration > 0
         ? TimeSpan.FromSeconds(dsf.Duration / (double)dsf.SampleRate)
         : TimeSpan.Zero;
+
+    public bool PacketsCanBeSkipped => true;
 
     public DemuxerPacket? ReadFrame()
     {

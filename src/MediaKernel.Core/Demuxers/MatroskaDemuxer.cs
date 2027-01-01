@@ -65,6 +65,9 @@ public sealed class MatroskaDemuxer : IDisposable
     
     private long segmentStartPosition;
     private long segmentDataSize;
+
+    /// <summary>Where the file ends by what its segment says, or 0 when it does not say.</summary>
+    internal long DeclaredEnd { get; private set; }
     private ulong timestampScale = 1_000_000; // Default: 1ms
     private double durationMs;
     private string? title;
@@ -450,6 +453,7 @@ public sealed class MatroskaDemuxer : IDisposable
 
         segmentStartPosition = inputStream.Position;
         segmentDataSize = (long)header.DataSize;
+        DeclaredEnd = header.IsUnknownSize ? 0 : segmentStartPosition + segmentDataSize;
 
         // Parse segment children until we have tracks
         long segmentEnd = header.IsUnknownSize 
@@ -2175,6 +2179,8 @@ public sealed class MatroskaTrack
             "A_EAC3" => "eac3",
             "A_FLAC" => "flac",
             "A_MPEG/L3" => "mp3",
+            "A_MPEG/L2" => "mp2",
+            "A_MPEG/L1" => "mp1",
 
             // Raw PCM. matroska.c lists one row per width against the same codec id string,
             // and matroskadec.c then picks the width from BitDepth - the string alone does not

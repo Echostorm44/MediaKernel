@@ -146,6 +146,12 @@ public sealed class ApeDemuxer
     /// </remarks>
     public byte[] Extradata { get; private set; } = [];
 
+    /// <summary>Where the audio begins, in bytes.</summary>
+    public long FirstFramePosition => frames.Length > 0 ? frames[0].Pos : 0;
+
+    /// <summary>Where the last frame begins, by the seek table.</summary>
+    public long LastFramePosition => frames.Length > 0 ? frames[^1].Pos : 0;
+
     /// <summary>
     /// <c>ape_probe</c>: the MAC magic and a version in range.
     /// </summary>

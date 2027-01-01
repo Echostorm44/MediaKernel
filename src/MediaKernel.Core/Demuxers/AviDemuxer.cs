@@ -36,6 +36,12 @@ public sealed class AviDemuxer : IDisposable
     /// <summary><c>riff_end</c> - where the RIFF header says the file ends.</summary>
     private long declaredRiffEnd;
 
+    /// <summary>
+    /// Where the first RIFF chunk ends by its own size, or 0 when that was never filled in. A
+    /// large file has more of them behind it.
+    /// </summary>
+    internal long DeclaredEnd => declaredRiffEnd is > 8 and < uint.MaxValue ? declaredRiffEnd : 0;
+
     /// <summary><c>io_fsize</c> - where it actually ends.</summary>
     private long fileLength;
     private readonly List<AviIndexEntry> index = new();

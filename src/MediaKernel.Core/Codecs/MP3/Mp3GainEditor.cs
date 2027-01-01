@@ -1,4 +1,5 @@
 using MediaKernel.Core.Demuxers;
+using MediaKernel.Core.Metadata;
 
 namespace MediaKernel.Core.Codecs.MP3;
 
@@ -18,6 +19,12 @@ public sealed class Mp3GainResult
 
     /// <summary>Granules whose gain field was changed.</summary>
     public int GranulesChanged { get; init; }
+
+    /// <summary>
+    /// Granules left alone because there is nothing in them to hear: they hold no bits, which is how
+    /// silence is stored, or their gain is 0.
+    /// </summary>
+    public int GranulesEmpty { get; init; }
 
     /// <summary>
     /// Frames deliberately left alone because they carry no audio.
@@ -50,6 +57,12 @@ public sealed class Mp3GainResult
 /// Nothing is decoded and nothing is re-encoded. The Huffman-coded samples are untouched; only
 /// the exponent applied to them changes, which is why this is reversible to the byte and why
 /// <c>+N</c> followed by <c>-N</c> restores the original file exactly.
+/// </para>
+/// <para>
+/// <b>The whole file, or none of it.</b> Of 1,613 MP3s in a real collection 87 have something
+/// between their frames that is not one, at the start or in the middle, and every player steps
+/// over it. So does this: stopping there would leave the rest of the song at its old volume.
+/// Where a frame carries a checksum, it is changed along with what it is over.
 /// </para>
 /// <para>
 /// <b>It is all-or-nothing, deliberately.</b> <c>global_gain</c> is eight bits, so a granule
@@ -162,19 +175,22 @@ public static class Mp3GainEditor
         {
             for (int g = 0; g < frame.GranuleCount; g++)
             {
+                if (frame.IsEmpty(mp3, g))
+                    continue;
+
                 int bitOffset = frame.GainBitOffset(g);
                 int gain = ReadBits(mp3, frame.SideInfoStart, bitOffset, 8);
                 int adjusted = gain + steps;
 
-                if (adjusted is < 0 or > 255)
+                if (adjusted is < 1 or > 255)
                 {
                     return new Mp3GainResult
                     {
                         Applied = false,
                         RefusedBecause =
                             $"granule {g} of the frame at byte {frame.FrameStart} has global_gain {gain}, " +
-                            $"and {steps:+0;-0} steps would put it at {adjusted}, outside the eight bits the " +
-                            "field has. Clamping it would make the change irreversible and would alter the " +
+                            $"and {steps:+0;-0} steps would put it at {adjusted}, outside the 1 to 255 the " +
+                            "field has for sound. Clamping it would make the change irreversible and would alter the " +
                             "relative level of part of the file, so the whole pass is refused.",
                         FramesSeen = frames.Count,
                         FramesSkipped = skippedFrames,
@@ -186,14 +202,32 @@ public static class Mp3GainEditor
         }
 
         int changed = 0;
+        int empty = 0;
         foreach (var frame in frames)
         {
+            int before = frame.HasCrc ? Crc(mp3, frame) : 0;
+
             for (int g = 0; g < frame.GranuleCount; g++)
             {
+                if (frame.IsEmpty(mp3, g))
+                {
+                    empty++;
+                    continue;
+                }
+
                 int bitOffset = frame.GainBitOffset(g);
                 int gain = ReadBits(mp3, frame.SideInfoStart, bitOffset, 8);
                 WriteBits(mp3, frame.SideInfoStart, bitOffset, 8, gain + steps);
                 changed++;
+            }
+
+            // Changed by what the edit changes it by, and not worked out anew: one that was right
+            // stays right, and one that was wrong comes back as it was when this is undone.
+            if (frame.HasCrc)
+            {
+                int difference = before ^ Crc(mp3, frame);
+                mp3[frame.FrameStart + 4] ^= (byte)(difference >> 8);
+                mp3[frame.FrameStart + 5] ^= (byte)difference;
             }
         }
 
@@ -204,6 +238,7 @@ public static class Mp3GainEditor
             FramesSeen = frames.Count,
             FramesSkipped = skippedFrames,
             GranulesChanged = changed,
+            GranulesEmpty = empty,
             AppliedDb = steps * DecibelsPerStep
         };
     }
@@ -218,6 +253,16 @@ public static class Mp3GainEditor
         public int GranuleCount { get; init; }
         public int HeaderBits { get; init; }
         public int GranuleBits { get; init; }
+        public int SideInfoSize { get; init; }
+        public bool HasCrc { get; init; }
+
+        /// <summary>
+        /// Whether a granule holds nothing to hear: no bits, by its part2_3_length, or a gain of 0,
+        /// which is over 300 dB down. No edit may arrive at 0, so that undoing one meets the same.
+        /// </summary>
+        public bool IsEmpty(ReadOnlySpan<byte> mp3, int index) =>
+            ReadBits(mp3, SideInfoStart, HeaderBits + index * GranuleBits, 12) == 0
+            || ReadBits(mp3, SideInfoStart, GainBitOffset(index), 8) == 0;
 
         /// <summary>Bit offset of granule <paramref name="index"/>'s global_gain within the side info.</summary>
         public int GainBitOffset(int index) =>
@@ -225,29 +270,94 @@ public static class Mp3GainEditor
     }
 
     /// <summary>
+    /// A frame's CRC-16, over the last two bytes of its header and its side information.
+    /// </summary>
+    private static int Crc(ReadOnlySpan<byte> mp3, in FrameLayout frame)
+    {
+        int crc = Over(0xFFFF, mp3.Slice(frame.FrameStart + 2, 2));
+        return Over(crc, mp3.Slice(frame.SideInfoStart, frame.SideInfoSize));
+
+        static int Over(int crc, ReadOnlySpan<byte> bytes)
+        {
+            foreach (byte b in bytes)
+            {
+                crc ^= b << 8;
+                for (int i = 0; i < 8; i++)
+                    crc = (crc & 0x8000) != 0 ? ((crc << 1) ^ 0x8005) & 0xFFFF : crc << 1;
+            }
+            return crc;
+        }
+    }
+
+    /// <summary>
+    /// Where the audio goes on after something that is not a frame, or the end when it does not:
+    /// at three frames in a row of one kind, as the demuxer asks for too.
+    /// </summary>
+    private static int FindFrames(ReadOnlySpan<byte> audio, int from, Mp3FrameHeader? like)
+    {
+        for (int at = from; at + 4 <= audio.Length; at++)
+        {
+            int next = audio[at..].IndexOf((byte)0xFF);
+            if (next < 0)
+                break;
+            at += next;
+
+            int position = at, found = 0;
+            Mp3FrameHeader? kind = like;
+            while (found < 3 && position + 4 <= audio.Length
+                   && Mp3FrameParser.TryParseHeader(audio.Slice(position, 4), out var header)
+                   && header.FrameSize > 0 && (kind is null || IsSameKind(kind.Value, header)))
+            {
+                kind = header;
+                position += header.FrameSize;
+                found++;
+            }
+
+            // The last one or two of a file have none behind them to vouch for them.
+            if (found == 3 || (found > 0 && position == audio.Length))
+                return at;
+        }
+        return audio.Length;
+    }
+
+    private static bool IsSameKind(in Mp3FrameHeader a, in Mp3FrameHeader b) =>
+        a.Version == b.Version && a.Layer == b.Layer && a.SampleRate == b.SampleRate;
+
+    private static unsafe int AudioEnd(ReadOnlySpan<byte> mp3)
+    {
+        fixed (byte* start = mp3)
+        {
+            using var stream = new UnmanagedMemoryStream(start, mp3.Length);
+            return (int)TrailingTags.Locate(stream).AudioEnd;
+        }
+    }
+
+    /// <summary>
     /// Walks the file and records each Layer III frame's side-info geometry.
     /// </summary>
-    /// <remarks>
-    /// Refuses rather than skips on anything it does not understand. A levelling pass that
-    /// quietly left some frames alone would produce a file whose volume changes partway through,
-    /// and the plan's round-trip check would not necessarily catch it — the untouched frames
-    /// round-trip perfectly.
-    /// </remarks>
     private static bool TryMapFrames(ReadOnlySpan<byte> mp3, List<FrameLayout> frames,
                                      out int skipped, out string? failure)
     {
         failure = null;
         skipped = 0;
         int position = SkipId3(mp3);
+        mp3 = mp3[..Math.Max(position, AudioEnd(mp3))];
+        position = FindFrames(mp3, position, null);
+        Mp3FrameHeader? kind = null;
+        int resumeAt = position + 1;
 
         while (position + 4 <= mp3.Length)
         {
-            if (!Mp3FrameParser.TryParseHeader(mp3.Slice(position, 4), out var header))
+            if (!Mp3FrameParser.TryParseHeader(mp3.Slice(position, 4), out var header)
+                || (kind is { } first && !IsSameKind(first, header)))
             {
-                // Could be a trailing ID3v1 tag, an APE tag, or padding after the audio. Anything
-                // that is not a frame header ends the audio as far as this is concerned.
-                break;
+                // The frame before may have been cut off, and the next one begins inside what it
+                // says is its own. Its side information is spoken for.
+                position = FindFrames(mp3, resumeAt, kind);
+                resumeAt = position + 1;
+                continue;
             }
+            kind = header;
 
             if (header.Layer != MpegLayer.Layer3)
             {
@@ -273,6 +383,7 @@ public static class Mp3GainEditor
             int sideInfoStart = position + header.HeaderSize;
             if (sideInfoStart + sideInfoSize > mp3.Length)
                 break;
+            resumeAt = sideInfoStart + sideInfoSize;
 
             // The Xing/Info/VBRI header frame is a real, decodable frame that carries no audio:
             // its side info is all zeroes, so every granule's global_gain is 0. Lowering the
@@ -302,6 +413,8 @@ public static class Mp3GainEditor
                 SideInfoStart = sideInfoStart,
                 GranuleCount = granuleCount,
                 HeaderBits = headerBits,
+                SideInfoSize = sideInfoSize,
+                HasCrc = header.HasCrc,
                 GranuleBits = isMpeg1 ? Mpeg1GranuleBits : Mpeg2GranuleBits
             });
 

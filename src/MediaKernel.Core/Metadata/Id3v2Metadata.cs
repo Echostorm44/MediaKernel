@@ -13,10 +13,18 @@
 //
 // THE THREE THINGS A READER HAS TO GET RIGHT AND USUALLY DOES NOT
 //
-// 1. Unsynchronisation is per FRAME and the frame size counts the escaped bytes. ffmpeg reads
-//    `tlen` bytes and de-escapes them in place (id3v2.c:998), so the stored length is the one in
-//    the header and the frame headers themselves are never escaped. Treating it as a whole-tag
-//    transform leaves every size describing a buffer that no longer exists.
+// 1. Unsynchronisation is per FRAME IN ID3v2.4 and the frame size counts the escaped bytes.
+//    ffmpeg reads `tlen` bytes and de-escapes them in place (id3v2.c:998) for every version, so
+//    the stored length is the one in the header and the frame headers themselves are never
+//    escaped. Treating THAT as a whole-tag transform leaves every size describing a buffer that
+//    no longer exists.
+//
+//    ID3v2.3 IS THE OTHER WAY ROUND AND THIS READER NOW SAYS SO, which is its one deliberate
+//    divergence from ffmpeg: v2.3 has no per-frame flag, the header bit means the whole tag was
+//    escaped, and the sizes describe the data once the escapes come out. One file in the user's
+//    15,382 tagged MP3s is like that, and read ffmpeg's way a single 0xFF 0x00 pair cost it nine
+//    of its fifteen frames. See WholeTagUnsynchronisation, which takes that reading only when it
+//    accounts for more of the tag, so nothing ffmpeg reads correctly reads differently here.
 // 2. A v2.4 frame size is supposed to be sync-safe and some encoders write a v2.3 size instead.
 //    ffmpeg does not guess: it looks at where the NEXT frame header would land under each reading
 //    and takes whichever one points at something that looks like a frame id.
@@ -25,6 +33,7 @@
 //    are swapped on the way through.
 
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
@@ -43,8 +52,52 @@ public static class Id3v2Metadata
         public byte[]? AttachedPicture { get; set; }
         public string? AttachedPictureMimeType { get; set; }
 
+        /// <summary>What the file declares about each picture, without the pictures. See PictureSummary.</summary>
+        public List<PictureSummary> PictureSummaries { get; } = new();
+
+        /// <summary>
+        /// EVERY picture in the tag, with its bytes, when the payloads were read at all.
+        /// </summary>
+        /// <remarks>
+        /// <see cref="AttachedPicture"/> is the FIRST picture and the one field a player needs.
+        /// This list exists because a writer needs the rest: a read-modify-write that knows only
+        /// the first picture writes back only the first picture, and types it front cover because
+        /// that is all a lone byte array can say. Measured over the user's libraries, that cost
+        /// 3,291 picture frames in the music and 5,741 in the audiobooks their stated type - 3,275
+        /// of them typed "other" and 14 a back cover - and destroyed every picture after the first
+        /// in 121 files, one of them a single track carrying four.
+        ///
+        /// A frame whose payload is EMPTY is not in here, because it is not a picture: 5,417 APIC
+        /// frames in the audiobooks carry a MIME type, a type byte and no image, and a tag writer
+        /// that reproduced them would be preserving a frame that displays as a broken cover.
+        /// </remarks>
+        public List<EmbeddedPicture> Pictures { get; } = new();
+
         /// <summary>The CHAP frames, in the order the file carries them.</summary>
         public List<Id3Chapter> Chapters { get; } = new();
+
+        /// <summary>The POPM frames, in the order the file carries them.</summary>
+        /// <remarks>
+        /// One per owner is what the specification expects, so this is a list rather than a
+        /// single value - see <see cref="MediaMetadata.Ratings"/>.
+        /// </remarks>
+        public List<TrackRating> Ratings { get; } = new();
+
+        /// <summary>The PCNT frame's counter, if the tag has one.</summary>
+        public long? PlayCount { get; set; }
+
+        /// <summary>The USLT frames, in the order the file carries them.</summary>
+        /// <remarks>
+        /// A LIST, AND POPULATED ALONGSIDE the "lyrics-[descriptor-]language" key in
+        /// <see cref="Tags"/> rather than instead of it. The key is what ffmpeg produces and what
+        /// everything downstream of this reader already consumes; the list is what a writer needs,
+        /// because a USLT frame has a language and a descriptor and a flat dictionary value has
+        /// neither. Both are filled on every read - the fields were already being parsed.
+        /// </remarks>
+        public List<UnsynchronisedLyrics> UnsynchronisedLyrics { get; } = new();
+
+        /// <summary>The SYLT frames, in the order the file carries them.</summary>
+        public List<SynchronisedLyrics> SynchronisedLyrics { get; } = new();
     }
 
     /// <summary>
@@ -104,7 +157,15 @@ public static class Id3v2Metadata
     /// keeps reading while each one matches. Later tags do not overwrite earlier ones, because
     /// every store is DONT_OVERWRITE.
     /// </remarks>
-    public static bool TryRead(Stream stream, out Id3Tags tags)
+    /// <param name="stream">The stream, positioned at the tag.</param>
+    /// <param name="tags">The tags read.</param>
+    /// <param name="readPictureData">
+    /// Whether to copy the APIC payload into <see cref="Id3Tags.AttachedPicture"/>. False gives
+    /// the picture SUMMARIES and not the pictures: the summary is built from the frame header,
+    /// so a caller that only wants to know a cover is there and how big it is pays nothing for
+    /// it. A library scan is that caller - see MediaScanner.
+    /// </param>
+    public static bool TryRead(Stream stream, out Id3Tags tags, bool readPictureData = true)
     {
         tags = new Id3Tags();
         var result = new Id3Tags();
@@ -149,14 +210,27 @@ public static class Id3v2Metadata
                 break;
             }
 
-            byte[] body = new byte[len];
-            if (!ReadExactly(stream, body))
+            // POOLED, because this buffer is the size of the cover art. An ID3v2 tag's body is a
+            // few hundred bytes of text plus whatever the APIC frame holds, and in the user's
+            // library that is routinely 50-200 KB per file; a 6,500-file scan was handing the GC
+            // the whole library's artwork twice over. Nothing retains it - every frame reader
+            // copies what it keeps out of this buffer - which is what makes renting safe here.
+            byte[] body = ArrayPool<byte>.Shared.Rent(len);
+            try
             {
-                stream.Position = off;
-                break;
+                if (!ReadExactly(stream, body.AsSpan(0, len)))
+                {
+                    stream.Position = off;
+                    break;
+                }
+
+                Id3v2Parse(body.AsSpan(0, len), version, flags, result, readPictureData);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(body);
             }
 
-            Id3v2Parse(body, version, flags, result);
             foundAny = true;
 
             // A footer sits after the body and is not counted by the size, so step over it before
@@ -182,7 +256,8 @@ public static class Id3v2Metadata
     // id3v2_parse
     // =============================================================================================
 
-    private static void Id3v2Parse(byte[] body, byte version, byte flags, Id3Tags result)
+    private static void Id3v2Parse(ReadOnlySpan<byte> body, byte version, byte flags,
+                                   Id3Tags result, bool readPictureData)
     {
         bool isv34;
         int tagHeaderLength;
@@ -212,6 +287,18 @@ public static class Id3v2Metadata
         }
 
         bool unsync = (flags & 0x80) != 0;
+
+        // AN ID3v2.3 TAG UNSYNCHRONISED AS A WHOLE IS DE-ESCAPED AS A WHOLE, here, before a frame
+        // header is read - because in such a tag the frame sizes describe this body and not the
+        // one on disk. The per-frame de-escaping below is then switched off for it: running it
+        // again over bytes already de-escaped would eat a genuine 0xFF 0x00 out of a payload.
+        // See WholeTagUnsynchronisation, which is where the divergence from ffmpeg is argued and
+        // which returns null for every tag ffmpeg reads correctly.
+        if (WholeTagUnsynchronisation(body, version, flags) is byte[] deEscaped)
+        {
+            body = deEscaped;
+            unsync = false;
+        }
 
         int p = 0;
         int len = body.Length;
@@ -243,17 +330,17 @@ public static class Id3v2Metadata
 
             if (isv34)
             {
-                tag = Encoding.ASCII.GetString(body, p, 4);
+                tag = Encoding.ASCII.GetString(body.Slice(p, 4));
                 p += 4;
 
                 if (version == 3)
                 {
-                    tlen = BinaryPrimitives.ReadUInt32BigEndian(body.AsSpan(p));
+                    tlen = BinaryPrimitives.ReadUInt32BigEndian(body.Slice(p));
                     p += 4;
                 }
                 else
                 {
-                    tlen = BinaryPrimitives.ReadUInt32BigEndian(body.AsSpan(p));
+                    tlen = BinaryPrimitives.ReadUInt32BigEndian(body.Slice(p));
                     p += 4;
 
                     // Some encoders write a v2.3 size where a sync-safe one belongs. ffmpeg does
@@ -279,12 +366,12 @@ public static class Id3v2Metadata
                     }
                 }
 
-                tflags = BinaryPrimitives.ReadUInt16BigEndian(body.AsSpan(p));
+                tflags = BinaryPrimitives.ReadUInt16BigEndian(body.Slice(p));
                 p += 2;
             }
             else
             {
-                tag = Encoding.ASCII.GetString(body, p, 3);
+                tag = Encoding.ASCII.GetString(body.Slice(p, 3));
                 p += 3;
                 tlen = (body[p] << 16) | (body[p + 1] << 8) | body[p + 2];
                 p += 3;
@@ -327,6 +414,29 @@ public static class Id3v2Metadata
                 continue;
             }
 
+            // A PICTURE FRAME IS HANDLED BEFORE THE COPY BELOW, and it is the only frame that is.
+            //
+            // Every other frame here is text measured in bytes, so copying it out of the body
+            // costs nothing worth naming. An APIC frame is the cover art - 204 KB in the file this
+            // was measured on - and the generic copy made it the SECOND of three full-size copies
+            // per file: the tag body, this array, and then the payload sliced out of it again
+            // inside ReadApic. Three copies of a JPEG to produce a summary that is built entirely
+            // from the frame header and needs none of them.
+            //
+            // The unsynchronised case still allocates, because de-escaping has to write its output
+            // somewhere. That is one file in 6,386 of the user's library, and it reads correctly,
+            // which is the part that matters.
+            if (tag is "APIC" or "PIC")
+            {
+                ReadApic(
+                    unsync || tunsync
+                        ? Resynchronise(body, dataStart, dataLength)
+                        : body.Slice(dataStart, dataLength),
+                    isv34, result, readPictureData);
+                p = next;
+                continue;
+            }
+
             byte[] frame;
             if (unsync || tunsync)
             {
@@ -336,7 +446,7 @@ public static class Id3v2Metadata
             }
             else
             {
-                frame = body.AsSpan(dataStart, dataLength).ToArray();
+                frame = body.Slice(dataStart, dataLength).ToArray();
             }
 
             if (tag.Length > 0 && tag[0] == 'T' && tag != "TXXX" && tag != "TXX")
@@ -351,17 +461,33 @@ public static class Id3v2Metadata
             {
                 ReadUslt(frame, result);
             }
+            // SYLT in v2.3 and v2.4, SLT in v2.2 - the same three-character shortening every
+            // other v2.2 id in this dispatch uses. FFmpeg has no branch for either.
+            else if (tag is "SYLT" or "SLT")
+            {
+                ReadSylt(frame, result);
+            }
             else if (tag == "PRIV")
             {
-                ReadPriv(frame, result);
+                ReadOwnedBytes(frame, "id3v2_priv.", result);
+            }
+            // A unique file identifier has a PRIV frame's layout: an owner, then up to 64 bytes.
+            // FFmpeg has no branch for it. MusicBrainz keeps its recording id here.
+            else if (tag is "UFID" or "UFI")
+            {
+                ReadOwnedBytes(frame, "id3v2_ufid.", result);
             }
             else if (tag == commFrame)
             {
                 ReadComment(frame, result);
             }
-            else if (tag is "APIC" or "PIC")
+            else if (tag is "POPM" or "POP")
             {
-                ReadApic(frame, isv34, result);
+                ReadPopm(frame, result);
+            }
+            else if (tag is "PCNT" or "CNT")
+            {
+                ReadPcnt(frame, result);
             }
             else if (tag == "CHAP")
             {
@@ -380,12 +506,12 @@ public static class Id3v2Metadata
     /// as valid, because that is the padding that follows the last frame - a tag whose next
     /// candidate position is padding has been read correctly.
     /// </remarks>
-    private static int CheckTag(byte[] body, int offset)
+    private static int CheckTag(ReadOnlySpan<byte> body, int offset)
     {
         if (offset < 0 || offset + 4 > body.Length)
             return -1;
 
-        if (BinaryPrimitives.ReadUInt32BigEndian(body.AsSpan(offset)) == 0)
+        if (BinaryPrimitives.ReadUInt32BigEndian(body.Slice(offset)) == 0)
             return 1;
 
         for (int i = 0; i < 4; i++)
@@ -404,7 +530,7 @@ public static class Id3v2Metadata
         ((size & 0x7f00) >> 1) | (size & 0x7f);
 
     /// <summary>get_size: a big-endian sync-safe integer of the given width.</summary>
-    private static int GetSize(byte[] body, int offset, int count)
+    private static int GetSize(ReadOnlySpan<byte> body, int offset, int count)
     {
         int v = 0;
         for (int i = 0; i < count; i++)
@@ -413,9 +539,118 @@ public static class Id3v2Metadata
     }
 
     /// <summary>
+    /// How far a frame walk gets through a tag body, and how many frames it reads on the way.
+    /// </summary>
+    /// <remarks>
+    /// MEASURES A READING OF A TAG RATHER THAN READING IT. Two readings of an unsynchronised
+    /// ID3v2.3 tag are possible and only one of them is right for any given file (see
+    /// <see cref="WholeTagUnsynchronisation"/>), so something has to say which accounts for more of
+    /// the tag. Both the reader and the tag writer ask that question, and they ask it here rather
+    /// than each with its own copy: two walks that could drift would make the measurement that
+    /// chooses between two readings a measurement of something else.
+    ///
+    /// It stops where a walk stops - a zero where a frame id belongs, which is padding, or a size
+    /// that runs off the end - and reports where it stopped. It does not validate the ids, because
+    /// the thing it is measuring is exactly whether the sizes chain up.
+    /// </remarks>
+    internal static void WalkFrames(ReadOnlySpan<byte> body, int major, bool extendedHeader,
+                                    out int reach, out int count)
+    {
+        int at = 0;
+        count = 0;
+
+        if (major != 2 && extendedHeader && body.Length >= 4)
+        {
+            // v2.4 counts its own length field in the size and v2.3 does not.
+            int extended = major == 4
+                ? GetSize(body, 0, 4)
+                : (int)BinaryPrimitives.ReadUInt32BigEndian(body) + 4;
+
+            if (extended < 0 || extended > body.Length)
+            {
+                reach = 0;
+                return;
+            }
+
+            at = extended;
+        }
+
+        int frameHeaderLength = major == 2 ? 6 : 10;
+
+        while (at + frameHeaderLength <= body.Length)
+        {
+            if (body[at] == 0)
+                break;
+
+            int frameSize = major switch
+            {
+                2 => (body[at + 3] << 16) | (body[at + 4] << 8) | body[at + 5],
+                4 => GetSize(body, at + 4, 4),
+                _ => (int)BinaryPrimitives.ReadUInt32BigEndian(body.Slice(at + 4)),
+            };
+
+            if (frameSize < 0 || at + frameHeaderLength + frameSize > body.Length)
+                break;
+
+            at += frameHeaderLength + frameSize;
+            count++;
+        }
+
+        reach = at;
+    }
+
+    /// <summary>
+    /// The de-escaped body of an ID3v2.3 tag whose sizes describe the data with the escapes
+    /// already removed, or null when the tag reads the way ffmpeg reads it.
+    /// </summary>
+    /// <remarks>
+    /// A DELIBERATE DIVERGENCE FROM FFMPEG, ON THE READ SIDE, AND THE ONLY ONE HERE.
+    ///
+    /// ffmpeg treats unsynchronisation as per frame for every version: id3v2.c reads `tlen` bytes
+    /// and de-escapes them in place, so a frame's size is taken to describe the bytes AS STORED.
+    /// ID3v2.4 says precisely that - unsynchronisation is a per-frame flag and the size counts the
+    /// escapes - and there ffmpeg is right and this returns null.
+    ///
+    /// ID3v2.3 says something else. It has no per-frame flag at all: the tag header's bit means
+    /// the scheme has been applied to the WHOLE tag, and the frame sizes in such a tag describe
+    /// the data as it will be once the escapes are taken out. Read ffmpeg's way, the first escape
+    /// byte puts the walk permanently out of step with the frame headers.
+    ///
+    /// MEASURED, on the one file in the user's 15,382 tagged MP3s whose tag header sets the flag:
+    /// a 2,534-byte tag containing a SINGLE 0xFF 0x00 pair. Walked as stored it reads 6 frames and
+    /// 185 bytes; walked de-escaped it reads 15 frames and 402 bytes and ends on padding. The nine
+    /// it missed are TRCK, TPOS, TYER, TDRC, RGAD, three ReplayGain TXXX frames and TCON - a third
+    /// of the tag, including the genre and the whole of the track numbering.
+    ///
+    /// WHICH READING IS CHOSEN IS MEASURED, NOT ASSUMED. The de-escaped reading is taken only when
+    /// it accounts for more of the tag than the stored reading does, so a v2.3 tag that sets the
+    /// flag and means it per frame - which is what an encoder following ffmpeg would write - still
+    /// reads exactly as ffmpeg reads it. No file that read correctly before reads differently now.
+    /// </remarks>
+    private static byte[]? WholeTagUnsynchronisation(ReadOnlySpan<byte> body, byte version,
+                                                     byte flags)
+    {
+        if (version != 3 || (flags & 0x80) == 0)
+            return null;
+
+        byte[] deEscaped = Resynchronise(body, 0, body.Length);
+
+        // Nothing was escaped, so the two readings are the same bytes and the question is moot.
+        if (deEscaped.Length == body.Length)
+            return null;
+
+        bool extendedHeader = (flags & 0x40) != 0;
+
+        WalkFrames(body, version, extendedHeader, out int storedReach, out int _);
+        WalkFrames(deEscaped, version, extendedHeader, out int deEscapedReach, out int _);
+
+        return deEscapedReach > storedReach ? deEscaped : null;
+    }
+
+    /// <summary>
     /// The de-escaping half of unsynchronisation: every 0xFF 0x00 becomes 0xFF.
     /// </summary>
-    private static byte[] Resynchronise(byte[] body, int offset, int length)
+    private static byte[] Resynchronise(ReadOnlySpan<byte> body, int offset, int length)
     {
         var output = new List<byte>(length);
 
@@ -448,7 +683,8 @@ public static class Id3v2Metadata
     /// its first frame does, while a frame two later is ISO-8859-1. ffmpeg trusts the byte, so a
     /// reader that validated the encoding against the version would read nothing from that file.
     /// </remarks>
-    private static string? DecodeStr(byte[] frame, ref int pos, int encoding, ref int maxread)
+    private static string? DecodeStr(ReadOnlySpan<byte> frame, ref int pos, int encoding,
+                                     ref int maxread)
     {
         int left = maxread;
         var builder = new StringBuilder();
@@ -489,7 +725,7 @@ public static class Id3v2Metadata
                     return null;
                 }
 
-                ushort bom = BinaryPrimitives.ReadUInt16BigEndian(frame.AsSpan(pos));
+                ushort bom = BinaryPrimitives.ReadUInt16BigEndian(frame.Slice(pos));
                 pos += 2;
 
                 switch (bom)
@@ -517,8 +753,8 @@ public static class Id3v2Metadata
                         break;
 
                     ch = bigEndian
-                        ? BinaryPrimitives.ReadUInt16BigEndian(frame.AsSpan(pos))
-                        : BinaryPrimitives.ReadUInt16LittleEndian(frame.AsSpan(pos));
+                        ? BinaryPrimitives.ReadUInt16BigEndian(frame.Slice(pos))
+                        : BinaryPrimitives.ReadUInt16LittleEndian(frame.Slice(pos));
                     pos += 2;
                     left -= 2;
 
@@ -541,7 +777,7 @@ public static class Id3v2Metadata
                     if (b == 0) break;
                     count++;
                 }
-                builder.Append(Encoding.UTF8.GetString(frame, start, count));
+                builder.Append(Encoding.UTF8.GetString(frame.Slice(start, count)));
                 break;
             }
 
@@ -671,7 +907,7 @@ public static class Id3v2Metadata
     /// AV_DICT_DONT_OVERWRITE in the C, so the FIRST frame with a given owner wins and a second is
     /// discarded - hence TryAdd rather than an assignment.
     /// </remarks>
-    private static void ReadPriv(byte[] frame, Id3Tags result)
+    private static void ReadOwnedBytes(byte[] frame, string keyPrefix, Id3Tags result)
     {
         int taglen = frame.Length;
         int pos = 0;
@@ -692,7 +928,115 @@ public static class Id3v2Metadata
                 escaped.Append((char)b);
         }
 
-        result.Tags.TryAdd($"id3v2_priv.{owner}", escaped.ToString());
+        result.Tags.TryAdd(keyPrefix + owner, escaped.ToString());
+    }
+
+    /// <summary>
+    /// POPM, the popularimeter: an owner, one rating byte and an optional counter.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// NO FFMPEG FUNCTION TO TRANSLATE. libavformat does not mention POPM anywhere - nor PCNT -
+    /// so there is nothing to port and nothing to compare against. This is written from the ID3v2
+    /// specification, and the gate proves it the way round that is available: the frame is
+    /// hand-built, ffmpeg is asked to read the tag containing it, and it must come back with
+    /// every other frame intact. That says the frame is well formed enough that a reader walks
+    /// past it correctly, which is the only claim ffmpeg can make about a frame it ignores.
+    /// </para>
+    /// <para>
+    /// THE LAYOUT, and every part of it has a way to go wrong.
+    /// </para>
+    /// <para>
+    /// The owner is ISO-8859-1 and NUL-terminated, and the specification calls it an email
+    /// address. It is not one in practice: the user's library has application names, user names
+    /// and bare strings in that position. It is read as an opaque key, never parsed.
+    /// </para>
+    /// <para>
+    /// One rating byte follows. 0 means unrated, 1 is worst, 255 is best, and the specification
+    /// says nothing about stars - so the byte is kept and the mapping is the caller's.
+    /// </para>
+    /// <para>
+    /// THE COUNTER IS OPTIONAL AND ITS LENGTH IS NOT FOUR. The specification makes it four bytes
+    /// and then says that when it fills, "one byte is inserted in front of the counter" - so the
+    /// field is a big-endian integer of whatever length remains, and a reader that insists on
+    /// four either refuses a legal frame or reads a 5-byte counter as a 4-byte one and is wrong
+    /// by a factor of 256. A frame may also end after the rating byte, with no counter at all.
+    /// Every one of the user's 2,857 POPM frames happens to carry exactly four bytes, all zero,
+    /// which is precisely the coverage that would let a wrong implementation pass unnoticed.
+    /// </para>
+    /// <para>
+    /// A counter longer than eight bytes cannot fit a signed 64-bit integer. Rather than wrap -
+    /// which would report a vast play count as a small one - the high bytes are checked and the
+    /// value saturates, because "at least this many" is true and a wrapped number is not.
+    /// </para>
+    /// </remarks>
+    private static void ReadPopm(byte[] frame, Id3Tags result)
+    {
+        int taglen = frame.Length;
+        int pos = 0;
+
+        string? owner = DecodeStr(frame, ref pos, EncodingIso8859, ref taglen);
+
+        // No terminator, or nothing left for the rating byte: the frame is truncated and a
+        // rating invented from a partial frame would be worse than none.
+        if (owner is null || pos >= frame.Length)
+            return;
+
+        byte rating = frame[pos];
+        pos++;
+
+        long? counter = pos < frame.Length ? BigEndianCounter(frame, pos) : null;
+
+        result.Ratings.Add(new TrackRating(RatingMechanism.Id3v2Popm,
+            rating.ToString(CultureInfo.InvariantCulture),
+            PopmByte: rating, Owner: owner, PlayCount: counter));
+    }
+
+    /// <summary>
+    /// PCNT, the play counter: the whole frame is one big-endian integer.
+    /// </summary>
+    /// <remarks>
+    /// Four bytes at minimum, growing a byte at a time as it fills, exactly as POPM's counter
+    /// does - the same reader serves both. READ AND NEVER WRITTEN: see
+    /// <see cref="MediaMetadata.PlayCount"/> for why a file-wide counter with no owner is a field
+    /// this library will keep but not create.
+    ///
+    /// The FIRST frame wins. A second PCNT is not legal - the specification allows one per tag -
+    /// and a file carrying two has no way to say which is current, so the one a reader meets
+    /// first is the one that survives, as it is for PRIV.
+    /// </remarks>
+    private static void ReadPcnt(byte[] frame, Id3Tags result)
+    {
+        if (frame.Length < 4)
+            return;
+
+        result.PlayCount ??= BigEndianCounter(frame, 0);
+    }
+
+    /// <summary>
+    /// An ID3v2 counter: a big-endian integer filling the rest of the frame.
+    /// </summary>
+    /// <remarks>
+    /// Leading zero bytes are skipped before the width is judged, so a nine-byte counter holding
+    /// a small number is read rather than refused - a writer that grew the field and never shrank
+    /// it produces exactly that, and the value is perfectly representable.
+    /// </remarks>
+    private static long BigEndianCounter(byte[] frame, int from)
+    {
+        int at = from;
+        while (at < frame.Length && frame[at] == 0)
+            at++;
+
+        // Nine or more significant bytes cannot be held, let alone eight whose top bit is set.
+        // Saturating states a floor that is true; wrapping states a number that is false.
+        if (frame.Length - at > 8 || (frame.Length - at == 8 && frame[at] > 0x7F))
+            return long.MaxValue;
+
+        long value = 0;
+        for (; at < frame.Length; at++)
+            value = (value << 8) | frame[at];
+
+        return value;
     }
 
     /// <summary>
@@ -729,6 +1073,94 @@ public static class Id3v2Metadata
             : $"lyrics-{language}";
 
         result.Tags.TryAdd(key, text);
+
+        // The modelled form, beside the flat key rather than instead of it. The key is the only
+        // thing ffmpeg produces and is what everything downstream already reads; the language,
+        // the descriptor and the declared encoding are what a writer needs and what a dictionary
+        // value cannot carry.
+        result.UnsynchronisedLyrics.Add(
+            new UnsynchronisedLyrics(language, descriptor, text, (Id3TextEncoding)(byte)encoding));
+    }
+
+    /// <summary>
+    /// SYLT: synchronised lyrics or text. There is no ffmpeg function to name here.
+    /// </summary>
+    /// <remarks>
+    /// FFmpeg HAS NO SYLT CODE, in either direction - see the header of Lyrics.cs for what stood
+    /// in for the usual translate-and-compare. This is written from section 4.10 of the ID3v2.3
+    /// informal standard and section 4.9 of the ID3v2.4 frames document, which define the frame
+    /// identically apart from two extra content types in v2.4.
+    ///
+    /// Layout: one encoding byte, three language bytes, a timestamp-format byte, a content-type
+    /// byte, a terminated content descriptor, and then one terminated string plus a 32-bit
+    /// big-endian stamp repeated to the end of the frame.
+    ///
+    /// THE TERMINATOR IS NOT ALWAYS ONE BYTE, which is the trap this frame shares with every
+    /// other frame carrying text and gets wrong more easily because it has many strings rather
+    /// than one or two. Under the two UTF-16 encodings a string ends at two NULs ON AN EVEN
+    /// BOUNDARY from its start; scanning for any adjacent 00 00 pair finds a false terminator
+    /// inside a perfectly ordinary character pair such as U+1000 followed by U+0041. That is
+    /// handled by reusing <see cref="DecodeStr"/>, which steps two bytes at a time, rather than
+    /// by a second scan written here - and the gate feeds it exactly that byte sequence.
+    /// </remarks>
+    private static void ReadSylt(byte[] frame, Id3Tags result)
+    {
+        // The fixed part: encoding, three language bytes, timestamp format, content type.
+        const int SyltFixedHeader = 6;
+
+        int taglen = frame.Length;
+        if (taglen < SyltFixedHeader)
+            return;
+
+        int pos = 0;
+        int encoding = frame[pos++];
+        string language = Encoding.ASCII.GetString(frame, pos, 3);
+        pos += 3;
+        var timestampFormat = (SynchronisedTimestampFormat)frame[pos++];
+        var contentType = (SynchronisedTextType)frame[pos++];
+        taglen -= SyltFixedHeader;
+
+        string? descriptor = DecodeStr(frame, ref pos, encoding, ref taglen);
+        if (descriptor is null || taglen < 0)
+            return;
+
+        var lyrics = new SynchronisedLyrics
+        {
+            Language = language,
+            Descriptor = descriptor,
+            ContentType = contentType,
+            TimestampFormat = timestampFormat,
+            TextEncoding = (Id3TextEncoding)(byte)encoding,
+        };
+
+        while (taglen > 0)
+        {
+            int textStart = pos;
+            string? text = DecodeStr(frame, ref pos, encoding, ref taglen);
+
+            // pos == textStart is the one that matters and it is not defensive padding: given a
+            // single trailing byte under a UTF-16 encoding, DecodeStr returns an empty string
+            // without consuming it, which loops forever on a frame one byte longer than its
+            // last complete sync.
+            if (text is null || taglen < 0 || pos == textStart)
+                break;
+
+            // A truncated final sync ends the walk and keeps everything before it. A file whose
+            // last stamp was cut off still has the rest of its lyrics, and there is no stamp to
+            // invent for the orphaned text.
+            if (taglen < 4 || pos + 4 > frame.Length)
+                break;
+
+            uint stamp = BinaryPrimitives.ReadUInt32BigEndian(frame.AsSpan(pos));
+            pos += 4;
+            taglen -= 4;
+
+            lyrics.Entries.Add(new SynchronisedTextEntry(stamp, text));
+        }
+
+        // KEPT EVEN WITH NO SYNCS AT ALL. The header alone states a language, a descriptor and a
+        // content type, and an empty frame that is present is a different fact from no frame.
+        result.SynchronisedLyrics.Add(lyrics);
     }
 
     /// <summary>
@@ -770,7 +1202,22 @@ public static class Id3v2Metadata
     /// This keeps the first picture only, so the description has no work to do; the padding
     /// behaviour is recorded in the checklist rather than translated.
     /// </remarks>
-    private static void ReadApic(byte[] frame, bool isv34, Id3Tags result)
+    /// <summary>
+    /// A container's picture-type byte as the enum, without inventing a type for a value no
+    /// specification defines.
+    /// </summary>
+    /// <remarks>
+    /// ID3v2's table runs 0 to 20 and both FLAC and Vorbis use the same numbering, which is why
+    /// this is shared rather than per-container. A value outside it maps to
+    /// <see cref="PictureType.Other"/> - which IS the specification's 0 - rather than being
+    /// cast blindly into the enum, because an enum holding 97 would be printed as "97" by
+    /// everything downstream and compared equal to nothing.
+    /// </remarks>
+    internal static PictureType ToPictureType(byte value) =>
+        value <= (byte)PictureType.PublisherLogo ? (PictureType)value : PictureType.Other;
+
+    private static void ReadApic(ReadOnlySpan<byte> frame, bool isv34, Id3Tags result,
+                                 bool readPictureData)
     {
         int taglen = frame.Length;
 
@@ -792,7 +1239,7 @@ public static class Id3v2Metadata
             if (pos >= frame.Length)
                 return;
 
-            mimetype = Encoding.ASCII.GetString(frame, start, pos - start);
+            mimetype = Encoding.ASCII.GetString(frame.Slice(start, pos - start));
             pos++;                                  // the terminator
             taglen -= pos - start;
         }
@@ -800,7 +1247,7 @@ public static class Id3v2Metadata
         {
             if (pos + 3 > frame.Length)
                 return;
-            mimetype = Encoding.ASCII.GetString(frame, pos, 3);
+            mimetype = Encoding.ASCII.GetString(frame.Slice(pos, 3));
             pos += 3;
             taglen -= 3;
         }
@@ -823,17 +1270,50 @@ public static class Id3v2Metadata
         if (pos >= frame.Length)
             return;
 
-        pos++;                                      // picture type
+        // THE TYPE BYTE AND THE DESCRIPTION WERE BOTH STEPPED OVER HERE, which was faithful to
+        // the shape of read_apic and not to what ffmpeg does with them: ff_id3v2_parse_apic puts
+        // the description on the attached-picture stream as `title` and the type as `comment`,
+        // so `ffprobe -show_streams` prints `tag:comment=Cover (front)` for a file this reader
+        // described as a cover of unknown kind. They are kept now - a scan over a library needs
+        // to tell a front cover from a 32x32 file icon, and the bytes it would need to guess
+        // from are exactly what a scan is trying not to read.
+        byte pictureType = frame[pos];
+        pos++;
         taglen--;
 
-        if (DecodeStr(frame, ref pos, encoding, ref taglen) is null)
+        string? description = DecodeStr(frame, ref pos, encoding, ref taglen);
+
+        if (description is null)
             return;
 
         if (taglen <= 0 || pos + taglen > frame.Length)
             return;
 
-        result.AttachedPicture ??= frame.AsSpan(pos, taglen).ToArray();
+        result.PictureSummaries.Add(new PictureSummary(
+            ToPictureType(pictureType),
+            canonical,
+            description.Length > 0 ? description : null,
+            taglen));
+
+        // THE SUMMARY ABOVE IS COMPLETE WITHOUT THIS. Everything in it - the type, the MIME type,
+        // the description and the byte length - came out of the frame header, so a caller that
+        // only needs to know a cover is present and how large it is never touches the payload.
+        if (!readPictureData)
+            return;
+
+        byte[] data = frame.Slice(pos, taglen).ToArray();
+
+        result.AttachedPicture ??= data;
         result.AttachedPictureMimeType ??= canonical;
+
+        // And the whole picture, for a writer rather than a player. See Id3Tags.Pictures.
+        result.Pictures.Add(new EmbeddedPicture
+        {
+            Type = ToPictureType(pictureType),
+            MimeType = canonical,
+            Description = description.Length > 0 ? description : null,
+            Data = data,
+        });
     }
 
     /// <summary>
@@ -937,6 +1417,9 @@ public static class Id3v2Metadata
     /// date="2006" and no TYER. TDAT is stored DDMM and written out as -MM-DD: the halves are
     /// swapped on the way through, which is easy to get backwards and gives a plausible wrong
     /// date rather than an obvious one.
+    ///
+    /// WHAT IT DOES NOT DO ANY MORE IS OVERWRITE A FULLER DATE, which is this reader's second
+    /// deliberate divergence from ffmpeg and is argued where it happens, at the end of the method.
     /// </remarks>
     private static void MergeDate(Id3Tags result)
     {
@@ -956,7 +1439,35 @@ public static class Id3v2Metadata
                 date.Append(' ').Append(time, 0, 2).Append(':').Append(time, 2, 2);
         }
 
-        result.Tags["date"] = date.ToString();
+        string merged = date.ToString();
+
+        // KEEP THE FULL DATE. The second deliberate divergence from ffmpeg in this reader, and the
+        // user's decision of 2026-12-16, taken against a count.
+        //
+        // ffmpeg writes the merged string with av_dict_set(m, "date", date, 0) - no flags, so it
+        // OVERWRITES - and by the time this runs the conversion tables have already put TDRC under
+        // "date", while a TXXX described DATE is under the same key because the dictionary is
+        // case-insensitive. So a tag carrying a four-digit TYER beside a fuller date reported only
+        // the year. Censused read-only across the user's libraries: of 6,423 music tags, 5,011
+        // carry a four-digit TYER AND a TDRC or TXXX:DATE, and 197 of those state a date the merge
+        // discarded - 179 through TDRC, 18 through TXXX:DATE. ABBA's "Dancing Queen" says
+        // TYER 1976 and TDRC 1976-10-11, and read 1976. The audiobooks lose nothing: 12 carry both
+        // and all 12 agree.
+        //
+        // THE TEST IS PREFIX, NOT "THE SAME YEAR", and the narrowing is deliberate. A date is kept
+        // only when it is longer than the merged string AND the merged string is its beginning -
+        // that is what makes it the same date stated more precisely. Where the two DISAGREE, as a
+        // TYER plus TDAT making 1976-07-29 beside a TDRC of 1976-10-11, neither is the fuller
+        // version of the other and nothing here can arbitrate between them, so ffmpeg's rule
+        // stands and the merge wins. Both halves are gated.
+        if (result.Tags.TryGetValue("date", out string? already)
+            && already.Length > merged.Length
+            && already.StartsWith(merged, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        result.Tags["date"] = merged;
     }
 
     /// <summary>
@@ -977,6 +1488,40 @@ public static class Id3v2Metadata
                 return null;
 
         return value;
+    }
+
+    /// <summary>
+    /// The canonical key this reader produces for a text frame id - the conversion tables and the
+    /// date merge, asked a single frame at a time.
+    /// </summary>
+    /// <remarks>
+    /// EXISTS FOR THE WRITER, which has to answer "does the model already hold this frame's value"
+    /// about every frame in a tag it is replacing. Getting that wrong in either direction is a
+    /// defect with a file behind it: a frame whose value the model holds must not also be carried
+    /// forward, or clearing a field would resurrect it from the old tag; a frame whose value the
+    /// model does not hold must be carried, or the write destroys it.
+    ///
+    /// The three tables are applied the same way <see cref="ApplyConv"/> applies them, INCLUDING
+    /// v2.4's whatever the tag's version, because that is what the read path does - and the date
+    /// merge is folded in, since TYER, TDAT and TIME all end up under "date" and none of them
+    /// survives as itself.
+    /// </remarks>
+    internal static string ConvertedKey(string frameId)
+    {
+        // merge_date: all three are consumed into one key, so none of them is ever a key itself.
+        if (frameId is "TYER" or "TDAT" or "TIME")
+            return "date";
+
+        foreach ((string from, string to) in Conv34)
+            if (from == frameId) return to;
+
+        foreach ((string from, string to) in Conv4)
+            if (from == frameId) return to;
+
+        foreach ((string from, string to) in Conv22)
+            if (from == frameId) return to;
+
+        return frameId;
     }
 
     private static void ApplyConv(Id3Tags result, (string From, string To)[] table) =>

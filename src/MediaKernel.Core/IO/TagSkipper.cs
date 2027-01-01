@@ -103,6 +103,21 @@ public sealed class TagSkippingStream : Stream
         return new TagSkippingStream(source, leaveOpen, totalSkipped, tags);
     }
     
+    /// <summary>
+    /// A view of <paramref name="source"/> from <paramref name="contentStart"/> on, for a caller
+    /// that has already found where the tags end.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="Create"/> keeps a copy of every tag it passes, cover art and all, which is right
+    /// for a caller that wants them and a megabyte of garbage a file for one that only wants the
+    /// audio. This reads nothing.
+    /// </remarks>
+    internal static TagSkippingStream At(Stream source, long contentStart, bool leaveOpen)
+    {
+        source.Position = contentStart;
+        return new TagSkippingStream(source, leaveOpen, contentStart, []);
+    }
+
     private static AudioTagInfo? TryDetectTag(Stream source, long offset, int maxSize)
     {
         source.Position = offset;
@@ -226,7 +241,8 @@ public sealed class TagSkippingStream : Stream
     public override bool CanSeek => source.CanSeek;
     public override bool CanWrite => false;
     
-    public override long Length => source.Length - contentStart;
+    /// <summary>Length after the tags. Zero stays zero: that is how a live source says "unknown".</summary>
+    public override long Length => Math.Max(0, source.Length - contentStart);
     
     public override long Position
     {
@@ -269,7 +285,8 @@ public sealed class TagSkippingStream : Stream
         if (newPos < 0)
             throw new IOException("Seek before beginning of stream");
         
-        position = newPos;
+        // Through the property, so the source moves too and not only the bookkeeping.
+        Position = newPos;
         return position;
     }
     

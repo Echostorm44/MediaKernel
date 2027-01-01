@@ -30,6 +30,34 @@ public sealed class MetadataReader
     private readonly Id3TagParser id3Parser = new();
 
     /// <summary>
+    /// Whether to read embedded picture PAYLOADS, or only describe them.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// True, the default, is what a tag editor or a now-playing panel wants: one file, and the
+    /// cover is the point. False is what a library scan wants, and the difference is not small.
+    /// <see cref="MediaMetadata.PictureSummaries"/> is built entirely from each picture frame's
+    /// HEADER - the type, the MIME type, the description and the byte length are all declared
+    /// there - so a caller that needs to know a cover is present, what it is and how big it is
+    /// can have all of that without the image.
+    /// </para>
+    /// <para>
+    /// MEASURED, on the user's own library: an MP3 with a 204 KB cover used to allocate that
+    /// 204 KB three times over - once for the tag body, once for the APIC frame copied out of it,
+    /// and once for the payload sliced out of that - and the only thing the scan kept was a
+    /// summary saying "image/jpeg, 204,051 bytes". Across 6,386 files that is the whole library's
+    /// artwork through the GC several times, during playback, for nothing.
+    /// </para>
+    /// <para>
+    /// It does NOT change what is reported about a picture, only whether the bytes come with it.
+    /// <see cref="MediaMetadata.AlbumArt"/> and <see cref="MediaMetadata.AlbumArtMimeType"/> stay
+    /// null when this is false; the summaries are identical either way, which is what the
+    /// `scan-cost` gate asserts rather than assumes.
+    /// </para>
+    /// </remarks>
+    public bool ReadPictureData { get; init; } = true;
+
+    /// <summary>
     /// Read metadata from a file.
     /// </summary>
     public MediaMetadata ReadFromFile(string filePath)
@@ -44,6 +72,41 @@ public sealed class MetadataReader
     /// Read metadata from a stream with format hint.
     /// </summary>
     public MediaMetadata ReadFromStream(Stream stream, string extension)
+    {
+        MediaMetadata metadata = ParseByExtension(stream, extension);
+
+        // THE CONTRACT IS ENFORCED FOR EVERY FORMAT, THE SAVING IS NOT - and the difference is
+        // worth stating rather than leaving to be discovered.
+        //
+        // The ID3v2 path genuinely does not read the payload: it steps over the APIC frame and
+        // keeps the summary. Every other picture mechanism here - MP4's `covr`, a FLAC PICTURE
+        // block, a Vorbis METADATA_BLOCK_PICTURE, an APE binary field, ASF's WM/Picture - still
+        // reads its bytes and then has them dropped below, so for those formats this buys the
+        // allocation back but not the read. ID3v2 is 6,386 of the 6,516 files in the user's music
+        // library, which is why it is the one that was done first; the others are a measured gap
+        // and the `scan-cost` gate prints the per-format bytes-read figures that would show it
+        // closing.
+        if (!ReadPictureData)
+        {
+            metadata.AlbumArt = null;
+            metadata.AlbumArtMimeType = null;
+
+            // AND THE PICTURE LIST, which this forgot. AlbumArt was cleared here and Pictures was
+            // not, so every format that reads its payloads anyway - FLAC, Ogg, Opus, MP4, ASF,
+            // RIFF - handed back the full picture data under a flag whose whole purpose is not to.
+            // The option went from "no picture bytes" to "no picture bytes unless you look in the
+            // other property", which is worse than not having it, because a caller that set it to
+            // keep a 2,000-file scan cheap still paid for every cover. ID3v2 was the exception and
+            // that is what hid it: it genuinely skips the payload, and it is 6,386 of the 6,516
+            // files in the user's library, so the one format anybody measured behaved correctly.
+            // Clearing here rather than in six parsers keeps the flag's meaning in one place.
+            metadata.Pictures.Clear();
+        }
+
+        return metadata;
+    }
+
+    private MediaMetadata ParseByExtension(Stream stream, string extension)
     {
         return extension switch
         {
@@ -104,8 +167,76 @@ public sealed class MetadataReader
         CanonicalTags.Apply(tags.Tags, metadata);
         metadata.AlbumArt ??= tags.AttachedPicture;
         metadata.AlbumArtMimeType ??= tags.AttachedPictureMimeType;
+        if (metadata.PictureSummaries.Count == 0)
+            metadata.PictureSummaries.AddRange(tags.PictureSummaries);
+
+        // THE PICTURES THEMSELVES, under the same only-when-empty guard as the summaries. See
+        // MovTags.Pictures: without this an M4A read back reported the right picture COUNT and no
+        // picture data, so a read-modify-write handed the writer nothing and the art was dropped.
+        if (metadata.Pictures.Count == 0)
+            metadata.Pictures.AddRange(tags.Pictures);
+
+        // All four MP4 rating conventions, from the two routes they arrive by: `rate` and `Xtra`
+        // are atoms ffmpeg has no handler for and were collected during the walk, and the two
+        // freeform spellings came through mov_read_custom like any other freeform field. The
+        // atoms go on first so the list is in the order the file states them.
+        metadata.Ratings.AddRange(tags.Ratings);
+        TrackRatings.ReadMp4Freeform(tags.Tags, metadata);
+
+        // `tmpo` is the third atom ffmpeg cannot read, and it reaches a typed field rather than
+        // the tag dictionary for the same reason the ratings do.
+        metadata.Bpm ??= tags.Bpm;
 
         return metadata;
+    }
+
+    /// <summary>
+    /// Everything an ID3v2 tag carries that is not a name and a value.
+    /// </summary>
+    /// <remarks>
+    /// ONE PLACE, BECAUSE THERE ARE FOUR CALLERS. An ID3v2 tag reaches this class through four
+    /// different doors - an MP3, a DSF's absolutely-positioned tag, a FLAC's leading tag and a
+    /// TTA's trailing one - and each used to copy the attached picture across by hand. Adding
+    /// ratings to four copies is how three of them end up with ratings and the fourth does not,
+    /// and the fourth is then a format where ratings silently do not exist. This project has a
+    /// note about the shape: one assumption living in four places.
+    ///
+    /// EVERY FIELD DEFERS TO WHAT IS ALREADY THERE. The callers reach ID3v2 as a fallback - a
+    /// FLAC's Vorbis comment is consulted first and wins - so a value already set is a better
+    /// answer from a better source, and the rating list is added only when empty rather than
+    /// appended to, which would otherwise leave a file reporting the same rating twice from two
+    /// mechanisms.
+    /// </remarks>
+    private static void ApplyId3v2Extras(Id3v2Metadata.Id3Tags id3, MediaMetadata metadata)
+    {
+        metadata.AlbumArt ??= id3.AttachedPicture;
+        metadata.AlbumArtMimeType ??= id3.AttachedPictureMimeType;
+
+        // Added only when empty, like the ratings below and for the same reason: an ID3v2 tag
+        // reached as a FALLBACK must not append its pictures to the ones the primary mechanism
+        // already described, or a FLAC with a leading ID3v2 tag reports its cover twice.
+        if (metadata.PictureSummaries.Count == 0)
+            metadata.PictureSummaries.AddRange(id3.PictureSummaries);
+
+        // The pictures themselves, under the same only-when-empty rule. AlbumArt above is the
+        // first of them; this is all of them, which is what a read-modify-write needs if it is to
+        // write back the pictures the file had rather than one picture called a front cover.
+        if (metadata.Pictures.Count == 0)
+            metadata.Pictures.AddRange(id3.Pictures);
+
+        if (metadata.Ratings.Count == 0)
+            metadata.Ratings.AddRange(id3.Ratings);
+
+        metadata.PlayCount ??= id3.PlayCount;
+
+        // The lyrics frames, under the same only-when-empty rule and for the same reason: a FLAC
+        // whose Vorbis comment already supplied lyrics must not also report the ones in a
+        // leading ID3v2 tag, or the file appears to carry two sets.
+        if (metadata.UnsynchronisedLyrics.Count == 0)
+            metadata.UnsynchronisedLyrics.AddRange(id3.UnsynchronisedLyrics);
+
+        if (metadata.SynchronisedLyrics.Count == 0)
+            metadata.SynchronisedLyrics.AddRange(id3.SynchronisedLyrics);
     }
 
     /// <summary>
@@ -138,11 +269,10 @@ public sealed class MetadataReader
         var metadata = new MediaMetadata();
 
         stream.Position = 0;
-        if (Id3v2Metadata.TryRead(stream, out Id3v2Metadata.Id3Tags id3))
+        if (Id3v2Metadata.TryRead(stream, out Id3v2Metadata.Id3Tags id3, ReadPictureData))
         {
             CanonicalTags.Apply(id3.Tags, metadata);
-            metadata.AlbumArt ??= id3.AttachedPicture;
-            metadata.AlbumArtMimeType ??= id3.AttachedPictureMimeType;
+            ApplyId3v2Extras(id3, metadata);
         }
 
         if (!FoundAnything(metadata) && Id3v1.TryRead(stream, out Id3v1Tags id3v1))
@@ -199,11 +329,10 @@ public sealed class MetadataReader
 
         stream.Position = id3Position;
 
-        if (Id3v2Metadata.TryRead(stream, out Id3v2Metadata.Id3Tags id3))
+        if (Id3v2Metadata.TryRead(stream, out Id3v2Metadata.Id3Tags id3, ReadPictureData))
         {
             CanonicalTags.Apply(id3.Tags, metadata);
-            metadata.AlbumArt ??= id3.AttachedPicture;
-            metadata.AlbumArtMimeType ??= id3.AttachedPictureMimeType;
+            ApplyId3v2Extras(id3, metadata);
         }
 
         return metadata;
@@ -287,7 +416,7 @@ public sealed class MetadataReader
     /// ffmpeg at all and has no tags to agree about. A WAV's ID3v2 lives in an <c>id3 </c> chunk
     /// instead, which <see cref="RiffAiffMetadata"/> reads.
     /// </remarks>
-    private static int LeadingId3v2Length(Stream stream)
+    internal static int LeadingId3v2Length(Stream stream)
     {
         stream.Position = 0;
 
@@ -303,18 +432,17 @@ public sealed class MetadataReader
     /// Applies a leading ID3v2 tag's contents, under ffmpeg's condition: only if nothing else was
     /// found. See <see cref="LeadingId3v2Length"/>.
     /// </summary>
-    private static void ApplyLeadingId3v2(Stream stream, MediaMetadata metadata)
+    private void ApplyLeadingId3v2(Stream stream, MediaMetadata metadata)
     {
         if (FoundAnything(metadata))
             return;
 
         stream.Position = 0;
-        if (!Id3v2Metadata.TryRead(stream, out Id3v2Metadata.Id3Tags id3))
+        if (!Id3v2Metadata.TryRead(stream, out Id3v2Metadata.Id3Tags id3, ReadPictureData))
             return;
 
         CanonicalTags.Apply(id3.Tags, metadata);
-        metadata.AlbumArt ??= id3.AttachedPicture;
-        metadata.AlbumArtMimeType ??= id3.AttachedPictureMimeType;
+        ApplyId3v2Extras(id3, metadata);
     }
 
     private MediaMetadata ParseFlac(Stream stream)
@@ -334,6 +462,19 @@ public sealed class MetadataReader
         // Check FLAC signature
         if (header[0] != 'f' || header[1] != 'L' || header[2] != 'a' || header[3] != 'C')
             return metadata;
+
+        // THE PICTURES ARE COLLECTED ACROSS THE WHOLE CHAIN AND APPLIED ONCE, AFTER IT, and the
+        // bug that teaches why is worth stating. Each branch below used to do
+        // `if (metadata.PictureSummaries.Count == 0) AddRange(...)`, which is the only-when-empty
+        // rule the ID3v2 and APE fallbacks use so that a second MECHANISM cannot double-report a
+        // picture the first already described. Inside this loop it is not a second mechanism: it
+        // is the next BLOCK OF THE SAME FILE. So the first PICTURE block filled the list and every
+        // later one was skipped, and a FLAC carrying a front cover and a back cover reported one
+        // picture. Measured on a generated album: two blocks in the file, one summary out, every
+        // file. The guard belongs outside the loop, where "already described by something else"
+        // is a question that can be asked.
+        var summaries = new List<PictureSummary>();
+        var pictures = new List<EmbeddedPicture>();
 
         // Parse metadata blocks
         while (stream.Position + 4 <= stream.Length)
@@ -365,8 +506,12 @@ public sealed class MetadataReader
                 VorbisComment.ApplyMetadataConv(tags);
 
                 CanonicalTags.Apply(tags.Tags, metadata);
+                CanonicalTags.ApplyLyricsAliases(metadata);
                 metadata.AlbumArt ??= tags.AttachedPicture;
                 metadata.AlbumArtMimeType ??= tags.AttachedPictureMimeType;
+                summaries.AddRange(tags.PictureSummaries);
+                pictures.AddRange(tags.Pictures);
+                TrackRatings.ReadVorbis(tags.Tags, metadata);
             }
             else if (blockType == 6) // Picture
             {
@@ -377,6 +522,8 @@ public sealed class MetadataReader
                 VorbisComment.FfFlacParsePicture(blockData, tags);
                 metadata.AlbumArt ??= tags.AttachedPicture;
                 metadata.AlbumArtMimeType ??= tags.AttachedPictureMimeType;
+                summaries.AddRange(tags.PictureSummaries);
+                pictures.AddRange(tags.Pictures);
             }
             else
             {
@@ -386,6 +533,15 @@ public sealed class MetadataReader
             if (isLast)
                 break;
         }
+
+        // Only-when-empty, asked ONCE of the file's whole chain rather than once per block: a FLAC
+        // reached as a fallback behind another mechanism must not append to what that mechanism
+        // already described, and a FLAC's own blocks must not shadow each other.
+        if (metadata.PictureSummaries.Count == 0)
+            metadata.PictureSummaries.AddRange(summaries);
+
+        if (metadata.Pictures.Count == 0)
+            metadata.Pictures.AddRange(pictures);
 
         if (id3Length > 0)
             ApplyLeadingId3v2(stream, metadata);
@@ -443,8 +599,23 @@ public sealed class MetadataReader
 
         VorbisComment.ApplyMetadataConv(tags);
         CanonicalTags.Apply(tags.Tags, metadata);
+        CanonicalTags.ApplyLyricsAliases(metadata);
         metadata.AlbumArt ??= tags.AttachedPicture;
         metadata.AlbumArtMimeType ??= tags.AttachedPictureMimeType;
+        if (metadata.PictureSummaries.Count == 0)
+            metadata.PictureSummaries.AddRange(tags.PictureSummaries);
+
+        // THE PICTURES THEMSELVES, not just their summaries - which this path reported for months
+        // while every other container's did both. The summaries made it look complete: a caller
+        // asking "has this file got art?" got the right answer, so nothing went red. But
+        // MediaMetadata.Pictures is what a read-modify-write hands back to the writer, so an Ogg
+        // or Opus retag carried no art at all, and the writer would have had nothing to recognise
+        // as unchanged even once it could write pictures. The same only-when-empty guard as every
+        // sibling above: an id3 chunk or a FLAC block already read wins.
+        if (metadata.Pictures.Count == 0)
+            metadata.Pictures.AddRange(tags.Pictures);
+
+        TrackRatings.ReadVorbis(tags.Tags, metadata);
 
         return metadata;
     }
@@ -465,8 +636,14 @@ public sealed class MetadataReader
             return metadata;
 
         CanonicalTags.Apply(tags.Tags, metadata);
+        metadata.UnsynchronisedLyrics.AddRange(tags.UnsynchronisedLyrics);
+        metadata.SynchronisedLyrics.AddRange(tags.SynchronisedLyrics);
         metadata.AlbumArt ??= tags.AttachedPicture;
         metadata.AlbumArtMimeType ??= tags.AttachedPictureMimeType;
+        if (metadata.PictureSummaries.Count == 0)
+            metadata.PictureSummaries.AddRange(tags.PictureSummaries);
+        if (metadata.Pictures.Count == 0)
+            metadata.Pictures.AddRange(tags.Pictures);
 
         return metadata;
     }
@@ -480,17 +657,45 @@ public sealed class MetadataReader
             return metadata;
 
         CanonicalTags.Apply(tags.Tags, metadata);
+        CanonicalTags.ApplyLyricsAliases(metadata);
         metadata.AlbumArt ??= tags.AttachedPicture;
         metadata.AlbumArtMimeType ??= tags.AttachedPictureMimeType;
+        if (metadata.PictureSummaries.Count == 0)
+            metadata.PictureSummaries.AddRange(tags.PictureSummaries);
+
+        // The pictures themselves, as for MP4 above and every other container. ASF states a type
+        // and a description per picture, so this is the mechanism where an empty Pictures lost the
+        // most - a retag could not even tell a front cover from a back one.
+        if (metadata.Pictures.Count == 0)
+            metadata.Pictures.AddRange(tags.Pictures);
+
+        TrackRatings.ReadAsf(tags.Tags, metadata);
         return metadata;
     }
 
     /// <summary>Applies an APE tag, including its cover art if it carried a binary field.</summary>
     private static void ApplyApe(ApeTags ape, MediaMetadata metadata)
     {
-        CanonicalTags.Apply(ape.Tags, metadata);
+        // THE ONE DELIBERATE DIVERGENCE IN THE APE PATH: "Album Artist" means album_artist. ffmpeg
+        // has no conversion table for APE in either direction, so under its rules foobar2000's
+        // spelling arrives as an unrecognised custom tag while album_artist - which almost no real
+        // APE file contains - is the only spelling that fills the field. User's decision,
+        // 2026-12-16. See ApeKeyConversion, whose write half stops this producing the field twice.
+        CanonicalTags.Apply(ApeKeyConversion.Rename(ape.Tags), metadata);
         metadata.AlbumArt ??= ape.AttachedPicture;
         metadata.AlbumArtMimeType ??= ape.AttachedPictureMimeType;
+
+        // The pictures and their summaries, under the same only-when-empty guard as every other
+        // container. APE was the LAST of the five and the only one that had neither list, so its
+        // art could not be counted, let alone carried: a file with a front and a back cover
+        // reported one picture through AlbumArt and nothing else.
+        if (metadata.PictureSummaries.Count == 0)
+            metadata.PictureSummaries.AddRange(ape.PictureSummaries);
+
+        if (metadata.Pictures.Count == 0)
+            metadata.Pictures.AddRange(ape.Pictures);
+
+        TrackRatings.ReadApe(ape.Tags, metadata);
     }
 
     /// <summary>Monkey's Audio, per ape.c: the APE tag and nothing else.</summary>
@@ -541,7 +746,7 @@ public sealed class MetadataReader
     /// precedence, and ID3v1 then fills only the fields APE did not carry. The order of the two
     /// calls below is therefore the reverse of the order in the C, and it has to be.
     /// </remarks>
-    private static MediaMetadata ParseId3v1ThenApe(Stream stream)
+    private MediaMetadata ParseId3v1ThenApe(Stream stream)
     {
         var metadata = new MediaMetadata();
 
@@ -581,11 +786,10 @@ public sealed class MetadataReader
         var metadata = new MediaMetadata();
 
         stream.Position = 0;
-        if (Id3v2Metadata.TryRead(stream, out Id3v2Metadata.Id3Tags id3v2))
+        if (Id3v2Metadata.TryRead(stream, out Id3v2Metadata.Id3Tags id3v2, ReadPictureData))
         {
             CanonicalTags.Apply(id3v2.Tags, metadata);
-            metadata.AlbumArt ??= id3v2.AttachedPicture;
-            metadata.AlbumArtMimeType ??= id3v2.AttachedPictureMimeType;
+            ApplyId3v2Extras(id3v2, metadata);
         }
 
         bool id3v1Found = Id3v1.TryRead(stream, out Id3v1Tags id3v1);
@@ -667,7 +871,11 @@ public sealed class MetadataReader
         return metadata;
     }
 
-    private static void MergeMetadata(MediaMetadata target, MediaMetadata source)
+    // INTERNAL RATHER THAN PRIVATE SO THE GATE CAN REACH IT. Reaching it through a real file
+    // would mean a fixture that carries every field MediaMetadata has, in a container read by
+    // the fallback path, which is a fixture nobody can write; the reflection check below needs
+    // the method itself. InternalsVisibleTo for the test project already existed.
+    internal static void MergeMetadata(MediaMetadata target, MediaMetadata source)
     {
         target.Title ??= source.Title;
         target.Artist ??= source.Artist;
@@ -709,6 +917,47 @@ public sealed class MetadataReader
 
         if (target.Pictures.Count == 0)
             target.Pictures.AddRange(source.Pictures);
+
+
+
+        if (target.PictureSummaries.Count == 0)
+
+
+            target.PictureSummaries.AddRange(source.PictureSummaries);
+
+        // THE THIRD TIME THIS MERGE HAS NEEDED A NEW FIELD ADDED BY HAND, and the previous two
+        // were found by a gate rather than by remembering. Ratings and the play counter are
+        // carried the same way as the pictures above: added only when the target has none, since
+        // appending would leave a file reporting one rating twice from two readers.
+        if (target.Ratings.Count == 0)
+            target.Ratings.AddRange(source.Ratings);
+
+        target.PlayCount ??= source.PlayCount;
+
+        // The two lyrics frame lists, under the same only-when-empty rule as the pictures and
+        // the ratings. The `metadata-merge` gate described below is what required these two
+        // lines rather than anybody remembering to write them.
+        if (target.UnsynchronisedLyrics.Count == 0)
+            target.UnsynchronisedLyrics.AddRange(source.UnsynchronisedLyrics);
+
+        if (target.SynchronisedLyrics.Count == 0)
+            target.SynchronisedLyrics.AddRange(source.SynchronisedLyrics);
+
+        // THE FOURTH TIME, AND THE LAST TIME IT CAN HAPPEN SILENTLY. The comment above says this
+        // merge is correct only until the object grows and that nothing tells it when it has;
+        // adding eight fields at once was enough to go and make something tell it. The
+        // `metadata-merge` gate now reflects over every readable property of MediaMetadata,
+        // populates each one in a source object, merges into an empty target and requires every
+        // property to arrive - so a ninth field added without a line here fails a test instead of
+        // quietly disappearing on the one code path that uses this.
+        target.Bpm ??= source.Bpm;
+        target.Grouping ??= source.Grouping;
+        target.Compilation ??= source.Compilation;
+        target.SortTitle ??= source.SortTitle;
+        target.SortArtist ??= source.SortArtist;
+        target.SortAlbum ??= source.SortAlbum;
+        target.SortAlbumArtist ??= source.SortAlbumArtist;
+        target.SortComposer ??= source.SortComposer;
 
         foreach (var kvp in source.CustomTags)
         {

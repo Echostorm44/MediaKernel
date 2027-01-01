@@ -275,9 +275,77 @@ public sealed class TsDemuxer : IDisposable
         isInitialized = tracks.Count > 0;
 
         if (isInitialized && inputStream.CanSeek && fileSize > 0)
+        {
+            foreach (TsTrack track in tracks)
+            {
+                if (track.TrackType == TsTrackType.Unknown && track.StreamType == TsStreamType.PrivateData)
+                    ProbePrivateData(track);
+            }
+
             ProbeTimings();
 
+            // The tables can come late in a file cut from the middle of another, and what was read
+            // to find them holds sound and pictures. ffmpeg reads it again too.
+            inputStream.Position = firstPacketPosition;
+        }
+
         return isInitialized;
+    }
+
+    /// <summary>
+    /// Looks at the sound itself where the tables only say "private data", as mpegts.c does with
+    /// <c>request_probe</c>. ffmpeg writes AAC and MPEG audio into an .m2ts file this way,
+    /// because Blu-ray has no stream type for them.
+    /// </summary>
+    private void ProbePrivateData(TsTrack track)
+    {
+        const int Enough = 1 << 14;
+
+        long resume = inputStream.Position;
+        inputStream.Position = firstPacketPosition;
+        byte[] sound = ArrayPool<byte>.Shared.Rent(Enough);
+        int length = 0;
+        bool started = false;
+
+        for (int i = 0; i < MaxTimingProbePackets && length < Enough && ReadPacket(out var packet); i++)
+        {
+            if (packet.Pid != track.Pid || !packet.PayloadPresent)
+                continue;
+
+            ReadOnlySpan<byte> payload = packet.GetPayload();
+            if (packet.PayloadUnitStart)
+            {
+                if (payload.Length < 9 || payload.Length < 9 + payload[8])
+                    continue;
+                payload = payload[(9 + payload[8])..];
+                started = true;
+            }
+
+            if (!started)
+                continue;
+
+            payload = payload[..Math.Min(payload.Length, Enough - length)];
+            payload.CopyTo(sound.AsSpan(length));
+            length += payload.Length;
+        }
+
+        // Frames one after another from the first byte, which each of these scores above 50.
+        ReadOnlySpan<byte> probe = sound.AsSpan(0, length);
+        string? codec =
+            AacDemuxer.AdtsAacProbe(probe) > MpegAudioDemuxer.AvprobeScoreExtension ? "aac"
+            : Ac3Demuxer.Ac3Eac3Probe(probe, expectEac3: false) > MpegAudioDemuxer.AvprobeScoreExtension ? "ac3"
+            : Ac3Demuxer.Ac3Eac3Probe(probe, expectEac3: true) > MpegAudioDemuxer.AvprobeScoreExtension ? "eac3"
+            : MpegAudioDemuxer.Mp3ReadProbe(probe) > MpegAudioDemuxer.AvprobeScoreExtension ? "mp3"
+            : null;
+
+        if (codec is not null)
+        {
+            track.TrackType = TsTrackType.Audio;
+            track.CodecName = codec;
+        }
+
+        ArrayPool<byte>.Shared.Return(sound);
+        inputStream.Position = resume;
     }
 
     /// <summary>
@@ -313,12 +381,17 @@ public sealed class TsDemuxer : IDisposable
             if (!packet.PayloadUnitStart || !packet.PayloadPresent)
                 continue;
 
-            ushort pid = packet.Pid;
-            var track = tracks.FirstOrDefault(t => t.Pid == pid);
+            TsTrack? track = FindTrack(packet.Pid);
             if (track == null || track.FirstPresentationTimestamp >= 0)
                 continue;
 
-            if (!PesAssembler.TryParsePesTimestamps(packet.GetPayload(), out long pts, out _))
+            // Some encoders give ADTS the stream type of LATM, which is why ffmpeg probes it.
+            ReadOnlySpan<byte> pes = packet.GetPayload();
+            if (track.StreamType == TsStreamType.AacLatm && pes.Length > 9 && 9 + pes[8] < pes.Length
+                && Codecs.AAC.AdtsParser.TryParseHeader(pes[(9 + pes[8])..], out _))
+                track.CodecName = "aac";
+
+            if (!PesAssembler.TryParsePesTimestamps(pes, out long pts, out _))
                 continue;
 
             track.FirstPresentationTimestamp = pts;
@@ -364,6 +437,14 @@ public sealed class TsDemuxer : IDisposable
             if (ProcessPacketForPes(tsPacket, out packet))
                 return true;
         }
+    }
+
+    /// <summary>Goes back to the first packet. Only for a stream that can seek.</summary>
+    internal void Rewind()
+    {
+        foreach (var assembler in pesAssemblers.Values)
+            assembler.Reset();
+        inputStream.Position = firstPacketPosition;
     }
 
     /// <summary>
@@ -605,12 +686,28 @@ public sealed class TsDemuxer : IDisposable
 
             default:
                 // Check if this is a PMT PID
-                if (programs.Values.Any(p => p.PmtPid == pid && !p.PmtParsed))
+                foreach (TsProgram program in programs.Values)
                 {
-                    ParsePmt(packet);
+                    if (program.PmtPid == pid && !program.PmtParsed)
+                    {
+                        ParsePmt(packet);
+                        break;
+                    }
                 }
                 break;
         }
+    }
+
+    /// <summary>A loop, because this runs for every 188 bytes and a lambda allocates each time.</summary>
+    private TsTrack? FindTrack(ushort pid)
+    {
+        foreach (TsTrack track in tracks)
+        {
+            if (track.Pid == pid)
+                return track;
+        }
+
+        return null;
     }
 
     private bool ProcessPacketForPes(TsPacket packet, out TsPacketInfo pesPacket)
@@ -619,7 +716,7 @@ public sealed class TsDemuxer : IDisposable
         ushort pid = packet.Pid;
 
         // Only process PIDs that are elementary streams
-        var track = tracks.FirstOrDefault(t => t.Pid == pid);
+        TsTrack? track = FindTrack(pid);
         if (track == null)
             return false;
 
@@ -751,11 +848,13 @@ public sealed class TsDemuxer : IDisposable
             // Parse ES descriptors for language, etc.
             string? language = null;
             uint registration = 0;
+            string? described = null;
             if (esInfoLength > 0 && esOffset + 5 + esInfoLength <= section.Length)
             {
                 ReadOnlySpan<byte> esDescriptors = section.Slice(esOffset + 5, esInfoLength);
                 language = ParseEsDescriptors(esDescriptors);
                 registration = ParseRegistrationDescriptor(esDescriptors);
+                described = DescribedAudioCodec(registration, esDescriptors);
             }
 
             // Stream type 0x06 is "PES private data" and says nothing about the payload; the
@@ -764,10 +863,12 @@ public sealed class TsDemuxer : IDisposable
             // dropped, so a 302M stream decoded to nothing at all.
             TsTrackType trackType = GetTrackType(streamType);
             string codecName = GetCodecName(streamType);
-            if (streamType == TsStreamType.PrivateData && registration == BssdRegistration)
+            // Broadcasts in Europe say AC-3, E-AC-3 and DTS the same way, with a descriptor of
+            // their own.
+            if (trackType == TsTrackType.Unknown && described is not null)
             {
                 trackType = TsTrackType.Audio;
-                codecName = "s302m";
+                codecName = described;
             }
 
             // Create track for this elementary stream
@@ -793,8 +894,34 @@ public sealed class TsDemuxer : IDisposable
         program.PmtParsed = true;
     }
 
-    /// <summary>'BSSD', the registration descriptor value SMPTE 302M carries.</summary>
-    private const uint BssdRegistration = 0x42535344;
+    /// <summary>
+    /// The audio rows of mpegts.c's <c>REGD_types</c> and <c>DESC_types</c>: the codec a
+    /// registration descriptor or a DVB descriptor names, or null. Opus is left out, because its
+    /// packets carry a header of their own that nothing here takes off.
+    /// </summary>
+    private static string? DescribedAudioCodec(uint registration, ReadOnlySpan<byte> descriptors)
+    {
+        switch (registration)
+        {
+            case 0x41432D33: return "ac3";                               // 'AC-3'
+            case 0x41432D34: return "ac4";                               // 'AC-4'
+            case 0x42535344: return "s302m";                             // 'BSSD', SMPTE 302M
+            case 0x44545331 or 0x44545332 or 0x44545333: return "dts";   // 'DTS1' to 'DTS3'
+            case 0x45414333: return "eac3";                              // 'EAC3'
+        }
+
+        for (int at = 0; at + 2 <= descriptors.Length; at += 2 + descriptors[at + 1])
+        {
+            switch (descriptors[at])
+            {
+                case 0x6A: return "ac3";
+                case 0x7A: return "eac3";
+                case 0x7B: return "dts";
+            }
+        }
+
+        return null;
+    }
 
     /// <summary>
     /// The format identifier of an ES registration descriptor (tag 0x05), or 0 if there is
@@ -856,7 +983,7 @@ public sealed class TsDemuxer : IDisposable
             TsStreamType.Ac3 or TsStreamType.Eac3 or 
             TsStreamType.Dts or TsStreamType.DtsHd or
             TsStreamType.DtsHdMaster or TsStreamType.DtsExpressSecondary or
-            TsStreamType.DtsMisc or TsStreamType.Eac3Secondary or
+            TsStreamType.DtsMisc or TsStreamType.Eac3Secondary or TsStreamType.Eac3Atsc or
             TsStreamType.TrueHd or TsStreamType.Lpcm => TsTrackType.Audio,
 
             TsStreamType.DvbSubtitle or TsStreamType.Teletext or
@@ -877,9 +1004,11 @@ public sealed class TsDemuxer : IDisposable
             TsStreamType.H265 => "hevc",
             TsStreamType.Vp9 => "vp9",
             TsStreamType.Mpeg1Audio or TsStreamType.Mpeg2Audio => "mp3",
-            TsStreamType.AacAdts or TsStreamType.AacLatm => "aac",
+            TsStreamType.AacAdts => "aac",
+            // Not "aac": that decoder takes ADTS, and would play nothing and say nothing.
+            TsStreamType.AacLatm => "aac_latm",
             TsStreamType.Ac3 => "ac3",
-            TsStreamType.Eac3 or TsStreamType.Eac3Secondary => "eac3",
+            TsStreamType.Eac3 or TsStreamType.Eac3Secondary or TsStreamType.Eac3Atsc => "eac3",
             TsStreamType.Dts or TsStreamType.DtsHd or TsStreamType.DtsHdMaster
                 or TsStreamType.DtsExpressSecondary or TsStreamType.DtsMisc => "dts",
             TsStreamType.TrueHd => "truehd",

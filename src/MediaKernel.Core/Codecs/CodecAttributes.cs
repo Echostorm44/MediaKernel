@@ -141,6 +141,13 @@ public interface IAudioDecoder : IDecoder
     void DrainPendingFrames() { }
 
     /// <summary>
+    /// Which speakers the decoded channels are, as WAVEFORMATEXTENSIBLE channel mask bits in the
+    /// order they are interleaved, or zero when the stream does not say. Read it after a frame
+    /// has been decoded.
+    /// </summary>
+    ulong ChannelMask => 0;
+
+    /// <summary>
     /// Tells a decoder the sample rate and channel count the container declared, before
     /// <see cref="IDecoder.Initialize"/>.
     /// </summary>

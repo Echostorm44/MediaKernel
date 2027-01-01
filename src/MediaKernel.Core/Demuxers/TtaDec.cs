@@ -32,6 +32,11 @@ public sealed class TtaDec
     // is the only place a frame's length is written down.
     private readonly List<(long Pos, long Timestamp, int Size)> indexEntries = [];
 
+    /// <summary>Where the frames begin and end, in bytes.</summary>
+    public (long Start, long End) FrameRegion => indexEntries.Count > 0
+        ? (indexEntries[0].Pos, indexEntries[^1].Pos + indexEntries[^1].Size)
+        : (0, 0);
+
     public TtaDec(Stream input) => stream = input;
 
     /// <summary>Always <c>tta</c>.</summary>
@@ -165,6 +170,9 @@ public sealed class TtaDec
         size = read;
         return read > 0;
     }
+
+    /// <summary>Whether <see cref="ReadSeek"/> can be used at all.</summary>
+    public bool CanSeek => stream.CanSeek;
 
     /// <summary>tta.c's <c>tta_read_seek</c>. Returns false where the C returns -1.</summary>
     public bool ReadSeek(long timestamp)

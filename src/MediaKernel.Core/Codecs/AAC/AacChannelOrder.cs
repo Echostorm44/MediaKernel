@@ -119,6 +119,11 @@ internal static class AacChannelOrder
             }
         }
 
+        // A pair followed by a lone channel: FFmpeg's own encoder writes 5.1(side) and 6.1 so.
+        // The order such a stream declares is the order it means.
+        if (singleParity && position == Position.Front && firstPair)
+            return -1;
+
         return channels;
     }
 

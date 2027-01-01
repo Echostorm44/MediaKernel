@@ -708,7 +708,35 @@ public sealed class AlacEnc
 
                     k = 7 - MpegVideo.MathOps.AvLog2(history) + (int)((history + 16) >> 6);
 
-                    while (samples[sOff] == 0 && i < frameSize)
+                    // THE TWO CONDITIONS ARE THE OTHER WAY ROUND FROM THE C, DELIBERATELY, AND IT
+                    // CANNOT CHANGE THE OUTPUT. The C is `while (*samples == 0 && i < frame_size)`,
+                    // which dereferences before it bounds-checks: when a zero run reaches the end
+                    // of the frame, `i` and `samples` have advanced together, so the next test reads
+                    // predictor_buf[ch][frame_size] - one past the end.
+                    //
+                    // FFMPEG GETS AWAY WITH IT AND C# DOES NOT. predictor_buf is
+                    // `int32_t[2][DEFAULT_FRAME_SIZE]` inside the encoder's struct, so that read
+                    // lands on the next channel's buffer or on a later struct member: garbage, but
+                    // addressable, and harmless because the value cannot affect the result - when
+                    // `i == frame_size` the loop must exit whatever the sample says. Here the array
+                    // is exactly frameSize long, so the same read is an IndexOutOfRangeException and
+                    // the encode dies.
+                    //
+                    // WHAT IT COST: any stereo input whose channels are IDENTICAL crashed the
+                    // encoder, because stereo decorrelation turns identical channels into an
+                    // all-zero side channel and the zero run then reaches the end of the frame.
+                    // A mono recording ripped as stereo has exactly that shape, so ripping a mono
+                    // CD to ALAC crashed. Measured after the report and before this change: the
+                    // same throw for identical channels, one silent channel, both channels silent
+                    // and a constant DC level, with ordinary stereo encoding fine. Found by the
+                    // Sweet session when a reseeded corpus happened to draw one tone for both
+                    // channels - not by a gate, because no fixture here had two equal channels.
+                    //
+                    // Swapping the order removes the read and nothing else: every case where the
+                    // C's extra read happens is a case where the loop exits regardless of what it
+                    // read. This is not a behaviour divergence; it is the same loop without an
+                    // out-of-bounds access that C tolerates and this language does not.
+                    while (i < frameSize && samples[sOff] == 0)
                     {
                         sOff++;
                         i++;

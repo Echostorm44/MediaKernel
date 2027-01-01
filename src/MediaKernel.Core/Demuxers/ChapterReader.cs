@@ -30,7 +30,7 @@ public static class ChapterReader
         ArgumentException.ThrowIfNullOrEmpty(filePath);
 
         string extension = Path.GetExtension(filePath).ToLowerInvariant();
-        using var stream = File.OpenRead(filePath);
+        using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         return ReadFromStream(stream, extension);
     }
 
@@ -224,6 +224,26 @@ public static class ChapterReader
                 }
 
                 ComputeChaptersEnd(chapters, TimeSpan.Zero);
+                return chapters;
+            }
+
+            // CHAPTER001=00:01:23.456 and CHAPTER001NAME=..., which is what ffmpeg reads and writes.
+            case ".flac":
+            case ".ogg":
+            case ".oga":
+            case ".opus":
+            {
+                List<Chapter> chapters = Metadata.VorbisComment.OgmChapters(
+                    Metadata.TagWriter.StoredCommentsOf(stream, flac: extension == ".flac"));
+
+                if (chapters.Count > 0)
+                {
+                    stream.Position = 0;
+                    using var pipeline = DecodePipeline.Open(stream, ownsStream: false,
+                                                                   new DecodePipelineOptions { AudioOnly = true });
+                    ComputeChaptersEnd(chapters, TimeSpan.FromTicks(pipeline.GetProgress().TotalDurationTicks));
+                }
+
                 return chapters;
             }
 

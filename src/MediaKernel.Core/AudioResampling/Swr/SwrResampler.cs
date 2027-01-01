@@ -277,7 +277,9 @@ public sealed class SwrResampler
         // than filter_length samples of context left, so multiple_resample's bound comes out at
         // zero and the flush produces nothing, which presents as a stream a few milliseconds
         // short rather than as a failure.
-        int reflection = (Math.Min(inBufferCount, context.FilterLength) + 1) / 2;
+        // Once: swr_convert asks s->flushed before it calls this, and a caller that drains until
+        // nothing comes would otherwise be given the reflection of a reflection for ever.
+        int reflection = flushed ? 0 : (Math.Min(inBufferCount, context.FilterLength) + 1) / 2;
 
         if (reflection > 0)
         {

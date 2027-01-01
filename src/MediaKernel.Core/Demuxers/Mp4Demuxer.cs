@@ -206,6 +206,7 @@ public sealed class Mp4Demuxer : IDisposable
             foreach (var track in tracks)
             {
                 BuildSampleIndex(track);
+                ApplyStatedEncoderDelay(track);
                 MovFixIndex(track);
             }
 
@@ -297,6 +298,9 @@ public sealed class Mp4Demuxer : IDisposable
                 PayloadSize = entry.Size,
             };
 
+            if (track.CurrentSampleIndex == index.Length - 1)
+                (packet.KeepUnits, packet.FrameUnits) = track.LastFrame;
+
             track.CurrentSampleIndex++;
             return true;
         }
@@ -326,6 +330,9 @@ public sealed class Mp4Demuxer : IDisposable
             PayloadPosition = sampleInfo.Offset,
             PayloadSize = sampleInfo.Size
         };
+
+        if (sampleIndex == track.SampleCount - 1 && track.TrackType == Mp4TrackType.Audio)
+            (packet.KeepUnits, packet.FrameUnits) = LastSampleDurations(track);
 
         track.CurrentSampleIndex++;
         return true;
@@ -639,11 +646,115 @@ public sealed class Mp4Demuxer : IDisposable
             {
                 MovReadHmmt(child);
             }
+            else if (child.BoxType == Mp4BoxType.Meta && child.DataSize is > 4 and < long.MaxValue)
+            {
+                ReadEncoderDelay(child);
+            }
             else
             {
                 SkipBytes((long)child.DataSize);
             }
         }
+    }
+
+    /// <summary>
+    /// The half of <c>mov_read_custom</c> that is about sound: how many samples of encoder delay
+    /// the <c>iTunSMPB</c> entry states, for the track that was read last, as in the C.
+    /// </summary>
+    /// <remarks>
+    /// The other half, the tags, is <c>MovMetadata</c>'s. Only sizes are read of everything else in
+    /// here, the pictures above all.
+    /// </remarks>
+    private void ReadEncoderDelay(Mp4BoxHeader meta)
+    {
+        long end = inputStream.Position + (long)meta.DataSize;
+        SkipBytes(4);       // Version and flags.
+
+        while (inputStream.Position + 8 <= end && TryReadBoxHeader(out var child))
+        {
+            long childEnd = inputStream.Position + (long)Math.Min(child.DataSize, (ulong)(end - inputStream.Position));
+            if (child.BoxType != Mp4BoxType.Ilst)
+            {
+                SkipBytes(childEnd - inputStream.Position);
+                continue;
+            }
+
+            while (inputStream.Position + 8 <= childEnd && TryReadBoxHeader(out var entry))
+            {
+                long size = (long)Math.Min(entry.DataSize, (ulong)(childEnd - inputStream.Position));
+
+                // The entry is some 200 bytes; one that is much larger is something else.
+                if (entry.BoxType != Mp4BoxType.FreeForm || size > 1024 || tracks.Count == 0)
+                {
+                    SkipBytes(size);
+                    continue;
+                }
+
+                byte[] bytes = new byte[size];
+                inputStream.ReadExactly(bytes);
+                if (EncoderDelayIn(bytes) is int delay and > 0 and < 16384)
+                    tracks[^1].StatedEncoderDelay = delay;
+            }
+        }
+
+        SkipBytes(end - inputStream.Position);
+    }
+
+    /// <summary>What an <c>iTunSMPB</c> entry gives as its second number, or 0 for any other entry.</summary>
+    private static int EncoderDelayIn(ReadOnlySpan<byte> entry)
+    {
+        bool isIt = false;
+        ReadOnlySpan<byte> value = default;
+        while (entry.Length >= 12)
+        {
+            long size = BinaryPrimitives.ReadUInt32BigEndian(entry);
+            if (size < 12 || size > entry.Length)
+                break;
+            ReadOnlySpan<byte> kind = entry.Slice(4, 4), body = entry[12..(int)size];
+            if (kind.SequenceEqual("name"u8))
+                isIt = body.SequenceEqual("iTunSMPB"u8);
+            else if (kind.SequenceEqual("data"u8) && body.Length > 4)
+                value = body[4..];
+            entry = entry[(int)size..];
+        }
+        if (!isIt)
+            return 0;
+
+        // Four numbers in hex: nothing, the delay, the padding, and the length.
+        string[] numbers = System.Text.Encoding.ASCII.GetString(value).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        return numbers.Length >= 4 && int.TryParse(numbers[1], System.Globalization.NumberStyles.HexNumber,
+                                                   System.Globalization.CultureInfo.InvariantCulture, out int delay) ? delay : 0;
+    }
+
+    /// <summary>
+    /// Gives a track whose encoder delay only a tag states the edit list that says the same.
+    /// </summary>
+    /// <remarks>
+    /// Files that iTunes made up to about version 9 have no edit list. FFmpeg sets the samples to
+    /// skip and leaves the timestamps, so that its sound begins at 0.048 s. With an edit list it
+    /// begins at 0, which is what a player wants of a file with nothing but sound. In one with a
+    /// picture the two would drift apart, and it is left alone. An edit list that is there wins,
+    /// where in FFmpeg the tag does: they say the same in every file seen.
+    /// </remarks>
+    private void ApplyStatedEncoderDelay(Mp4Track track)
+    {
+        if (track.StatedEncoderDelay <= 0 || track.TrackType != Mp4TrackType.Audio || track.GetCodecName() != "aac"
+            || track.EditListEntries is { Count: > 0 } || timescale == 0 || track.Timescale == 0
+            || tracks.Exists(t => t.TrackType == Mp4TrackType.Video))
+        {
+            return;
+        }
+
+        track.EditListEntries =
+        [
+            // To the end and a second more, so that nothing of the last frame is taken for a cut.
+            new Mp4EditListEntry
+            {
+                MediaTime = track.StatedEncoderDelay,
+                Duration = AvRescale((long)track.MediaDuration, timescale, track.Timescale) + timescale,
+                Rate = 1,
+            },
+        ];
     }
 
     /// <summary>
@@ -1281,6 +1392,14 @@ public sealed class Mp4Demuxer : IDisposable
                                               or Mp4BoxType.ChunkOffset64
                                               or Mp4BoxType.SyncSample)
             {
+                if (child.BoxType == Mp4BoxType.SampleSize)
+                    track.SampleSizeTable = (inputStream.Position, (long)child.DataSize);
+                else if (child.BoxType == Mp4BoxType.SampleToChunk)
+                    track.SampleToChunkTable = (inputStream.Position, (long)child.DataSize);
+                else if (child.BoxType is Mp4BoxType.ChunkOffset or Mp4BoxType.ChunkOffset64)
+                    track.ChunkOffsetTable = (inputStream.Position, (long)child.DataSize,
+                                              child.BoxType == Mp4BoxType.ChunkOffset64);
+
                 SkipBytes((long)child.DataSize);
                 continue;
             }
@@ -1634,6 +1753,13 @@ public sealed class Mp4Demuxer : IDisposable
                 track.CodecPrivate = new byte[(int)child.DataSize];
                 inputStream.ReadExactly(track.CodecPrivate);
             }
+            else if (child.BoxType == Mp4BoxType.Chan && child.DataSize is >= 16 and <= 4096)
+            {
+                // mov_read_chan: a version and flags, then the chunk CAF and AIFF have.
+                var layout = new byte[(int)child.DataSize];
+                inputStream.ReadExactly(layout);
+                track.ChannelRoles = Audio.ChannelRoles.FromChanBox(layout.AsSpan(4), track.AudioChannels);
+            }
             else if (child.BoxType == Mp4BoxType.PcmC)
             {
                 ReadPcmConfiguration(track, (long)child.DataSize);
@@ -1828,6 +1954,156 @@ public sealed class Mp4Demuxer : IDisposable
         // Skip any remaining bytes in the box
         if (bytesRemaining > 0)
             SkipBytes(bytesRemaining);
+    }
+
+    /// <summary>
+    /// The bytes of a track's samples, added up from its size table whether or not the open kept
+    /// one, or zero when it has none.
+    /// </summary>
+    public long SampleBytes(Mp4Track track)
+    {
+        ArgumentNullException.ThrowIfNull(track);
+
+        if (track.SampleSizes is not null)
+            return track.SampleSizes.Sum(size => (long)size);
+
+        if (track.SampleSizeTable.Length < 12 || !inputStream.CanSeek)
+            return (long)track.FixedSampleSize * track.SampleCount;
+
+        long resume = inputStream.Position;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(DefaultBufferSize);
+
+        try
+        {
+            inputStream.Position = track.SampleSizeTable.Offset;
+            inputStream.ReadExactly(buffer, 0, 12);
+
+            uint fixedSize = BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(4));
+            long left = BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(8));
+
+            if (fixedSize != 0)
+                return fixedSize * left;
+
+            left = Math.Min(left, (track.SampleSizeTable.Length - 12) / 4);
+            long total = 0;
+
+            while (left > 0)
+            {
+                int count = (int)Math.Min(left, DefaultBufferSize / 4);
+                inputStream.ReadExactly(buffer, 0, count * 4);
+
+                for (int i = 0; i < count; i++)
+                    total += BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(i * 4));
+
+                left -= count;
+            }
+
+            return total;
+        }
+        catch (EndOfStreamException)
+        {
+            return 0;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            inputStream.Position = resume;
+        }
+    }
+
+    /// <summary>
+    /// Whether a track's last chunk, as a metadata-only open found its tables, passes the end of
+    /// the file.
+    /// </summary>
+    /// <remarks>Three short reads, however long the tables are.</remarks>
+    public bool IsCutShort(Mp4Track track)
+    {
+        ArgumentNullException.ThrowIfNull(track);
+
+        if (isFragmented || !inputStream.CanSeek || track.ChunkOffsetTable.Length < 8)
+            return false;
+
+        long resume = inputStream.Position;
+        try
+        {
+            (long table, long length, bool wide) = track.ChunkOffsetTable;
+            int width = wide ? 8 : 4;
+            long chunks = Math.Min(ReadCount(table + 4), (length - 8) / width);
+            if (chunks <= 0)
+                return false;
+
+            Span<byte> entry = stackalloc byte[8];
+            ReadAt(table + 8 + (chunks - 1) * width, entry[..width]);
+            long chunk = wide ? BinaryPrimitives.ReadInt64BigEndian(entry)
+                              : BinaryPrimitives.ReadUInt32BigEndian(entry);
+
+            return chunk + LastChunkBytes(track) > inputStream.Length;
+        }
+        catch (EndOfStreamException)
+        {
+            return false;
+        }
+        finally
+        {
+            inputStream.Position = resume;
+        }
+    }
+
+    /// <summary>The size of a track's last chunk, or zero where the tables do not say.</summary>
+    private long LastChunkBytes(Mp4Track track)
+    {
+        if (track.SampleToChunkTable.Length < 20 || track.SampleSizeTable.Length < 12)
+            return 0;
+
+        long runs = Math.Min(ReadCount(track.SampleToChunkTable.Offset + 4),
+                             (track.SampleToChunkTable.Length - 8) / 12);
+        if (runs <= 0)
+            return 0;
+
+        long inChunk = ReadCount(track.SampleToChunkTable.Offset + 8 + (runs - 1) * 12 + 4);
+        long fixedSize = ReadCount(track.SampleSizeTable.Offset + 4);
+        long samples = ReadCount(track.SampleSizeTable.Offset + 8);
+
+        // Uncompressed audio may give a size here that is not that of a sample.
+        if (fixedSize != 0)
+            return 0;
+
+        samples = Math.Min(samples, (track.SampleSizeTable.Length - 12) / 4);
+        inChunk = Math.Min(inChunk, samples);
+        inputStream.Position = track.SampleSizeTable.Offset + 12 + (samples - inChunk) * 4;
+
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(DefaultBufferSize);
+        try
+        {
+            long total = 0;
+            while (inChunk > 0)
+            {
+                int count = (int)Math.Min(inChunk, DefaultBufferSize / 4);
+                inputStream.ReadExactly(buffer, 0, count * 4);
+                for (int i = 0; i < count; i++)
+                    total += BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(i * 4));
+                inChunk -= count;
+            }
+
+            return total;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private uint ReadCount(long position)
+    {
+        Span<byte> bytes = stackalloc byte[4];
+        ReadAt(position, bytes);
+        return BinaryPrimitives.ReadUInt32BigEndian(bytes);
+    }
+
+    private void ReadAt(long position, Span<byte> bytes)
+    {
+        inputStream.Position = position;
+        inputStream.ReadExactly(bytes);
     }
 
     private void ParseSampleSize(Mp4BoxHeader header, Mp4Track track)
@@ -2133,6 +2409,11 @@ public sealed class Mp4Demuxer : IDisposable
         bool foundNonEmptyEdit = false;
         var frameDurationBuffer = new List<long>();
 
+        // What one tick of the movie's clock, in which an edit states its length, is in the track's.
+        long editPrecision = timescale == track.Timescale || timescale == 0
+            ? 0
+            : (track.Timescale / timescale) + 1;
+
         // "If the dts_shift is positive (in case of negative ctts values in mov), then negate
         // the DTS by dts_shift"
         if (track.DtsShift > 0)
@@ -2258,6 +2539,18 @@ public sealed class Mp4Demuxer : IDisposable
                     Discard = discard,
                 });
 
+                if (isAudio && !discard)
+                {
+                    // Not in the C, which plays a frame the edit ends inside to the frame's end.
+                    // Where stts says the same to within what an edit can express, stts is exact.
+                    (long stated, long before) = index + 1 < oldCount
+                        ? (frameDuration, frameDuration)
+                        : LastSampleDurations(track);
+                    long toEdit = editListDuration + editListMediaTime - currentCts;
+                    bool ends = stated > 0 && toEdit < stated && Math.Abs(toEdit - stated) > editPrecision;
+                    track.LastFrame = (ends ? toEdit : stated, before);
+                }
+
                 // "Only start incrementing DTS in frame_duration amounts, when we encounter a
                 // frame in edit list."
                 if (editListStartEncountered)
@@ -2308,8 +2601,34 @@ public sealed class Mp4Demuxer : IDisposable
         track.StartTime = emptyEditsSumDuration;
         track.SkipSamples = skipSamples;
         track.StartPad = skipSamples;
-        track.IndexEntries = entries.ToArray();
+
+        // An edit that keeps every sample, which is nearly every audio file, fits where the old
+        // index was. An audiobook's is a hundred megabytes, and a third copy of it is no use.
+        if (entries.Count == oldCount)
+        {
+            entries.CopyTo(oldIndex);
+            track.IndexEntries = oldIndex;
+        }
+        else
+        {
+            track.IndexEntries = entries.ToArray();
+        }
+
         track.CurrentSampleIndex = 0;
+    }
+
+    /// <summary>
+    /// How long <c>stts</c> says the last sample is, and how long the one before it is. A lossy
+    /// frame is always full, so a last one stated as shorter is where the sound really ends.
+    /// </summary>
+    private static (long Last, long Before) LastSampleDurations(Mp4Track track)
+    {
+        if (track.TimeToSampleEntries is not { Count: > 0 } runs)
+            return default;
+
+        (uint count, uint last) = runs[^1];
+        long before = count > 1 ? last : runs.Count > 1 ? runs[^2].SampleDelta : 0;
+        return (last, before);
     }
 
     /// <summary>
@@ -3092,8 +3411,20 @@ public sealed class Mp4Track
     public uint TrackId { get; set; }
     public Mp4TrackType TrackType { get; set; }
     public uint Timescale { get; set; }
+
+    /// <summary>The samples of encoder delay an <c>iTunSMPB</c> tag states, or 0.</summary>
+    internal int StatedEncoderDelay { get; set; }
     public ulong Duration { get; set; }
     public ulong MediaDuration { get; set; }
+
+    /// <summary>Where the size table is, for a metadata-only open that did not read it.</summary>
+    public (long Offset, long Length) SampleSizeTable { get; set; }
+
+    /// <summary>Where the sample-to-chunk table is, for the same kind of open.</summary>
+    public (long Offset, long Length) SampleToChunkTable { get; set; }
+
+    /// <summary>Where the chunk offsets are, for the same kind of open, and whether they are 64-bit.</summary>
+    public (long Offset, long Length, bool Wide) ChunkOffsetTable { get; set; }
 
     /// <summary>
     /// How much media the edit list says to discard from the start, in this track's timescale -
@@ -3137,6 +3468,9 @@ public sealed class Mp4Track
     /// </summary>
     public long SkipSamples { get; set; }
 
+    /// <summary>What the last presented sound frame keeps, and what a whole one is, in the track's timescale.</summary>
+    internal (long Keep, long Frame) LastFrame { get; set; }
+
     /// <summary>
     /// <c>sc-&gt;start_pad</c>: the same figure as <see cref="SkipSamples"/>, kept because a
     /// seek recomputes the skip from it rather than from the running count.
@@ -3169,6 +3503,9 @@ public sealed class Mp4Track
     
     // Codec info
     public uint CodecFourCC { get; set; }
+
+    /// <summary>What a 'chan' box says each channel is, or null.</summary>
+    internal Audio.Ebur128ChannelRole[]? ChannelRoles { get; set; }
 
     /// <summary>The 'pcmC' box's format flags; bit 0 means little-endian.</summary>
     public int PcmFormatFlags { get; set; }
@@ -3449,6 +3786,15 @@ public struct Mp4Packet
     public bool IsKeyframe;
     public long PayloadPosition;
     public int PayloadSize;
+
+    /// <summary>
+    /// On a track's last sound packet, how much of it the file presents, in the track's timescale,
+    /// or zero where it does not say.
+    /// </summary>
+    public long KeepUnits;
+
+    /// <summary>What a whole frame is in the same units, or zero where only one is stored.</summary>
+    public long FrameUnits;
 
     /// <summary>
     /// <c>AV_PKT_FLAG_DISCARD</c>: the edit list does not present this sample. It is handed out

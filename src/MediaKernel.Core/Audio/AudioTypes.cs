@@ -270,14 +270,31 @@ namespace MediaKernel.Core.Audio
         /// <summary>Gets current latency in microseconds.</summary>
         long GetLatencyMicroseconds();
         
+        /// <summary>
+        /// How much of what has been written is still to be heard. Falls as the device plays.
+        /// </summary>
+        /// <remarks>
+        /// Without it an output is taken to hold its whole latency, which puts a position behind
+        /// the sound by however much of that is empty.
+        /// </remarks>
+        long GetHeldMicroseconds() => GetLatencyMicroseconds();
+
+        /// <summary>
+        /// How much written audio the last <see cref="SetDevice"/> threw away before it was heard:
+        /// zero when the device stayed open, and null from an output that does not know.
+        /// </summary>
+        /// <remarks>The writer writes that much again, so that nothing is missing after a switch.</remarks>
+        long? GetDiscardedMicroseconds() => null;
+
         /// <summary>Gets current statistics.</summary>
         AudioOutputStatistics GetStatistics();
         
         /// <summary>Gets available output devices.</summary>
         ReadOnlySpan<AudioOutputDevice> GetDevices();
         
-        /// <summary>Sets the output device.</summary>
-        bool SetDevice(string deviceId);
+        /// <summary>Sets the output device, or goes to the system's default when given null.</summary>
+        /// <returns>Whether the output is on that device now. When not, it stays where it was.</returns>
+        bool SetDevice(string? deviceId);
         
         /// <summary>Gets or sets master volume (0.0 to 1.0).</summary>
         float Volume { get; set; }

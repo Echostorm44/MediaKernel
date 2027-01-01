@@ -41,6 +41,8 @@ public sealed class WmaProDecoderAdapter : AudioDecoderAdapterBase
 
     public override int Channels => decoder.Channels;
 
+    public override ulong ChannelMask => decoder.ChannelMask;
+
     /// <summary>
     /// The container's rate, channel count and block alignment, which the extradata does not
     /// fully carry. <c>block_align</c> is the one that cannot be defaulted.

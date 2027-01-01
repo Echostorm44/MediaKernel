@@ -400,52 +400,7 @@ public sealed class AudioConversionPipeline
             Stage = "writing tags"
         });
 
-        var destination = new MediaMetadata
-        {
-            Title = source.Title,
-            Artist = source.Artist,
-            Album = source.Album,
-            AlbumArtist = source.AlbumArtist,
-            Genre = source.Genre,
-            Year = source.Year,
-            TrackNumber = source.TrackNumber,
-            TrackTotal = source.TrackTotal,
-            DiscNumber = source.DiscNumber,
-            DiscTotal = source.DiscTotal,
-            Composer = source.Composer,
-            Comment = source.Comment,
-            Lyrics = source.Lyrics,
-            Copyright = source.Copyright,
-
-            // The four generic names promoted from CustomTags, which travel for exactly the
-            // reason the rest do: they describe the WORK, not the file. `encoder` deliberately
-            // does not travel - the new file was encoded by something else - but `encoded_by`
-            // names who produced the recording and is as much the work's as its publisher is.
-            // A field-by-field copy is correct only until the object grows, and the tag matrix
-            // caught the same omission in MetadataReader's fallback merge the day it happened.
-            Publisher = source.Publisher,
-            Performer = source.Performer,
-            EncodedBy = source.EncodedBy,
-            Language = source.Language,
-
-            AlbumArt = source.AlbumArt,
-            AlbumArtMimeType = source.AlbumArtMimeType,
-
-            // ReplayGain travels, because it describes the AUDIO's loudness and the conversion
-            // did not change it - for a lossless target the samples are identical, and for a
-            // lossy one they are close enough that the measured gain still applies far better
-            // than no value at all.
-            ReplayGainTrack = source.ReplayGainTrack,
-            ReplayGainAlbum = source.ReplayGainAlbum,
-            ReplayGainTrackPeak = source.ReplayGainTrackPeak,
-            ReplayGainAlbumPeak = source.ReplayGainAlbumPeak
-        };
-
-        foreach (var picture in source.Pictures)
-            destination.Pictures.Add(picture);
-
-        foreach (var pair in source.CustomTags)
-            destination.CustomTags[pair.Key] = pair.Value;
+        MediaMetadata destination = TagsThatTravel(source);
 
         try
         {
@@ -496,12 +451,132 @@ public sealed class AudioConversionPipeline
         return tags.AlbumArt is { Length: > 0 } ? 1 : 0;
     }
 
+    /// <summary>
+    /// The tags that follow a work into a converted file, as distinct from facts about the old
+    /// file.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// THE THIRD FIELD-BY-FIELD COPY OF MediaMetadata IN THIS PROJECT, and the third to be
+    /// silently wrong when the object grew. The other two are MetadataReader.MergeMetadata and
+    /// TagWriter.ToCanonical, and all three carried a comment saying a copy like this is correct
+    /// only until somebody adds a field. Being right about the failure mode three times over
+    /// without catching an instance of it is what finally bought the audit: the `tags-extras`
+    /// gate reflects over every property of MediaMetadata and requires each one either to travel
+    /// or to appear in the exclusion list below, so a fourth omission fails a test instead of
+    /// quietly dropping a user's sort names on the way to an MP3.
+    /// </para>
+    /// <para>
+    /// Extracted from the middle of the conversion for that reason alone - it was an object
+    /// initialiser inline in a method, which no gate can reach. It is `internal` so the audit
+    /// can call it; InternalsVisibleTo for the test project already existed.
+    /// </para>
+    /// <para>
+    /// WHAT DELIBERATELY DOES NOT TRAVEL, which the audit asserts rather than merely tolerates:
+    /// <c>Encoder</c>, because the new file was encoded by something else and carrying the old
+    /// encoder's name forward is a lie about the bytes - while <c>EncodedBy</c> does travel,
+    /// since it names who produced the recording and is as much the work's as its publisher is.
+    /// <c>DurationMilliseconds</c> is not a tag and comes from the demuxer.
+    /// </para>
+    /// <para>
+    /// RATINGS AND THE PLAY COUNT TRAVEL, which they did not before this method existed. They
+    /// are the user's relationship to the work rather than a property of the file, they survive
+    /// a conversion in every tagger surveyed, and a library that loses its stars on a format
+    /// change has lost something nothing can reconstruct. The raw value goes across untouched -
+    /// the mechanism is recorded in each rating, so a POPM byte stays a POPM byte and is not
+    /// rescaled into whatever the destination container happens to prefer.
+    /// </para>
+    /// </remarks>
+    internal static MediaMetadata TagsThatTravel(MediaMetadata source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+
+        var destination = new MediaMetadata
+        {
+            Title = source.Title,
+            Artist = source.Artist,
+            Album = source.Album,
+            AlbumArtist = source.AlbumArtist,
+            Genre = source.Genre,
+            Year = source.Year,
+            TrackNumber = source.TrackNumber,
+            TrackTotal = source.TrackTotal,
+            DiscNumber = source.DiscNumber,
+            DiscTotal = source.DiscTotal,
+            Composer = source.Composer,
+            Comment = source.Comment,
+            Lyrics = source.Lyrics,
+            Copyright = source.Copyright,
+
+            // The four generic names promoted from CustomTags, which travel for exactly the
+            // reason the rest do: they describe the WORK, not the file.
+            Publisher = source.Publisher,
+            Performer = source.Performer,
+            EncodedBy = source.EncodedBy,
+            Language = source.Language,
+
+            AlbumArt = source.AlbumArt,
+            AlbumArtMimeType = source.AlbumArtMimeType,
+
+            // ReplayGain travels, because it describes the AUDIO's loudness and the conversion
+            // did not change it - for a lossless target the samples are identical, and for a
+            // lossy one they are close enough that the measured gain still applies far better
+            // than no value at all.
+            ReplayGainTrack = source.ReplayGainTrack,
+            ReplayGainAlbum = source.ReplayGainAlbum,
+            ReplayGainTrackPeak = source.ReplayGainTrackPeak,
+            ReplayGainAlbumPeak = source.ReplayGainAlbumPeak,
+
+            // The canonical extras. Every one describes the work or the listener's view of it,
+            // and none of them describes the old file.
+            Bpm = source.Bpm,
+            Grouping = source.Grouping,
+            Compilation = source.Compilation,
+            SortTitle = source.SortTitle,
+            SortArtist = source.SortArtist,
+            SortAlbum = source.SortAlbum,
+            SortAlbumArtist = source.SortAlbumArtist,
+            SortComposer = source.SortComposer,
+
+            PlayCount = source.PlayCount,
+        };
+
+        foreach (EmbeddedPicture picture in source.Pictures)
+            destination.Pictures.Add(picture);
+
+        destination.Ratings.AddRange(source.Ratings);
+
+
+        destination.PictureSummaries.AddRange(source.PictureSummaries);
+
+        // THE LYRICS FRAMES TRAVEL, both forms. They are the work's words, which is as much the
+        // work's as its title is, and the conversion did not change them. The bare Lyrics field
+        // above has always travelled; these carry the language, the descriptor and - for SYLT -
+        // the timestamps, which the field has no room for, so leaving them behind would turn a
+        // converted file's synchronised lyrics into a flat block of text at best and nothing at
+        // all at worst.
+        //
+        // The frames go across unchanged rather than being reinterpreted for the destination.
+        // SYLT is an ID3v2 frame and a Vorbis comment has no equivalent, so a conversion to FLAC
+        // carries them in the model and the FLAC writer has nowhere to put them - that is a
+        // writer's gap, recorded as one, and it is still strictly better than discarding them
+        // here, because an MP3-to-MP3 conversion keeps them and nothing is lost that was not
+        // already unrepresentable.
+        destination.UnsynchronisedLyrics.AddRange(source.UnsynchronisedLyrics);
+        destination.SynchronisedLyrics.AddRange(source.SynchronisedLyrics);
+
+        foreach (KeyValuePair<string, string> pair in source.CustomTags)
+            destination.CustomTags[pair.Key] = pair.Value;
+
+        return destination;
+    }
+
     /// <summary>Whether the metadata carries anything worth writing.</summary>
     /// <remarks>
     /// Checked so that an untagged input does not cause a tag write at all - rewriting a freshly
     /// encoded file to add nothing is pointless work and one more chance to corrupt it.
     /// </remarks>
-    private static bool HasAnything(MediaMetadata tags) =>
+    internal static bool HasAnything(MediaMetadata tags) =>
         !string.IsNullOrEmpty(tags.Title)
         || !string.IsNullOrEmpty(tags.Artist)
         || !string.IsNullOrEmpty(tags.Album)
@@ -510,6 +585,25 @@ public sealed class AudioConversionPipeline
         || !string.IsNullOrEmpty(tags.Year)
         || !string.IsNullOrEmpty(tags.Composer)
         || !string.IsNullOrEmpty(tags.Comment)
+        || !string.IsNullOrEmpty(tags.Lyrics)
+        || !string.IsNullOrEmpty(tags.Copyright)
+        || !string.IsNullOrEmpty(tags.Publisher)
+        || !string.IsNullOrEmpty(tags.Performer)
+        || !string.IsNullOrEmpty(tags.EncodedBy)
+        || !string.IsNullOrEmpty(tags.Language)
+        || !string.IsNullOrEmpty(tags.Grouping)
+        || !string.IsNullOrEmpty(tags.SortTitle)
+        || !string.IsNullOrEmpty(tags.SortArtist)
+        || !string.IsNullOrEmpty(tags.SortAlbum)
+        || !string.IsNullOrEmpty(tags.SortAlbumArtist)
+        || !string.IsNullOrEmpty(tags.SortComposer)
+        || tags.Bpm is not null
+        || tags.Compilation is not null
+        || tags.TrackTotal > 0
+        || tags.DiscTotal > 0
+        || tags.Ratings.Count > 0
+        || tags.UnsynchronisedLyrics.Count > 0
+        || tags.SynchronisedLyrics.Count > 0
         || tags.TrackNumber > 0
         || tags.DiscNumber > 0
         || tags.AlbumArt is { Length: > 0 }
@@ -603,11 +697,9 @@ public sealed class AudioConversionPipeline
 
             case 32:
             {
-                var ints = new int[count];
-                AudioResampling.SampleConverter.Float32ToInt32(samples[..count], ints);
-                var bytes = new byte[count * 4];
-                MemoryMarshal.AsBytes<int>(ints).CopyTo(bytes);
-                return bytes;
+                // The encoders that take 32 bits take them as floats. Integers here made a WAV that
+                // said float and was noise.
+                return MemoryMarshal.AsBytes(samples[..count]).ToArray();
             }
 
             default:

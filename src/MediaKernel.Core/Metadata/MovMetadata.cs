@@ -51,6 +51,70 @@ public static class MovMetadata
         public Dictionary<string, string> Tags { get; } = new(StringComparer.OrdinalIgnoreCase);
         public byte[]? AttachedPicture { get; set; }
         public string? AttachedPictureMimeType { get; set; }
+
+        /// <summary>
+        /// What the file declares about each `covr` picture, without the pictures.
+        /// </summary>
+        /// <remarks>
+        /// AN MP4 DECLARES LESS ABOUT A PICTURE THAN ANY OTHER MECHANISM HERE. A `covr` atom has
+        /// a data-type field saying JPEG or PNG and a length, and that is all: no picture type,
+        /// no description, no dimensions. So these summaries carry
+        /// <see cref="PictureType.Other"/> rather than a guess at front cover - a `covr` IS
+        /// conventionally the front cover, but the file does not say so, and the one place that
+        /// distinction matters is a scan trying to tell a cover from a 32x32 file icon.
+        /// </remarks>
+        public List<PictureSummary> PictureSummaries { get; } = new();
+
+        /// <summary>
+        /// Every `covr` picture in the file, payload included - what a WRITER needs rather than
+        /// what a scan needs.
+        /// </summary>
+        /// <remarks>
+        /// THE SUMMARIES ARE NOT A SUBSTITUTE, which is how this came to be missing. A caller
+        /// asking "has this file got art?" is answered completely by
+        /// <see cref="PictureSummaries"/>, so nothing went red - but a read-modify-write hands
+        /// <see cref="MediaMetadata.Pictures"/> back to the writer, and with this empty an M4A
+        /// retag had no picture to carry.
+        ///
+        /// EVERY picture, where <see cref="AttachedPicture"/> keeps only the first: an audiobook
+        /// with a cover and a back cover has two here and one there. Each carries
+        /// <see cref="PictureType.Other"/> for the reason the summaries do - a `covr` atom does
+        /// not state a picture type, and inventing front cover for it would be a guess the file
+        /// does not support.
+        /// </remarks>
+        public List<EmbeddedPicture> Pictures { get; } = new();
+
+        /// <summary>
+        /// Ratings from the two atoms libavformat has no code for, kept OUT of <see cref="Tags"/>.
+        /// </summary>
+        /// <remarks>
+        /// Separate from the tag dictionary, and deliberately. <see cref="Tags"/> is checked
+        /// against what ffprobe reports from the same bytes; a key in it that ffmpeg never
+        /// produces turns that comparison into a list of differences to explain away rather than
+        /// a verdict. Neither `rate` nor `Xtra` appears anywhere in libavformat, so they can only
+        /// be read by departing from the C, and the departure is confined to a field the oracle
+        /// does not look at.
+        ///
+        /// The freeform rating conventions are NOT here. `----:com.apple.iTunes:RATING` and a
+        /// freeform `Rating` arrive through mov_read_custom, which ffmpeg does have, so they land
+        /// in <see cref="Tags"/> like any other freeform field and are recognised afterwards by
+        /// <see cref="TrackRatings"/>.
+        /// </remarks>
+        public List<TrackRating> Ratings { get; } = new();
+
+        /// <summary>
+        /// Beats per minute from the `tmpo` atom, kept out of <see cref="Tags"/> for the same
+        /// reason the ratings are.
+        /// </summary>
+        /// <remarks>
+        /// `tmpo` is the odd one of the three atoms this file reads without a C function to
+        /// translate, because ffmpeg is not merely silent about it - movenc.c has
+        /// mov_write_tmpo_tag and WRITES one, from a metadata key spelled `tmpo`, while mov.c's
+        /// read table has no entry at all. So the reference can produce a fixture it cannot
+        /// itself read back, which is a better oracle than `rate` or `Xtra` get: the bytes under
+        /// test are ffmpeg's own rather than ours.
+        /// </remarks>
+        public int? Bpm { get; set; }
     }
 
     // =============================================================================================
@@ -208,6 +272,12 @@ public static class MovMetadata
     private static readonly uint TagCustom = MkTag('-', '-', '-', '-');
     private static readonly uint TagMdir = MkTag('m', 'd', 'i', 'r');
 
+    // Neither of these is in mov.c. See MovTags.Ratings for why they are read anyway, and why
+    // what they produce is kept out of the tag dictionary.
+    private static readonly uint TagRate = MkTag('r', 'a', 't', 'e');
+    private static readonly uint TagXtra = MkTag('X', 't', 'r', 'a');
+    private static readonly uint TagTmpo = MkTag('t', 'm', 'p', 'o');
+
     // =============================================================================================
     // The reader, mirroring the avio calls the C uses
     // =============================================================================================
@@ -280,7 +350,7 @@ public static class MovMetadata
 
     private sealed class MovContext
     {
-        public MovTags Result { get; } = new();
+        public MovTags Result { get; set; } = new();
         public bool ItunesMetadata;
         public bool FoundHdlrMdta;
         public string?[]? MetaKeys;
@@ -348,6 +418,48 @@ public static class MovMetadata
     }
 
     /// <summary>
+    /// The entries of an <c>ilst</c>, each with what the reader makes of it alone.
+    /// </summary>
+    /// <param name="stream">The file.</param>
+    /// <param name="meta">
+    /// The atoms beside the <c>ilst</c>, which are needed because a QuickTime file's entries are
+    /// numbered and only the <c>keys</c> atom says what the numbers mean.
+    /// </param>
+    /// <param name="ilst">The <c>ilst</c> itself.</param>
+    internal static List<IlstEntry> ReadIlstEntries(Stream stream, List<MovAtomSpan> meta,
+                                                    MovAtomSpan ilst)
+    {
+        var pb = new MovIo(stream);
+        var c = new MovContext();
+
+        foreach (MovAtomSpan atom in meta)
+        {
+            if (atom.Type is "hdlr" or "keys")
+            {
+                pb.Seek(atom.Offset);
+                MovReadDefault(pb, new MovAtom(TagMeta, atom.Length), c);
+            }
+        }
+
+        c.ItunesMetadata = true;
+        var entries = new List<IlstEntry>();
+
+        foreach (MovAtomSpan atom in MovTagWriter.ReadAtoms(stream, ilst.PayloadOffset, ilst.End))
+        {
+            c.Result = new MovTags();
+            pb.Seek(atom.Offset);
+
+            if (atom.Type != "covr")
+                MovReadDefault(pb, new MovAtom(TagIlst, atom.Length), c);
+
+            pb.Seek(atom.Offset);
+            entries.Add(new IlstEntry(atom.Type, pb.ReadBytes((int)atom.Length), c.Result));
+        }
+
+        return entries;
+    }
+
+    /// <summary>
     /// mov_read_default, narrowed to the metadata subtree.
     /// </summary>
     /// <remarks>
@@ -407,6 +519,22 @@ public static class MovMetadata
             else if (type == TagCustom)
             {
                 MovReadCustom(pb, new MovAtom(type, payload), c);
+            }
+            else if (type == TagRate && c.ItunesMetadata)
+            {
+                // Gated on the iTunes flag so this can only fire inside `ilst`. `rate` is also a
+                // legal field elsewhere in an MP4 with an entirely different meaning - a playback
+                // or data rate - and reading one of those as a star rating would invent a rating
+                // out of a speed.
+                MovReadRate(pb, new MovAtom(type, payload), c);
+            }
+            else if (type == TagTmpo && c.ItunesMetadata)
+            {
+                MovReadTmpo(pb, new MovAtom(type, payload), c);
+            }
+            else if (type == TagXtra)
+            {
+                MovReadXtra(pb, new MovAtom(type, payload), c);
             }
             else if (c.ItunesMetadata || UdtaTable.ContainsKey(type))
             {
@@ -863,9 +991,28 @@ public static class MovMetadata
                 : "image/jpeg";
         }
 
+        // EVERY picture is summarised, where only the FIRST one's bytes are kept below - an
+        // audiobook with a cover and a back cover reports two summaries and one AttachedPicture.
+        // The MIME recorded is the one the BYTES say, not the one the atom declared, since the
+        // sniff above has already corrected a `covr` whose declared type disagrees with its
+        // signature.
+        c.Result.PictureSummaries.Add(new PictureSummary(
+            PictureType.Other, mime, Description: null, picture.Length));
+
         // The first picture wins, which is av_dict_set's behaviour for everything else here.
         c.Result.AttachedPicture ??= picture;
         c.Result.AttachedPictureMimeType ??= mime;
+
+        // And the whole picture, for a writer rather than a player. See MovTags.Pictures: every
+        // one of them, with the MIME the BYTES say rather than the one the atom declared, so a
+        // `covr` that calls a PNG a JPEG is carried as the PNG it is.
+        c.Result.Pictures.Add(new EmbeddedPicture
+        {
+            Type = PictureType.Other,
+            MimeType = mime,
+            Description = null,
+            Data = picture,
+        });
     }
 
     /// <summary>
@@ -927,6 +1074,273 @@ public static class MovMetadata
 
         pb.Seek(end);
     }
+
+    // =============================================================================================
+    // THE TWO ATOMS LIBAVFORMAT HAS NO CODE FOR
+    //
+    // Everything above this line is a translation of mov.c. These two are not, because there is
+    // nothing in mov.c to translate: libavformat carries no handler for `rate` and none for
+    // `Xtra`, so a rating stored in either is invisible to ffmpeg and ffprobe. That has two
+    // consequences worth stating before the code.
+    //
+    // FFPROBE IS NOT AN ORACLE HERE. It is one for every other field this file reads, and that is
+    // the usual reason to trust this parser. For these two the reference cannot read the bytes at
+    // all, so a gate that compares against it would compare nothing against nothing and pass. The
+    // ratings these produce are therefore kept out of the tag dictionary - see MovTags.Ratings -
+    // and gated against hand-built atoms whose contents are fixed by construction, plus the real
+    // corpus files that carry them.
+    //
+    // `Xtra` IS TRANSLATED FROM ExifTool AND THEN CHECKED AGAINST WINDOWS ITSELF.
+    // The atom is undocumented by Microsoft, so ReadXtraValue and the entry walker in ExifTool's
+    // lib/Image/ExifTool/Microsoft.pm are what the parser below follows - they are the only
+    // reference implementation of it. The entry framing can be read straight off a real file and
+    // is big-endian like the rest of an MP4. The byte order of the value PAYLOAD cannot: the one
+    // file in this corpus that carries a rating carries a zero, which reads the same either way.
+    //
+    // ExifTool states the answer in a comment beside the switch that does it - "all dumb
+    // Microsoft values are little-endian inside a big-endian-format file" - and that is a
+    // citation rather than a measurement, so it was measured. Windows invented this atom and
+    // Windows can be asked: an `Xtra` entry hand-built into a generated MP4 and handed to the
+    // shell's own Rating property reads back
+    //
+    //     VARTYPE 19, 8 bytes, little-endian, 1 / 75 / 99  ->  1 Star / 4 Stars / 5 Stars
+    //     VARTYPE 19, 8 bytes, BIG-endian, 75              ->  Unrated
+    //     VARTYPE  3, 4 bytes, little-endian, 75           ->  Unrated
+    //
+    // which settles the byte order, and settles it falsifiably: the wrong order is not merely
+    // undocumented, it is visibly wrong to the program that wrote the format. The third row is
+    // the surprise and it matters for the corpus - see MovReadXtra.
+    // =============================================================================================
+
+    /// <summary>
+    /// The `rate` atom inside `ilst`: the native MP4 star rating, as MusicBee writes it.
+    /// </summary>
+    /// <remarks>
+    /// Published as an integer from 0 to 100, and that is how the convention is described, but it
+    /// is NOT what the corpus holds. All seven MP4s here that carry `rate` carry it as UTF-8 text
+    /// reading "-1", and all seven were written by the same FAAC 1.26.1 toolchain in 2007 - which
+    /// makes those seven an encoder's template rather than evidence of a player storing stars.
+    /// Both encodings are read, because a corpus proves existence and never limits, and the value
+    /// is handed on as the file states it: "-1" means unrated and converting it to a star count
+    /// here would require this parser to decide what the scale is.
+    /// </remarks>
+    private static void MovReadRate(MovIo pb, MovAtom atom, MovContext c)
+    {
+        long end = pb.Tell + atom.Size;
+        string? raw = ReadDataChildAsText(pb, atom);
+
+        if (!string.IsNullOrEmpty(raw))
+            c.Result.Ratings.Add(new TrackRating(RatingMechanism.Mp4Rate, raw));
+
+        pb.Seek(end);
+    }
+
+    /// <summary>
+    /// The `tmpo` atom inside `ilst`: beats per minute, which ffmpeg writes and cannot read.
+    /// </summary>
+    /// <remarks>
+    /// movenc.c's mov_write_tmpo_tag writes a 16-bit big-endian integer in a `data` atom of type
+    /// 21, from a metadata key spelled `tmpo`; mov.c's read table has no entry, so ffprobe
+    /// reports nothing for a file ffmpeg itself produced. That asymmetry is what makes this the
+    /// best-gated of the three unreadable atoms - `ffmpeg -metadata tmpo=120` builds a fixture
+    /// whose bytes are the reference's own, so the test is not checking this project's writer
+    /// against this project's reader.
+    ///
+    /// A value that is not an integer is dropped rather than carried as text: unlike `rate`,
+    /// where "-1" is a meaningful statement in the convention, a tempo is a number and nothing
+    /// else, and <see cref="MediaMetadata.Bpm"/> is typed accordingly.
+    /// </remarks>
+    private static void MovReadTmpo(MovIo pb, MovAtom atom, MovContext c)
+    {
+        long end = pb.Tell + atom.Size;
+        string? raw = ReadDataChildAsText(pb, atom);
+
+        if (raw is not null
+            && int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int beats))
+        {
+            c.Result.Bpm ??= beats;
+        }
+
+        pb.Seek(end);
+    }
+
+    /// <summary>
+    /// The `data` child of an iTunes-style atom, rendered as text, or null if there is not one.
+    /// </summary>
+    /// <remarks>
+    /// ONE READER FOR BOTH ATOMS THIS FILE ADDS, because the alternative is the same fifteen
+    /// lines of header checks twice and two chances to get the bounds different. The header is
+    /// the one mov_read_udta_string reads for an iTunes atom: a size, the `data` tag, a 32-bit
+    /// type and a 32-bit locale, sixteen bytes in all. The integer branches mirror that
+    /// function's, sign extension included, so an atom read here and an atom read there cannot
+    /// disagree about what type 21 at three bytes means.
+    ///
+    /// The stream is left wherever reading stopped; both callers seek to the atom's end
+    /// afterwards, which is what keeps the walk aligned whichever branch was taken.
+    /// </remarks>
+    private static string? ReadDataChildAsText(MovIo pb, MovAtom atom)
+    {
+        long end = pb.Tell + atom.Size;
+
+        if (end - pb.Tell < 16)
+            return null;
+
+        long dataSize = pb.Rb32();
+        uint tag = pb.Rl32();
+
+        if (tag != TagData || dataSize < 16 || dataSize > atom.Size)
+            return null;
+
+        uint dataType = pb.Rb32();
+        pb.Rb32();                          // locale
+        long payload = dataSize - 16;
+
+        if (payload <= 0 || payload > end - pb.Tell)
+            return null;
+
+        return dataType switch
+        {
+            // Type 1 is UTF-8 and type 0 is "implicit", which for this atom means the same bytes.
+            0 or 1 => DecodeUtf8Trimmed(pb.ReadBytes((int)payload)),
+
+            // Signed big-endian, one to four bytes, sign-extended by width exactly as the
+            // integer branch of mov_read_udta_string does it. A negative value is kept: -1 is
+            // what "unrated" looks like to `rate`, and clamping it to zero would turn "no
+            // opinion" into a real rating of nothing.
+            21 => ReadSignedBigEndian(pb, payload).ToString(CultureInfo.InvariantCulture),
+            22 => ReadUnsignedBigEndian(pb, payload).ToString(CultureInfo.InvariantCulture),
+
+            _ => null,
+        };
+    }
+
+    /// <summary>
+    /// The `Xtra` atom: Windows Media Player's and Explorer's own metadata, carried beside the
+    /// iTunes atoms rather than in them.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The entry walker and the value decoder are translated from ExifTool's ProcessXtra and
+    /// ReadXtraValue. One entry is a 32-bit size INCLUDING itself, a 32-bit name length, the
+    /// name, and then the value block: a 32-bit count and then that many values, each a 32-bit
+    /// length that counts its own four bytes and the two type bytes as well - so the data is
+    /// length minus six - and a 16-bit OLE VARTYPE. ExifTool's bound on a whole entry is
+    /// <c>tagLen + 18 &gt; size</c>, those eighteen bytes being every fixed field of a
+    /// single-value entry, and it is translated rather than re-derived.
+    /// </para>
+    /// <para>
+    /// Only the rating is taken. Every other name an Xtra atom can carry - WM/SubTitle, WM/Mood,
+    /// WM/Category, the Zune ids - is a tag, and a tag ffmpeg does not report; putting those in
+    /// the dictionary would break the comparison that makes the rest of this file trustworthy,
+    /// and inventing a second dictionary for them is a thing to do when something asks for one.
+    /// </para>
+    /// <para>
+    /// TWO WIDTHS EXIST, AND ONLY ONE OF THEM IS A RATING WINDOWS WILL READ. ExifTool declares
+    /// SharedUserRating as int64u and decodes VARTYPE 19 at eight bytes, which is what Windows
+    /// writes and what Windows reads back as stars. The one file in this corpus that carries the
+    /// field states VARTYPE 3 - VT_I4 - at four bytes, beside a ZuneCollectionID, and handing
+    /// Windows that shape with a perfectly good value in it produces "Unrated": the shell does
+    /// not recognise the four-byte form at all. So that entry was written by something other
+    /// than Windows, and it is not a rating Windows would ever show.
+    /// </para>
+    /// <para>
+    /// Both widths are read anyway, because the file does state a value and dropping it would be
+    /// this code deciding the file is wrong. The mechanism is what it is - the value is handed on
+    /// as stated, and the one in the corpus is 0, so nothing turns on it. Any other type or width
+    /// is left alone rather than read at a guessed one: a rating invented from a misread type is
+    /// worse than a missing one.
+    /// </para>
+    /// </remarks>
+    private static void MovReadXtra(MovIo pb, MovAtom atom, MovContext c)
+    {
+        long end = pb.Tell + atom.Size;
+
+        while (end - pb.Tell >= 8)
+        {
+            long entryStart = pb.Tell;
+            long size = pb.Rb32();
+
+            // ExifTool stops the walk on either of these rather than trying to resynchronise, and
+            // so does this: a size that does not fit means the rest of the atom is not entries.
+            if (size < 8 || entryStart + size > end)
+                break;
+
+            long nameLength = pb.Rb32();
+            if (nameLength < 0 || nameLength + 18 > size)
+                break;
+
+            string name = DecodeUtf8Trimmed(pb.ReadBytes((int)nameLength)) ?? "";
+
+            long valueCount = pb.Rb32();
+            long valuesEnd = entryStart + size;
+
+            for (long v = 0; v < valueCount && valuesEnd - pb.Tell >= 6; v++)
+            {
+                long valueLength = pb.Rb32();
+                int valueType = (int)pb.Rb16();
+
+                // Minus six: the length counts itself and the type.
+                long dataLength = valueLength - 6;
+                if (dataLength < 0 || dataLength > valuesEnd - pb.Tell)
+                    break;
+
+                byte[] data = pb.ReadBytes((int)dataLength);
+
+                if (!string.Equals(name, "WM/SharedUserRating", StringComparison.Ordinal))
+                    continue;
+
+                // LITTLE-endian, inside a big-endian container. See the block comment above.
+                string? raw = (valueType, data.Length) switch
+                {
+                    (19, 8) => BinaryPrimitives.ReadUInt64LittleEndian(data)
+                                               .ToString(CultureInfo.InvariantCulture),
+                    (3, 4) => BinaryPrimitives.ReadInt32LittleEndian(data)
+                                              .ToString(CultureInfo.InvariantCulture),
+                    _ => null,
+                };
+
+                if (raw is not null)
+                {
+                    c.Result.Ratings.Add(new TrackRating(
+                        RatingMechanism.WindowsSharedUserRating, raw, Owner: name));
+                }
+            }
+
+            pb.Seek(valuesEnd);
+        }
+
+        pb.Seek(end);
+    }
+
+    /// <summary>UTF-8 with the trailing NULs dropped, which are padding and not the value.</summary>
+    private static string? DecodeUtf8Trimmed(byte[] bytes)
+    {
+        int length = bytes.Length;
+        while (length > 0 && bytes[length - 1] == 0) length--;
+        return Encoding.UTF8.GetString(bytes, 0, length);
+    }
+
+    /// <summary>
+    /// A big-endian signed integer whose width is one to four bytes, sign-extended by that width.
+    /// </summary>
+    private static int ReadSignedBigEndian(MovIo pb, long width) => width switch
+    {
+        1 => (sbyte)pb.R8(),
+        2 => (short)pb.Rb16(),
+        3 => ((int)(pb.Rb24() << 8)) >> 8,
+        4 => (int)pb.Rb32(),
+        _ => 0,
+    };
+
+    /// <summary>A big-endian unsigned integer, one to four bytes wide.</summary>
+    private static uint ReadUnsignedBigEndian(MovIo pb, long width) => width switch
+    {
+        1 => (uint)pb.R8(),
+        2 => pb.Rb16(),
+        3 => pb.Rb24(),
+        4 => pb.Rb32(),
+        _ => 0,
+    };
 
     /// <summary>
     /// mov_metadata_loci (mov.c:274). The 3GPP location atom, rendered into the same text form as

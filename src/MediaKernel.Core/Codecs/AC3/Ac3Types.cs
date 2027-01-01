@@ -397,6 +397,8 @@ public static class Ac3FrameParser
     /// <summary>
     /// Bitrate table indexed by frmsizecod / 2.
     /// </summary>
+    internal static ReadOnlySpan<int> BitRates => BitrateTable;
+
     private static readonly int[] BitrateTable =
     [
         32, 40, 48, 56, 64, 80, 96, 112, 128, 160,

@@ -14,6 +14,7 @@
 // same oracle.
 
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -21,15 +22,76 @@ using System.Text;
 
 namespace MediaKernel.Core.Metadata;
 
+/// <summary>
+/// The frame a canonical tag value was READ FROM, so that writing it puts it back where it came
+/// from rather than wherever the default mapping would choose.
+/// </summary>
+/// <param name="FrameId">The four-character id of the frame that produced the value.</param>
+/// <param name="Descriptor">
+/// The description a TXXX or COMM frame carried, which is also the canonical key the reader
+/// derived from it. Null for a frame that has no description.
+/// </param>
+/// <param name="Language">The three-character language a COMM frame declared, if it was one.</param>
+/// <remarks>
+/// WHY THIS EXISTS. The canonical dictionary is lossy about where a value lived: a reader maps an
+/// unmapped T frame to its own id, a TXXX to its description and a COMM to its description or to
+/// "comment", and all three arrive as a plain key with a plain string. Written back through
+/// ffmpeg's table the key is four characters beginning with 'T' or it becomes a TXXX frame, so a
+/// COMM becomes TXXX:comment and a TBPM becomes TXXX:TBPM - the value survives and the frame does
+/// not. Over the user's library that moved 1,801 comments and some two thousand other frames out
+/// of the frames every other player reads. Carrying the origin alongside the value is what lets
+/// the writer be exact instead: same id, same descriptor, same language, new text.
+/// </remarks>
+public sealed record Id3FrameOrigin(string FrameId, string? Descriptor, string? Language);
+
 /// <summary>Builds an ID3v2 tag, as libavformat/id3v2enc.c does.</summary>
 public static class Id3v2Writer
 {
     private const byte EncodingIso8859 = 0;
     private const byte EncodingUtf16Bom = 1;
+    private const byte EncodingUtf16Be = 2;
     private const byte EncodingUtf8 = 3;
 
     /// <summary>ID3v2_HEADER_SIZE, counted into the tag length for every frame.</summary>
     private const int HeaderSize = 10;
+
+    /// <summary>ff_id3v2_4_tags: the text frames ID3v2.4 has and ID3v2.3 does not.</summary>
+    private static readonly string[] V24OnlyTextFrames =
+    [
+        "TDEN", "TDOR", "TDRC", "TDRL", "TDTG", "TIPL", "TMCL", "TMOO",
+        "TPRO", "TSOA", "TSOP", "TSOT", "TSST",
+    ];
+
+    /// <summary>ff_id3v2_3_tags: the text frames ID3v2.3 has and ID3v2.4 dropped.</summary>
+    private static readonly string[] V23OnlyTextFrames =
+    [
+        "TDAT", "TIME", "TORY", "TRDA", "TSIZ", "TYER",
+    ];
+
+    /// <summary>
+    /// Whether a frame id may be written into a tag of this version, which decides whether a
+    /// value can go back into the frame it came from or has to take the default mapping.
+    /// </summary>
+    /// <remarks>
+    /// FFMPEG'S OWN THREE TABLES ARE THE AUTHORITY HERE: `ff_id3v2_tags` holds the frames both
+    /// versions have, and `ff_id3v2_3_tags` and `ff_id3v2_4_tags` hold the ones each version has
+    /// alone. A frame listed for the OTHER version is refused - writing TDRC into a v2.3 tag or
+    /// TYER into a v2.4 one produces a frame the version does not define, which is one of the
+    /// perturbations the frame-for-frame gate was built to catch.
+    ///
+    /// An id in NEITHER table is allowed, and that is deliberate rather than lax. TCMP, TSO2,
+    /// XSOP and NCON are in no specification and in no ffmpeg table, and the user's library has
+    /// 1,383 files carrying XSOP; they are not version-specific, so there is nothing to get
+    /// wrong by writing them back exactly where they were found.
+    /// </remarks>
+    public static bool FrameIdSuitsVersion(string frameId, int version)
+    {
+        ArgumentNullException.ThrowIfNull(frameId);
+
+        return version == 3
+            ? !V24OnlyTextFrames.Contains(frameId)
+            : !V23OnlyTextFrames.Contains(frameId);
+    }
 
     /// <summary>
     /// The smallest padding ffmpeg will write, and the comment in the C explains why it exists.
@@ -56,10 +118,20 @@ public static class Id3v2Writer
     /// Negative for ffmpeg's default of 10. Clipped to at least <see cref="MinimumPadding"/>, which
     /// is what lets a later write reuse the space instead of moving the audio.
     /// </param>
+    /// <param name="unsynchronisedLyrics">
+    /// USLT frames to write. FFmpeg has no writer for this frame - see the remarks on
+    /// <see cref="PutUslt"/> for what used to happen to lyrics instead and what it measured.
+    /// </param>
+    /// <param name="synchronisedLyrics">
+    /// SYLT frames to write. FFmpeg has no code for this frame in either direction.
+    /// </param>
     public static byte[] BuildTag(IReadOnlyDictionary<string, string> tags, int version,
                                   int paddingBytes = -1,
                                   IReadOnlyList<PreparedPicture>? pictures = null,
-                                  IReadOnlyList<byte[]>? verbatimFrames = null)
+                                  IReadOnlyList<byte[]>? verbatimFrames = null,
+                                  IReadOnlyList<UnsynchronisedLyrics>? unsynchronisedLyrics = null,
+                                  IReadOnlyList<SynchronisedLyrics>? synchronisedLyrics = null,
+                                  IReadOnlyDictionary<string, Id3FrameOrigin>? origins = null)
     {
         ArgumentNullException.ThrowIfNull(tags);
 
@@ -73,18 +145,35 @@ public static class Id3v2Writer
         byte encoding = version == 3 ? EncodingUtf16Bom : EncodingUtf8;
 
         var frames = new MemoryStream();
-        var native = ToNativeFrameIds(tags, version);
+        var native = ToNativeFrameIds(tags, version, origins);
 
-        foreach ((string frameId, string value) in native)
+        foreach ((string frameId, string value, Id3FrameOrigin? origin) in native)
         {
             if (value.Length == 0)
                 continue;
 
-            if (frameId.StartsWith("TXXX:", StringComparison.Ordinal))
+            if (origin is not null)
+                PutOriginFrame(frames, origin, value, version, encoding);
+            else if (frameId.StartsWith("TXXX:", StringComparison.Ordinal))
                 PutTtag(frames, frameId["TXXX:".Length..], value, "TXXX", version, encoding);
             else
                 PutTtag(frames, value, null, frameId, version, encoding);
         }
+
+        // THE LYRICS FRAMES GO BETWEEN THE TEXT AND THE PICTURES, and the position is chosen
+        // rather than inherited, because ffmpeg writes neither frame and so has no order to
+        // match. After the text frames because they are text; before the pictures because an
+        // APIC payload is usually the largest thing in the tag by two orders of magnitude, and
+        // leaving it last keeps every small frame within the first few kilobytes for a reader
+        // that stops early. When no lyrics are supplied nothing is emitted here at all, so a tag
+        // written without them still compares byte for byte against one ffmpeg wrote.
+        if (unsynchronisedLyrics is not null)
+            foreach (UnsynchronisedLyrics lyrics in unsynchronisedLyrics)
+                PutUslt(frames, lyrics, version);
+
+        if (synchronisedLyrics is not null)
+            foreach (SynchronisedLyrics lyrics in synchronisedLyrics)
+                PutSylt(frames, lyrics, version);
 
         // AFTER the text frames, which is where ffmpeg's muxer puts them: ff_id3v2_write_metadata
         // runs at the start of muxing and ff_id3v2_write_apic is called for each attached-picture
@@ -96,7 +185,7 @@ public static class Id3v2Writer
 
         // Frames carried over from the tag being replaced, complete with their headers. They are
         // appended rather than rebuilt so that everything they say about themselves survives -
-        // see TagWriter.ExistingApicFrames for why that matters more than tidiness.
+        // see TagWriter.CarriedFrames for why that matters more than tidiness.
         if (verbatimFrames is not null)
             foreach (byte[] frame in verbatimFrames)
                 frames.Write(frame);
@@ -150,13 +239,7 @@ public static class Id3v2Writer
         if (second is not null)
             EncodeString(payload, second, encoding);
 
-        byte[] bytes = payload.ToArray();
-
-        target.Write(Encoding.ASCII.GetBytes(frameId));
-        target.Write(version == 3 ? BigEndian(bytes.Length) : SyncSafe(bytes.Length));
-        target.WriteByte(0);
-        target.WriteByte(0);
-        target.Write(bytes);
+        PutFrame(target, frameId, payload.ToArray(), version);
     }
 
     /// <summary>
@@ -199,18 +282,303 @@ public static class Id3v2Writer
         EncodeString(payload, desc, encoding);
         payload.Write(picture.Data);
 
-        byte[] bytes = payload.ToArray();
+        PutFrame(target, "APIC", payload.ToArray(), version);
+    }
 
-        target.Write("APIC"u8);
-        target.Write(version == 3 ? BigEndian(bytes.Length) : SyncSafe(bytes.Length));
+    /// <summary>
+    /// USLT: one block of lyrics, with its language and descriptor. No ffmpeg function to name.
+    /// </summary>
+    /// <remarks>
+    /// FFMPEG READS THIS FRAME AND HAS NEVER WRITTEN IT, and neither had this project, which is
+    /// the defect this method exists to fix rather than a feature it adds. The writer rebuilds an
+    /// ID3v2 tag from scratch and emits the frames its canonical-name table knows; `lyrics` is
+    /// not among them, so lyrics left through the table's default branch as a TXXX frame whose
+    /// description is "lyrics-eng".
+    ///
+    /// MEASURED, NOT SUSPECTED: of 60 files taken from the user's library because they carry a
+    /// USLT frame, copied out and retagged through this writer, SIXTY came back with no USLT
+    /// frame at all. The lyrics were still in the file, as TXXX, which no player looks in.
+    ///
+    /// And the reason that went unnoticed for so long is worth keeping next to the fix: this
+    /// project's own reader maps a TXXX description beginning "lyrics-" back to the same field,
+    /// so reading the retagged file reported the lyrics present and intact. The round trip was
+    /// clean and the file was broken for everything else. The gate asserts the frame id in the
+    /// bytes for exactly that reason.
+    ///
+    /// THE FINAL TEXT IS NOT TERMINATED. The specification's layout ends the frame with
+    /// "&lt;full text string according to encoding&gt;" and shows no terminator after it, unlike
+    /// the descriptor above it - the lyrics run to the end of the frame. A trailing NUL would be
+    /// read back correctly by this project and would be included in the string by any reader that
+    /// takes the specification at its word and reads to the frame's end.
+    /// </remarks>
+    /// <summary>
+    /// One value written back into the frame it was read from - see <see cref="Id3FrameOrigin"/>.
+    /// </summary>
+    /// <remarks>
+    /// Three shapes reach here and no others, because the harvester only records an origin for a
+    /// frame whose payload is text it can rewrite: a plain text frame, a TXXX with its
+    /// description, and a COMM with its language and description. Anything else in the old tag is
+    /// carried as bytes instead, which is why there is no default branch that could quietly write
+    /// a frame in the wrong shape.
+    /// </remarks>
+    private static void PutOriginFrame(Stream target, Id3FrameOrigin origin, string value,
+                                       int version, byte encoding)
+    {
+        switch (origin.FrameId)
+        {
+            case "COMM":
+                PutComm(target, origin.Language, origin.Descriptor ?? "", value, version, encoding);
+                break;
+
+            case "TXXX":
+                PutTtag(target, origin.Descriptor ?? "", value, "TXXX", version, encoding);
+                break;
+
+            default:
+                PutTtag(target, value, null, origin.FrameId, version, encoding);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// One frame, built on its own, for a value this writer's own frame loop will not emit.
+    /// </summary>
+    /// <remarks>
+    /// WHY ANYTHING OUTSIDE THIS CLASS NEEDS THIS. A tag may hold two frames that read as the
+    /// same canonical name - TYER and TDRC together is the common case, in 5,012 files of the
+    /// user's library - and the loop in <see cref="BuildTag"/> writes one frame per name, so the
+    /// second frame has nothing speaking for it. The reconciliation in the tag writer keeps it by
+    /// writing the current value back into that frame, and this is how it asks for the frame.
+    /// The encoding is chosen exactly as <see cref="BuildTag"/> chooses it, so a frame built here
+    /// cannot differ from the frames beside it.
+    /// </remarks>
+    public static byte[] BuildOneFrame(Id3FrameOrigin origin, string value, int version)
+    {
+        ArgumentNullException.ThrowIfNull(origin);
+        ArgumentNullException.ThrowIfNull(value);
+
+        byte encoding = version == 3 ? EncodingUtf16Bom : EncodingUtf8;
+        var frame = new MemoryStream();
+        PutOriginFrame(frame, origin, value, version, encoding);
+        return frame.ToArray();
+    }
+
+    /// <summary>
+    /// COMM: a comment, with its language and short description. No ffmpeg function to name.
+    /// </summary>
+    /// <remarks>
+    /// THE SAME DEFECT AS USLT, IN THE FRAME BESIDE IT. `id3v2_check_write_tag` writes a frame
+    /// only when the key is four characters beginning with 'T', so ffmpeg's writer cannot emit a
+    /// COMM at all: a comment goes out as TXXX:comment and a described comment as TXXX with that
+    /// description. This project inherited it, and its own reader maps both straight back, so a
+    /// round trip read the comment perfectly while every player that looks in COMM found nothing.
+    /// 1,801 of the 6,423 files in the user's library carry a COMM frame.
+    ///
+    /// The layout is USLT's exactly - encoding byte, three language bytes, a terminated short
+    /// description, then the text - and the two frames differ only in their id and in what the
+    /// text is for. The text IS terminated here, unlike USLT's: the specification's COMM layout
+    /// ends with "&lt;the actual text string according to encoding&gt;" in the same position USLT
+    /// has its unterminated lyrics, and a reader of either reads to the frame's end, so the
+    /// terminator is a choice rather than a requirement. It is written because every COMM frame
+    /// in the user's library has one, which makes it the shape real readers are known to accept.
+    ///
+    /// A null language means the frame being replaced declared none, which the specification does
+    /// not allow; "XXX" is the specification's own "unknown" and is what a reader expects to see.
+    /// </remarks>
+    private static void PutComm(Stream target, string? language, string descriptor, string text,
+                                int version, byte encoding)
+    {
+        if (encoding == EncodingUtf16Bom && IsAscii(descriptor) && IsAscii(text))
+            encoding = EncodingIso8859;
+
+        var payload = new MemoryStream();
+        payload.WriteByte(encoding);
+        PutLanguage(payload, language is { Length: 3 } ? language : "XXX");
+        EncodeString(payload, descriptor, encoding);
+        EncodeString(payload, text, encoding);
+
+        PutFrame(target, "COMM", payload.ToArray(), version);
+    }
+
+    private static void PutUslt(Stream target, UnsynchronisedLyrics lyrics, int version)
+    {
+        byte encoding = ChooseEncoding(lyrics.TextEncoding, version,
+                                       [lyrics.Descriptor, lyrics.Text]);
+
+        var payload = new MemoryStream();
+        payload.WriteByte(encoding);
+        PutLanguage(payload, lyrics.Language);
+        EncodeString(payload, lyrics.Descriptor, encoding);
+        EncodeStringUnterminated(payload, lyrics.Text, encoding);
+
+        PutFrame(target, "USLT", payload.ToArray(), version);
+    }
+
+    /// <summary>
+    /// SYLT: synchronised lyrics or text. No ffmpeg function to name, in either direction.
+    /// </summary>
+    /// <remarks>
+    /// Written from section 4.10 of the ID3v2.3 informal standard and section 4.9 of the ID3v2.4
+    /// frames document. The header is the encoding byte, three language bytes, the timestamp
+    /// format, the content type and a terminated descriptor; then each sync is a TERMINATED
+    /// string followed by a 32-bit big-endian stamp.
+    ///
+    /// EVERY SYNC'S TEXT IS TERMINATED, unlike USLT's single text block above: here the
+    /// terminator is load-bearing and the specification names it the "sync identifier", because
+    /// it is what tells a reader where the text stops and the four stamp bytes begin. Under a
+    /// UTF-16 encoding it is two NULs, so a writer that emitted one would put every stamp in the
+    /// frame one byte out and turn the rest of the frame into noise.
+    ///
+    /// THE FORMAT AND CONTENT-TYPE BYTES ARE WRITTEN AS THE MODEL HOLDS THEM, including values
+    /// the specification does not define and content types $07 and $08 that only ID3v2.4 lists.
+    /// A frame read from a v2.4 tag and written into a v2.3 one keeps what it said; the
+    /// alternative is a writer that silently restates a file's content, and a reader that trusts
+    /// the byte - which is what this project's reader does, following ffmpeg - has to be matched
+    /// by a writer that preserves it.
+    /// </remarks>
+    private static void PutSylt(Stream target, SynchronisedLyrics lyrics, int version)
+    {
+        var strings = new List<string>(lyrics.Entries.Count + 1) { lyrics.Descriptor };
+        foreach (SynchronisedTextEntry entry in lyrics.Entries)
+            strings.Add(entry.Text);
+
+        byte encoding = ChooseEncoding(lyrics.TextEncoding, version, strings);
+
+        var payload = new MemoryStream();
+        payload.WriteByte(encoding);
+        PutLanguage(payload, lyrics.Language);
+        payload.WriteByte((byte)lyrics.TimestampFormat);
+        payload.WriteByte((byte)lyrics.ContentType);
+        EncodeString(payload, lyrics.Descriptor, encoding);
+
+        Span<byte> stamp = stackalloc byte[4];
+        foreach (SynchronisedTextEntry entry in lyrics.Entries)
+        {
+            EncodeString(payload, entry.Text, encoding);
+            BinaryPrimitives.WriteUInt32BigEndian(stamp, entry.Timestamp);
+            payload.Write(stamp);
+        }
+
+        PutFrame(target, "SYLT", payload.ToArray(), version);
+    }
+
+    /// <summary>The three language bytes every text-with-language frame starts with.</summary>
+    /// <remarks>
+    /// EXACTLY THREE CHARACTERS OR IT THROWS, and the refusal is deliberate rather than strict
+    /// for its own sake. Every reader in this project produces a language of exactly three
+    /// characters because it decodes exactly three bytes, so a value of any other length can
+    /// only have been built by a caller - and the frame has no way to express it. The throw
+    /// happens while the file being retagged is still untouched, which is the same reason
+    /// BuildPopmFrame refuses a malformed rating up front.
+    ///
+    /// Latin1 rather than ASCII, so that a language a file stated as three bytes outside the
+    /// ASCII range survives being written back as the same three bytes rather than as "???".
+    /// </remarks>
+    private static void PutLanguage(Stream target, string language)
+    {
+        if (language.Length != 3)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(language), language,
+                "An ID3v2 language field is exactly three characters. The frame has nowhere to " +
+                "put any other length, and silently padding or truncating one would write a " +
+                "language the caller did not ask for.");
+        }
+
+        target.Write(Encoding.Latin1.GetBytes(language));
+    }
+
+    /// <summary>One frame: the id, the size in this version's format, two flag bytes, the body.</summary>
+    /// <remarks>
+    /// The v2.3 frame size is PLAIN big-endian and the v2.4 size is sync-safe. Extracted from the
+    /// three places that had the same four lines, including the two added for the lyrics frames -
+    /// getting it backwards produces a tag whose first frame reads correctly and whose second
+    /// lands in the middle of the first.
+    /// </remarks>
+    private static void PutFrame(Stream target, string frameId, byte[] body, int version)
+    {
+        target.Write(Encoding.ASCII.GetBytes(frameId));
+        target.Write(version == 3 ? BigEndian(body.Length) : SyncSafe(body.Length));
         target.WriteByte(0);
         target.WriteByte(0);
-        target.Write(bytes);
+        target.Write(body);
+    }
+
+    /// <summary>
+    /// Which encoding to write a frame's strings in: the one the file declared, or this version's.
+    /// </summary>
+    /// <remarks>
+    /// A DECLARED ENCODING WINS AND IS NOT SECOND-GUESSED. It is set by the reader to whatever
+    /// the file said, so honouring it is what lets a frame using an encoding its tag version does
+    /// not define - a real occurrence, see DecodeStr's notes - round-trip unchanged instead of
+    /// being quietly converted.
+    ///
+    /// With nothing declared, this is ffmpeg's own rule from put_ttag, and it is PER FRAME rather
+    /// than per tag: v2.3 gets UTF-16 with a BOM, downgraded to ISO-8859-1 when every string in
+    /// this frame is ASCII, and v2.4 gets UTF-8. Deciding once for the whole tag would produce a
+    /// file readers accept but that does not match what ffmpeg would have written.
+    /// </remarks>
+    private static byte ChooseEncoding(Id3TextEncoding? declared, int version,
+                                       IEnumerable<string> strings)
+    {
+        if (declared is Id3TextEncoding fromFile)
+            return (byte)fromFile;
+
+        if (version != 3)
+            return EncodingUtf8;
+
+        foreach (string value in strings)
+            if (!IsAscii(value))
+                return EncodingUtf16Bom;
+
+        return EncodingIso8859;
+    }
+
+    /// <summary>
+    /// A string with no terminator, for the one field that is defined to run to the frame's end.
+    /// </summary>
+    /// <remarks>
+    /// The BOM is still written for UTF-16, because it is part of the string's encoding rather
+    /// than part of its framing - a reader has no other way to know the byte order.
+    /// </remarks>
+    private static void EncodeStringUnterminated(Stream target, string value, byte encoding)
+    {
+        switch (encoding)
+        {
+            case EncodingUtf16Bom:
+                target.WriteByte(0xFF);
+                target.WriteByte(0xFE);
+                target.Write(Encoding.Unicode.GetBytes(value));
+                break;
+
+            case EncodingUtf16Be:
+                target.Write(Encoding.BigEndianUnicode.GetBytes(value));
+                break;
+
+            case EncodingUtf8:
+                target.Write(Encoding.UTF8.GetBytes(value));
+                break;
+
+            default:
+                target.Write(Encoding.Latin1.GetBytes(value));
+                break;
+        }
     }
 
     /// <summary>id3v2_encode_string: a BOM and UTF-16LE, or a NUL-terminated byte string.</summary>
     private static void EncodeString(Stream target, string value, byte encoding)
     {
+        // UTF-16 BIG-ENDIAN WITHOUT A BOM, which ffmpeg's writer never emits and which this
+        // writer emits only when a frame being written back declared it. Two NULs terminate, as
+        // for the BOM form - one would leave every following field in the frame one byte out.
+        if (encoding == EncodingUtf16Be)
+        {
+            target.Write(Encoding.BigEndianUnicode.GetBytes(value));
+            target.WriteByte(0);
+            target.WriteByte(0);
+            return;
+        }
+
         if (encoding == EncodingUtf16Bom)
         {
             target.WriteByte(0xFF);
@@ -258,7 +626,7 @@ public static class Id3v2Writer
     {
         var native = new Dictionary<string, string>(StringComparer.Ordinal);
 
-        foreach ((string frameId, string value) in ToNativeFrameIds(tags, version))
+        foreach ((string frameId, string value, Id3FrameOrigin? _) in ToNativeFrameIds(tags, version, null))
             native.TryAdd(frameId, value);
 
         // The ID3v1 writer looks up "comment" by its canonical name - the one lookup in
@@ -271,10 +639,48 @@ public static class Id3v2Writer
         return native;
     }
 
-    private static List<(string FrameId, string Value)> ToNativeFrameIds(
-        IReadOnlyDictionary<string, string> tags, int version)
+    /// <summary>
+    /// The (id, descriptor) keys <see cref="BuildTag"/> will emit for these tags, which is what
+    /// tells a caller rebuilding a tag which of the OLD frames it is about to replace.
+    /// </summary>
+    /// <remarks>
+    /// A plain frame keys on its id; a TXXX and a COMM key on their description as well, because
+    /// a tag may hold several of each and replacing one is not replacing the others. Spelled the
+    /// same way <see cref="TagWriter"/> spells a harvested frame's key, so the two sets can be
+    /// compared directly.
+    /// </remarks>
+    public static HashSet<string> EmittedFrameKeys(IReadOnlyDictionary<string, string> tags,
+                                                   int version,
+                                                   IReadOnlyDictionary<string, Id3FrameOrigin>? origins)
     {
-        var native = new List<(string, string)>();
+        ArgumentNullException.ThrowIfNull(tags);
+
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach ((string frameId, string value, Id3FrameOrigin? origin) in
+                 ToNativeFrameIds(tags, version, origins))
+        {
+            if (value.Length == 0)
+                continue;
+
+            if (origin is not null)
+                keys.Add(origin.Descriptor is null
+                             ? origin.FrameId
+                             : $"{origin.FrameId}:{origin.Descriptor}");
+            else if (frameId.StartsWith("TXXX:", StringComparison.Ordinal))
+                keys.Add($"TXXX:{frameId["TXXX:".Length..]}");
+            else
+                keys.Add(frameId);
+        }
+
+        return keys;
+    }
+
+    private static List<(string FrameId, string Value, Id3FrameOrigin? Origin)> ToNativeFrameIds(
+        IReadOnlyDictionary<string, string> tags, int version,
+        IReadOnlyDictionary<string, Id3FrameOrigin>? origins)
+    {
+        var native = new List<(string, string, Id3FrameOrigin?)>();
 
         foreach ((string key, string value) in tags)
         {
@@ -283,20 +689,20 @@ public static class Id3v2Writer
 
             switch (key.ToLowerInvariant())
             {
-                case "title": native.Add(("TIT2", value)); break;
-                case "artist": native.Add(("TPE1", value)); break;
-                case "album": native.Add(("TALB", value)); break;
-                case "album_artist": native.Add(("TPE2", value)); break;
-                case "composer": native.Add(("TCOM", value)); break;
-                case "genre": native.Add(("TCON", value)); break;
-                case "copyright": native.Add(("TCOP", value)); break;
-                case "encoder": native.Add(("TSSE", value)); break;
-                case "track": native.Add(("TRCK", value)); break;
-                case "disc": native.Add(("TPOS", value)); break;
-                case "publisher": native.Add(("TPUB", value)); break;
-                case "language": native.Add(("TLAN", value)); break;
-                case "performer": native.Add(("TPE3", value)); break;
-                case "encoded_by": native.Add(("TENC", value)); break;
+                case "title": native.Add(("TIT2", value, null)); break;
+                case "artist": native.Add(("TPE1", value, null)); break;
+                case "album": native.Add(("TALB", value, null)); break;
+                case "album_artist": native.Add(("TPE2", value, null)); break;
+                case "composer": native.Add(("TCOM", value, null)); break;
+                case "genre": native.Add(("TCON", value, null)); break;
+                case "copyright": native.Add(("TCOP", value, null)); break;
+                case "encoder": native.Add(("TSSE", value, null)); break;
+                case "track": native.Add(("TRCK", value, null)); break;
+                case "disc": native.Add(("TPOS", value, null)); break;
+                case "publisher": native.Add(("TPUB", value, null)); break;
+                case "language": native.Add(("TLAN", value, null)); break;
+                case "performer": native.Add(("TPE3", value, null)); break;
+                case "encoded_by": native.Add(("TENC", value, null)); break;
 
                 case "date":
                     AddDate(native, value, version);
@@ -306,8 +712,21 @@ public static class Id3v2Writer
                 // whose description is the key. That is how "sort_artist" and a MusicBrainz id
                 // survive a v2.3 write, and it is what Stage 1 found when it discovered that
                 // `-metadata lyrics=` never produces a USLT frame either.
+                //
+                // THE FRAME THE VALUE CAME FROM WINS HERE AND ONLY HERE, which is the whole of
+                // the provenance rule. Every case above is a key ffmpeg's own table maps to a
+                // version-correct frame, so the table is already the right answer and an origin
+                // could only make it wrong - a v2.4 file's TDRC retagged as v2.3 must become
+                // TYER and TDAT, not a TDRC in a tag that has no such frame. This branch is the
+                // one ffmpeg answers with "put it in a TXXX", and a TXXX is where a COMM, a TBPM
+                // and a PRIV went to die. See Id3FrameOrigin.
                 default:
-                    native.Add(($"TXXX:{key}", value));
+                    if (origins is not null
+                        && origins.TryGetValue(key, out Id3FrameOrigin? origin)
+                        && FrameIdSuitsVersion(origin.FrameId, version))
+                        native.Add((origin.FrameId, value, origin));
+                    else
+                        native.Add(($"TXXX:{key}", value, null));
                     break;
             }
         }
@@ -330,11 +749,11 @@ public static class Id3v2Writer
     /// A date that does not match leaves the key alone, so it falls through to a TXXX frame rather
     /// than being dropped.
     /// </remarks>
-    private static void AddDate(List<(string, string)> native, string value, int version)
+    private static void AddDate(List<(string, string, Id3FrameOrigin?)> native, string value, int version)
     {
         if (version == 4)
         {
-            native.Add(("TDRC", value));
+            native.Add(("TDRC", value, null));
             return;
         }
 
@@ -346,12 +765,12 @@ public static class Id3v2Writer
         {
             // Not a date shape the C recognises. It leaves the entry untouched, which means a TXXX
             // frame described "date" rather than a lost value.
-            native.Add(("TXXX:date", value));
+            native.Add(("TXXX:date", value, null));
             return;
         }
 
         // av_strlcpy(year, value, sizeof(year)) with year[5], so at most four characters.
-        native.Add(("TYER", value[..Math.Min(i, 4)]));
+        native.Add(("TYER", value[..Math.Min(i, 4)], null));
 
         if (i >= value.Length || value[i] != '-')
             return;
@@ -366,7 +785,7 @@ public static class Id3v2Writer
         {
             // snprintf(day_month, "%.2s%.2s", value + i + 4, value + i + 1): the DAY then the
             // MONTH.
-            native.Add(("TDAT", $"{value[(i + 4)..(i + 6)]}{value[(i + 1)..(i + 3)]}"));
+            native.Add(("TDAT", $"{value[(i + 4)..(i + 6)]}{value[(i + 1)..(i + 3)]}", null));
         }
     }
 
@@ -374,6 +793,47 @@ public static class Id3v2Writer
     private static byte[] SyncSafe(int size) => SyncSafeSize(size);
 
     private static byte[] BigEndian(int size) => BigEndianSize(size);
+
+    /// <summary>
+    /// write_ctoc and write_chapter: the table of contents and a CHAP frame for each chapter, for a
+    /// version 2.3 tag, where a frame states its size plainly.
+    /// </summary>
+    internal static byte[] ChapterFrames(IReadOnlyList<Demuxers.Chapter> chapters)
+    {
+        var frames = new MemoryStream();
+
+        if (chapters.Count is > 0 and <= 255)
+        {
+            var contents = new MemoryStream();
+            contents.Write([.. "toc"u8, 0, 3, (byte)chapters.Count]);
+            for (int i = 0; i < chapters.Count; i++)
+                contents.Write([.. Encoding.ASCII.GetBytes(string.Create(CultureInfo.InvariantCulture, $"ch{i}")), 0]);
+            Frame(frames, "CTOC"u8, contents.ToArray());
+        }
+
+        for (int i = 0; i < chapters.Count; i++)
+        {
+            var chapter = new MemoryStream();
+            chapter.Write([.. Encoding.ASCII.GetBytes(string.Create(CultureInfo.InvariantCulture, $"ch{i}")), 0]);
+            chapter.Write(BigEndianSize((int)chapters[i].StartTime.TotalMilliseconds));
+            chapter.Write(BigEndianSize((int)chapters[i].EndTime.TotalMilliseconds));
+            chapter.Write([255, 255, 255, 255, 255, 255, 255, 255]);
+            if (chapters[i].Title.Length > 0)
+                Frame(chapter, "TIT2"u8, [1, 0xFF, 0xFE, .. Encoding.Unicode.GetBytes(chapters[i].Title), 0, 0]);
+            Frame(frames, "CHAP"u8, chapter.ToArray());
+        }
+
+        return frames.ToArray();
+    }
+
+    /// <summary>One frame of a version 2.3 tag.</summary>
+    internal static void Frame(Stream output, ReadOnlySpan<byte> id, byte[] body)
+    {
+        output.Write(id);
+        output.Write(BigEndianSize(body.Length));
+        output.Write([0, 0]);
+        output.Write(body);
+    }
 
     /// <summary>
     /// id3v2_put_size: four bytes of seven bits each, which is a v2.4 frame size and every

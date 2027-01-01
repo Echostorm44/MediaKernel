@@ -15,8 +15,26 @@ namespace MediaKernel.Core.Audio.Wasapi
     /// </summary>
     public sealed class WasapiAudioOutput : IAudioOutput
     {
-        // Target buffer duration (40ms for low latency)
-        private const int TargetBufferMilliseconds = 40;
+        /// <summary>
+        /// How much audio to ask the device to hold. The default, 40 ms, suits video, where the
+        /// picture has to answer to the sound; a music player that shares the machine with other
+        /// work wants a few hundred, since a longer buffer rides out a longer interruption.
+        /// </summary>
+        /// <remarks>
+        /// A request. The device may round it, and <see cref="BufferMilliseconds"/> has what it gave.
+        /// </remarks>
+        public int TargetBufferMilliseconds
+        {
+            get => targetBufferMilliseconds;
+            init
+            {
+                ArgumentOutOfRangeException.ThrowIfLessThan(value, 10);
+                ArgumentOutOfRangeException.ThrowIfGreaterThan(value, 2000);
+                targetBufferMilliseconds = value;
+            }
+        }
+
+        private readonly int targetBufferMilliseconds = 40;
         
         // COM interface pointers
         private nint deviceEnumerator;
@@ -135,9 +153,10 @@ namespace MediaKernel.Core.Audio.Wasapi
         {
             ExclusiveModeRequested = exclusiveMode;
 
-            // Initialize COM for this thread
-            WasapiInterop.CoInitializeEx(0, WasapiInterop.COINIT_MULTITHREADED);
+            WasapiInterop.CoIncrementMTAUsage(out mtaUsage);
         }
+
+        private nint mtaUsage;
 
         /// <inheritdoc/>
         public bool Initialize(AudioFormat audioFormat)
@@ -276,7 +295,7 @@ namespace MediaKernel.Core.Audio.Wasapi
             if (!OperatingSystem.IsWindows())
                 return null;
 
-            WasapiInterop.CoInitializeEx(0, WasapiInterop.COINIT_MULTITHREADED);
+            WasapiInterop.CoIncrementMTAUsage(out nint mtaUsage);
 
             nint enumerator = 0, device = 0, client = 0, formatPtr = 0;
             try
@@ -344,6 +363,7 @@ namespace MediaKernel.Core.Audio.Wasapi
                 if (client != 0) Marshal.Release(client);
                 if (device != 0) Marshal.Release(device);
                 if (enumerator != 0) Marshal.Release(enumerator);
+                if (mtaUsage != 0) WasapiInterop.CoDecrementMTAUsage(mtaUsage);
             }
         }
 
@@ -646,6 +666,7 @@ namespace MediaKernel.Core.Audio.Wasapi
 
             // Release buffer
             renderVtable.ReleaseBuffer(renderClient, framesToWrite, 0);
+            writtenToDevice += framesToWrite;
             
             // Update statistics
             Interlocked.Add(ref statistics.FramesWritten, framesToWrite);
@@ -811,6 +832,7 @@ namespace MediaKernel.Core.Audio.Wasapi
                 clientVtable.Stop(audioClient);
             
             clientVtable.Reset(audioClient);
+            writtenToDevice = 0;
             
             if (wasStarted)
                 clientVtable.Start(audioClient);
@@ -874,10 +896,53 @@ namespace MediaKernel.Core.Audio.Wasapi
         }
 
         /// <inheritdoc/>
+        /// <remarks>
+        /// The buffer as well as the stream latency, because the writer keeps the buffer full and
+        /// a sample waits behind all of it. The stream latency alone is what the engine adds after
+        /// that, often a few milliseconds, and reporting only that put a player's position ahead
+        /// of the sound by the length of the buffer.
+        /// </remarks>
         public long GetLatencyMicroseconds()
         {
-            return WasapiInterop.RefTimeToMicroseconds(streamLatencyRefTime);
+            long buffered = format.SampleRate > 0
+                ? bufferFrameCount * 1_000_000L / format.SampleRate
+                : 0;
+            return buffered + WasapiInterop.RefTimeToMicroseconds(streamLatencyRefTime);
         }
+
+        /// <summary>Frames written since the device was opened or last emptied.</summary>
+        private long writtenToDevice;
+
+        /// <summary>What the last <see cref="SetDevice"/> threw away.</summary>
+        private long discardedMicroseconds;
+
+        /// <inheritdoc/>
+        public long GetHeldMicroseconds()
+        {
+            if (!isInitialized || format.SampleRate <= 0
+                || new AudioClientVtable(audioClient).GetCurrentPadding(audioClient, out uint padding) < 0)
+            {
+                return 0;
+            }
+
+            long written = writtenToDevice * 1_000_000 / format.SampleRate;
+            long buffered = padding * 1_000_000L / format.SampleRate;
+
+            // BY THE DEVICE'S CLOCK AND NOT BY THE BUFFER. The engine takes audio out of the buffer ten
+            // or twenty milliseconds before it is heard, and says nothing of that in its latency, so a
+            // change of device lost that much more than the buffer had in it.
+            if (audioClock != 0 && clockFrequency != 0
+                && new AudioClockVtable(audioClock).GetPosition(audioClock, out ulong position, out _) >= 0)
+            {
+                long played = (long)(position * 1_000_000 / clockFrequency);
+                return Math.Clamp(written - played, Math.Min(buffered, written), written);
+            }
+
+            return Math.Min(written, buffered + WasapiInterop.RefTimeToMicroseconds(streamLatencyRefTime));
+        }
+
+        /// <inheritdoc/>
+        public long? GetDiscardedMicroseconds() => discardedMicroseconds;
 
         /// <inheritdoc/>
         public AudioOutputStatistics GetStatistics()
@@ -901,25 +966,8 @@ namespace MediaKernel.Core.Audio.Wasapi
             
             var enumeratorVtable = new DeviceEnumeratorVtable(deviceEnumerator);
             
-            // Get default device for comparison
-            int hr = enumeratorVtable.GetDefaultAudioEndpoint(
-                deviceEnumerator,
-                DataFlow.Render,
-                Role.Multimedia,
-                out nint defaultDevice);
-            
-            string? defaultDeviceId = null;
-            if (hr >= 0 && defaultDevice != 0)
-            {
-                var defaultVtable = new DeviceVtable(defaultDevice);
-                if (defaultVtable.GetId(defaultDevice, out nint idPtr) >= 0 && idPtr != 0)
-                {
-                    defaultDeviceId = Marshal.PtrToStringUni(idPtr);
-                    Marshal.FreeCoTaskMem(idPtr);
-                }
-                defaultVtable.Release(defaultDevice);
-            }
-            
+            string? defaultDeviceId = ReadDefaultDeviceId();
+
             // Enumerate all render devices.
             //
             // THIS USED TO STOP HERE. It fetched the collection, left a comment saying "Simplified
@@ -928,7 +976,7 @@ namespace MediaKernel.Core.Audio.Wasapi
             // whatever was plugged in, and SetDevice had nothing to select from. A device picker
             // built on it would have shown an empty list and nobody would have known why. It also
             // leaked the collection it had just asked for, once per call.
-            hr = enumeratorVtable.EnumAudioEndpoints(
+            int hr = enumeratorVtable.EnumAudioEndpoints(
                 deviceEnumerator,
                 DataFlow.Render,
                 DeviceState.Active,
@@ -981,6 +1029,30 @@ namespace MediaKernel.Core.Audio.Wasapi
             }
 
             return cachedDevices.ToArray();
+        }
+
+        /// <summary>The id of the default device for music, or null when there is none.</summary>
+        private string? ReadDefaultDeviceId()
+        {
+            if (!EnsureEnumerator())
+                return null;
+
+            var enumeratorVtable = new DeviceEnumeratorVtable(deviceEnumerator);
+            if (enumeratorVtable.GetDefaultAudioEndpoint(
+                    deviceEnumerator, DataFlow.Render, Role.Multimedia, out nint device) < 0 || device == 0)
+            {
+                return null;
+            }
+
+            string? id = null;
+            var deviceVtable = new DeviceVtable(device);
+            if (deviceVtable.GetId(device, out nint idPtr) >= 0 && idPtr != 0)
+            {
+                id = Marshal.PtrToStringUni(idPtr);
+                Marshal.FreeCoTaskMem(idPtr);
+            }
+            deviceVtable.Release(device);
+            return id;
         }
 
         /// <summary>
@@ -1071,7 +1143,7 @@ namespace MediaKernel.Core.Audio.Wasapi
         }
 
         /// <inheritdoc/>
-        public bool SetDevice(string deviceId)
+        public bool SetDevice(string? deviceId)
         {
             // THIS USED TO RETURN false UNCONDITIONALLY, with a comment saying "For now, just
             // return false (use default device)". Together with a GetDevices that enumerated
@@ -1079,22 +1151,31 @@ namespace MediaKernel.Core.Audio.Wasapi
             // list the endpoints nor switch to one, and said so by reporting failure rather than
             // by appearing to work, which is the one thing it got right.
             ObjectDisposedException.ThrowIf(disposed, this);
+            discardedMicroseconds = 0;
 
-            if (string.IsNullOrEmpty(deviceId))
+            if (deviceId is { Length: 0 })
+                return false;
+
+            // Null is the default, whichever that is now.
+            string? target = deviceId ?? ReadDefaultDeviceId();
+            if (target is null)
                 return false;
 
             // Selecting the device already in use is a success that needs no work. Checked before
             // the teardown, because reopening would otherwise interrupt the audio to arrive back
-            // where it started.
-            if (string.Equals(deviceId, activeDeviceId, StringComparison.Ordinal))
+            // where it started. What was asked for is kept, for when the device is lost.
+            if (isInitialized && string.Equals(target, activeDeviceId, StringComparison.Ordinal))
+            {
+                requestedDeviceId = deviceId;
                 return true;
+            }
 
             // A device that is not in the list cannot be opened, and finding that out now is
             // better than tearing down a working endpoint to discover it.
             bool known = false;
             foreach (var candidate in GetDevices())
             {
-                if (string.Equals(candidate.DeviceId, deviceId, StringComparison.Ordinal))
+                if (string.Equals(candidate.DeviceId, target, StringComparison.Ordinal))
                 {
                     known = true;
                     break;
@@ -1105,6 +1186,7 @@ namespace MediaKernel.Core.Audio.Wasapi
                 return false;
 
             string? previous = requestedDeviceId;
+            string? previouslyActive = activeDeviceId;
             requestedDeviceId = deviceId;
 
             if (!isInitialized)
@@ -1119,6 +1201,7 @@ namespace MediaKernel.Core.Audio.Wasapi
             // of starting mid-waveform.
             bool wasStarted = isStarted;
             bool wasPaused = isPaused;
+            discardedMicroseconds = GetHeldMicroseconds();
             positionOffsetMicroseconds = GetPositionMicroseconds();
             restartAfterReopen = wasStarted;
             pauseAfterReopen = wasPaused;
@@ -1131,9 +1214,11 @@ namespace MediaKernel.Core.Audio.Wasapi
 
             // The chosen device would not open. Go back to what was playing rather than leaving
             // the caller with silence and a true return.
-            requestedDeviceId = previous;
+            // By its id, since what was playing may be a default that is one no longer.
+            requestedDeviceId = previouslyActive;
             nextReopen = 0;
             TryReopen();
+            requestedDeviceId = previous;
             return false;
         }
 
@@ -1221,6 +1306,7 @@ namespace MediaKernel.Core.Audio.Wasapi
             
             isInitialized = false;
             isStarted = false;
+            writtenToDevice = 0;
         }
 
         /// <inheritdoc/>
@@ -1230,7 +1316,8 @@ namespace MediaKernel.Core.Audio.Wasapi
                 return;
             
             Cleanup();
-            WasapiInterop.CoUninitialize();
+            if (mtaUsage != 0)
+                WasapiInterop.CoDecrementMTAUsage(mtaUsage);
             
             disposed = true;
         }

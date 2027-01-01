@@ -118,8 +118,11 @@ public sealed class WvDec
     public uint ChannelMask => chmask;
 
     /// <summary>Samples in the stream, or 0 when the file does not say.</summary>
-    public uint TotalSamples =>
-        header.TotalSamples == 0xFFFFFFFFu ? 0 : header.TotalSamples;
+    /// <remarks>
+    /// From the first block: a writer that learns the length at the end goes back to that one
+    /// alone, and the blocks after it still say "unknown".
+    /// </remarks>
+    public uint TotalSamples { get; private set; }
 
     /// <summary>
     /// The two-byte extradata the decoder needs: the bitstream version, little-endian.
@@ -237,6 +240,7 @@ public sealed class WvDec
             break;
         }
 
+        TotalSamples = header.TotalSamples == 0xFFFFFFFFu ? 0 : header.TotalSamples;
         Extradata = new byte[2];
         BinaryPrimitives.WriteUInt16LittleEndian(Extradata, header.Version);
 

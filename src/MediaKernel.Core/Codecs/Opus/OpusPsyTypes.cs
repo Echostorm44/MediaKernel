@@ -67,6 +67,24 @@ public sealed class OpusEncOptions
 
     /// <summary><c>apply_phase_inv</c>.</summary>
     public bool ApplyPhaseInv { get; set; }
+
+    /// <summary>
+    /// Whether sound is submitted 120 samples at a time rather than in FFmpeg's blocks of up to 960.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>A deliberate departure, for files.</b> The whole model counts in steps of 2.5 ms and takes
+    /// every submitted frame for one: with 960 samples in each, a packet uses up eight steps where
+    /// one came in, so that seven eighths of the sound pile up until the end. FFmpeg's queue has 145
+    /// places and drops what does not fit ("Buffer queue overflow, dropping"): its files are silent
+    /// after some twenty seconds. The overlap is also taken from the first 120 samples of the frame
+    /// before, which are its last only when it has 120.
+    /// </para>
+    /// <para>
+    /// Off by default, because the byte-for-byte comparison with FFmpeg needs FFmpeg's way.
+    /// </para>
+    /// </remarks>
+    public bool SubmitSteps { get; set; }
 }
 
 /// <summary><c>OpusPacketInfo</c>: what one packet will carry.</summary>

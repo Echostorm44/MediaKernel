@@ -40,6 +40,7 @@ public static class TsStreamType
 
     // ffmpeg's MISC_types, which it tries after the HDMV table.
     public const byte DtsMisc = 0x8A;       // Private stream - DTS
+    public const byte Eac3Atsc = 0x87;      // ATSC's E-AC-3, and what ffmpeg writes
 
     // Private/subtitles
     public const byte PrivateData = 0x06;  // PES private data

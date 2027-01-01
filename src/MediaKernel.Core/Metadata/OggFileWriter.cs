@@ -83,7 +83,8 @@ public static class OggFileWriter
     /// every page after the comment header changes. There is no in-place path and there cannot be
     /// one: see the note at the top of this file.
     /// </remarks>
-    public static void Write(string filePath, IReadOnlyDictionary<string, string> tags)
+    public static void Write(string filePath, IEnumerable<KeyValuePair<string, string>> tags,
+                             Action<TagCommit>? beforeCommit = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(filePath);
         ArgumentNullException.ThrowIfNull(tags);
@@ -96,16 +97,16 @@ public static class OggFileWriter
             using (FileStream destination = File.Create(temporary))
             {
                 Rewrite(source, destination, tags);
+                destination.Flush(flushToDisk: true);
             }
 
-            File.Move(temporary, filePath, overwrite: true);
+            FileCommit.Replace(filePath, temporary, beforeCommit);
         }
         catch
         {
             // A half-written temporary is worse than none: the next run would find it and the user
             // would find a file they did not ask for beside the one they did.
-            if (File.Exists(temporary))
-                File.Delete(temporary);
+            TemporaryFile.TryDelete(temporary);
 
             throw;
         }
@@ -118,13 +119,20 @@ public static class OggFileWriter
     /// The comment list, which REPLACES the file's existing one entirely rather than merging with
     /// it - the same thing ffmpeg and vorbiscomment do. A caller that means to add one field reads
     /// the existing tags first and passes them back with the field added.
+    ///
+    /// A SEQUENCE OF PAIRS RATHER THAN A DICTIONARY, because a Vorbis comment list is not a map:
+    /// a key may appear as many times as it likes, and <c>METADATA_BLOCK_PICTURE</c> has to, since
+    /// a file with a front cover and a back cover carries two comments of that name. A dictionary
+    /// parameter made that unrepresentable - the second picture would have overwritten the first
+    /// or thrown - which is why writing pictures here needed this signature before it needed any
+    /// picture code. <see cref="ReadComments"/> has always returned pairs for the same reason.
     /// </param>
     /// <param name="vendor">
     /// The vendor string, or null to keep the file's own - which is the default because this is an
     /// editor and the vendor string records what produced the stream.
     /// </param>
     public static void Rewrite(Stream source, Stream destination,
-                               IReadOnlyDictionary<string, string> tags, string? vendor = null)
+                               IEnumerable<KeyValuePair<string, string>> tags, string? vendor = null)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(destination);
@@ -190,9 +198,13 @@ public static class OggFileWriter
         var headers = ReadHeaderPackets(source, out _, out OggMapping mapping, out _);
         int commentAt = FindCommentPacket(headers, mapping);
 
-        ReadOnlySpan<byte> payload = CommentPayload(headers[commentAt], mapping);
         vendor = ReadVendor(headers[commentAt], mapping);
+        return ParseComments(CommentPayload(headers[commentAt], mapping));
+    }
 
+    /// <summary>The entries of a comment block, as they are written.</summary>
+    internal static List<KeyValuePair<string, string>> ParseComments(ReadOnlySpan<byte> payload)
+    {
         int at = 4 + BinaryPrimitives.ReadInt32LittleEndian(payload);
 
         if (at < 4 || at + 4 > payload.Length)
@@ -527,7 +539,7 @@ public static class OggFileWriter
 
     /// <summary>Builds the replacement comment packet, framed as this mapping wants it.</summary>
     private static byte[] BuildComment(byte[] original, OggMapping mapping,
-                                       IReadOnlyDictionary<string, string> tags, string vendor)
+                                       IEnumerable<KeyValuePair<string, string>> tags, string vendor)
     {
         switch (mapping)
         {

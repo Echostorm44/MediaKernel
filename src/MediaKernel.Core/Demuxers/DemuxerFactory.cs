@@ -165,6 +165,93 @@ public static class DemuxerFactory
     /// </summary>
     public const int ProbeHeaderSize = 16384;
 
+    /// <summary>
+    /// Probes a stream, looking past any ID3v2 tags to what follows them, and leaves it where it
+    /// was found.
+    /// </summary>
+    /// <param name="stream">The stream, positioned at the start of the file.</param>
+    /// <param name="contentStart">
+    /// Where the format begins: past the tags, or zero when there are none or nothing was
+    /// recognised behind them.
+    /// </param>
+    /// <remarks>
+    /// <para>
+    /// A TAG BIGGER THAN THE PROBE WINDOW USED TO MAKE EVERY FILE AN MP3. With cover art in it a
+    /// tag is a hundred kilobytes and more, so the sixteen that were probed held nothing but tag,
+    /// and what a probe says of that is "MP3, probably". For an MP3 it was right. An AAC, FLAC,
+    /// AC-3 or TTA file behind the same tag opened as MPEG audio, found a false frame, and played
+    /// a tenth of a second of noise as the whole track. FLAC and TTA failed behind a SMALL tag
+    /// too, because their magic was looked for at offset zero. And an MP3 whose tag ended inside
+    /// the window but left it too little audio to score - 128 bytes, in the one the real library
+    /// holds - was not recognised at all.
+    /// </para>
+    /// <para>
+    /// FFmpeg has no such case: it reads the tag before it picks the demuxer, and every demuxer
+    /// starts after it. This is that order.
+    /// </para>
+    /// </remarks>
+    internal static DemuxerProbeResult Probe(Stream stream, out long contentStart)
+    {
+        contentStart = 0;
+        long origin = stream.Position;
+        byte[] rented = System.Buffers.ArrayPool<byte>.Shared.Rent(ProbeHeaderSize);
+
+        try
+        {
+            long at = origin;
+
+            // Ten bytes first, so a tagged file costs one window and not two.
+            for (int tags = 0; tags < MaxLeadingTags; tags++)
+            {
+                stream.Position = at;
+                int have = stream.ReadAtLeast(rented.AsSpan(0, Id3v2.HeaderSize),
+                                              Id3v2.HeaderSize, throwOnEndOfStream: false);
+                if (have < Id3v2.HeaderSize || !Id3v2.Match(rented.AsSpan(0, have)))
+                    break;
+
+                long next = at + Id3v2.TagLen(rented);
+
+                // One said to run past the end of the file is not a tag. A real file has "ID3" and
+                // a length of 503 MB in the padding between its tag and its audio.
+                if (stream is not Input.RewindBufferStream && stream.CanSeek && next >= stream.Length)
+                    break;
+
+                // A live source can only come back as far as it remembers.
+                if (stream is Input.RewindBufferStream live
+                    && next - origin + ProbeHeaderSize > live.Capacity)
+                    break;
+
+                at = next;
+            }
+
+            stream.Position = at;
+            int read = stream.ReadAtLeast(rented.AsSpan(0, ProbeHeaderSize), ProbeHeaderSize,
+                                          throwOnEndOfStream: false);
+            DemuxerProbeResult probe = ProbeByMagic(rented.AsSpan(0, read));
+
+            if (probe.Success || at == origin)
+            {
+                contentStart = probe.Success ? at - origin : 0;
+                return probe;
+            }
+
+            // Nothing recognised behind the tag. The tag itself still says MPEG audio more often
+            // than not, which is the verdict ProbeInputFormat3Raw gives on it.
+            stream.Position = origin;
+            read = stream.ReadAtLeast(rented.AsSpan(0, ProbeHeaderSize), ProbeHeaderSize,
+                                      throwOnEndOfStream: false);
+            return ProbeByMagic(rented.AsSpan(0, read));
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+            stream.Position = origin;
+        }
+    }
+
+    /// <summary>How many ID3v2 tags in a row are stepped over. Files with two exist.</summary>
+    private const int MaxLeadingTags = 16;
+
     public static async Task<DemuxerProbeResult> ProbeAsync(
         MediaInput input, 
         CancellationToken cancellationToken = default)
@@ -204,21 +291,48 @@ public static class DemuxerFactory
         // both read it.
         byte[] header = new byte[ProbeHeaderSize];
         long originalPosition = input.Position;
-        
-        int read = await input.ReadAsync(header, cancellationToken);
-        if (read < 4)
+        int read = await ReadWindowAsync(input, header, cancellationToken);
+        DemuxerProbeResult asFound = read < 4
+            ? new DemuxerProbeResult { Success = false }
+            : ProbeByMagic(header.AsSpan(0, read));
+
+        if (!input.Info.CanSeek)
+            return asFound;
+
+        // Past any ID3v2 tags, for the reason Probe gives.
+        long at = originalPosition;
+        for (int tags = 0; tags < MaxLeadingTags && read >= Id3v2.HeaderSize && Id3v2.Match(header); tags++)
         {
-            return new DemuxerProbeResult { Success = false };
+            long next = at + Id3v2.TagLen(header);
+            if (input.Info.Size > 0 && next >= input.Info.Size)
+                break;
+
+            at = next;
+            await input.SeekAsync(at, cancellationToken);
+            read = await ReadWindowAsync(input, header, cancellationToken);
         }
-        
-        // Seek back to start
-        if (input.Info.CanSeek)
+
+        await input.SeekAsync(originalPosition, cancellationToken);
+
+        if (at == originalPosition || read < 4)
+            return asFound;
+
+        DemuxerProbeResult behindTags = ProbeByMagic(header.AsSpan(0, read));
+        return behindTags.Success ? behindTags : asFound;
+    }
+
+    private static async ValueTask<int> ReadWindowAsync(
+        MediaInput input, byte[] window, CancellationToken cancellationToken)
+    {
+        int have = 0;
+        while (have < window.Length)
         {
-            await input.SeekAsync(originalPosition, cancellationToken);
+            int read = await input.ReadAsync(window.AsMemory(have), cancellationToken);
+            if (read <= 0)
+                break;
+            have += read;
         }
-        
-        // Probe by magic bytes
-        return ProbeByMagic(header.AsSpan(0, read));
+        return have;
     }
     
 
@@ -798,17 +912,6 @@ public static class DemuxerFactory
             };
         }
 
-        if (Vc1EsDemuxer.ProbeData(header).HasSequenceHeader)
-        {
-            return new DemuxerProbeResult
-            {
-                Success = true,
-                FormatName = "vc1",
-                Confidence = 60,
-                Type = DemuxerType.Vc1Es
-            };
-        }
-
         // Formats with no magic number - elementary MPEG-4 video and the raw audio streams
         // Shoutcast/Icecast serve with no container - are told apart only by patterns of start
         // codes and frame headers, so they are scored against each other the way
@@ -885,6 +988,7 @@ public static class DemuxerFactory
         Consider(DtsDemuxer.DtsProbe(lpd), "dts", DemuxerType.Dts);
         Consider(ShortenDemuxer.ShnProbe(lpd), "shn", DemuxerType.Shorten);
         Consider(MpegAudioDemuxer.Mp3ReadProbe(lpd), "mp3", DemuxerType.Mp3);
+        Consider(Vc1EsDemuxer.Vc1Probe(lpd), "vc1", DemuxerType.Vc1Es);
 
         if (nodat == NoDat.Id3GreaterProbe)
             scoreMax = Math.Min(MpegAudioDemuxer.AvprobeScoreExtension / 2 - 1, scoreMax);

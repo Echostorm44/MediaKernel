@@ -38,6 +38,15 @@ public sealed class DecodePipelineOptions
     public int[]? SelectedTrackIndices { get; init; }
 
     /// <summary>
+    /// Decode the first audio track and nothing else. Without it a file that also holds video
+    /// decodes that too, and stops as soon as nobody reads the pictures.
+    /// </summary>
+    internal bool AudioOnly { get; init; }
+
+    /// <summary>Which audio track that is, counted from 0 among them.</summary>
+    internal int AudioTrackNumber { get; init; }
+
+    /// <summary>
     /// Open far enough to read the container and its durations, and construct NO DECODER.
     /// </summary>
     /// <remarks>
@@ -54,6 +63,19 @@ public sealed class DecodePipelineOptions
     /// it is for scanning and nothing else.
     /// </remarks>
     public bool MetadataOnly { get; init; }
+
+    /// <summary>
+    /// Count every frame of an elementary stream that declares no duration, instead of estimating.
+    /// </summary>
+    /// <remarks>
+    /// Affects one case: an MP3 with no Xing or VBRI header whose bitrate varies, where the length
+    /// is written down nowhere in the file. False, the default, estimates it from windows across
+    /// the file and sets <see cref="DecodePipeline.DurationIsEstimated"/>; true reads the file and
+    /// counts. A library scan wants the default - the expensive case reads 9.8 to 14.9 MB on the
+    /// user's own library - and anything decoding the whole file gets the exact count out of
+    /// <see cref="DecodeProgress.AudioSamplesDecoded"/> for nothing anyway.
+    /// </remarks>
+    public bool CountFramesForUndeclaredDurations { get; init; }
 
     /// <summary>
     /// Worker threads for in-frame filter stages that can be parallelised. Zero, the default,
@@ -129,6 +151,27 @@ public readonly struct DecodeProgress
     public long AudioSamplesTrimmed { get; init; }
 
     /// <summary>
+    /// Audio samples per channel actually handed to the caller.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// THE EXACT LENGTH OF WHAT WAS DECODED, and the reason it exists is the duration estimate.
+    /// An MP3 with no Xing or VBRI header and a varying bitrate has its length ESTIMATED by a
+    /// scan - see <c>MediaScanResult.IsDurationEstimated</c> - because counting its frames means
+    /// reading the whole file, which a library scan cannot afford per file. Anything that later
+    /// reads every sample anyway - a loudness pass, a transcode, or simply playing the track -
+    /// gets the exact answer for free, and this is where it comes out: divide by the sample rate
+    /// and the duration is no longer an estimate.
+    /// </para>
+    /// <para>
+    /// Samples PER CHANNEL, like every other sample count here, so it is directly a length. It
+    /// counts what the caller received: after the start and end trim, and after a short final
+    /// frame, which is why a frame count cannot stand in for it.
+    /// </para>
+    /// </remarks>
+    public long AudioSamplesDecoded { get; init; }
+
+    /// <summary>
     /// Audio samples per channel the CONTAINER said to throw away - an encoder's priming,
     /// which the edit list of an MP4 names and gapless playback exists to remove. Separate from
     /// <see cref="AudioSamplesTrimmed"/>, which is the window the caller asked for.
@@ -173,14 +216,6 @@ public readonly struct DecodeProgress
 /// </remarks>
 public sealed class DecodePipeline : IAsyncDisposable, IDisposable
 {
-    /// <summary>
-    /// Bytes handed to the format probe - <see cref="DemuxerFactory.ProbeHeaderSize"/>, which
-    /// is where the size and the reasons for it now live. It was a private copy here, and
-    /// DemuxerFactory.ProbeAsync meanwhile read twelve bytes, so the same file was identified
-    /// by playback and not by the probe.
-    /// </summary>
-    private const int ProbeHeaderSize = DemuxerFactory.ProbeHeaderSize;
-
     /// <summary>Track index reported for the single track of an elementary audio stream.</summary>
     private const int ElementaryAudioTrackIndex = 0;
 
@@ -236,6 +271,19 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
     /// </remarks>
     public bool HasDecoders => videoDecoder is not null || audioDecoder is not null;
 
+    /// <summary>
+    /// Whether <see cref="DecodeProgress.TotalDurationTicks"/> was estimated rather than counted
+    /// or declared.
+    /// </summary>
+    /// <remarks>
+    /// True only for an MP3 with no Xing or VBRI header whose bitrate varies, and only when it is
+    /// large enough that counting its frames would mean reading the whole file. The exact length
+    /// comes out of a full decode for nothing in
+    /// <see cref="DecodeProgress.AudioSamplesDecoded"/>, so a caller that reads every sample
+    /// anyway should replace the estimate with it rather than carry it.
+    /// </remarks>
+    public bool DurationIsEstimated { get; private set; }
+
     // Track routing
     private int videoTrackIndex = -1;
     private int audioTrackIndex = -1;
@@ -267,6 +315,7 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
     // one on each input stream.
     private long videoFramesTrimmed;
     private long audioSamplesTrimmed;
+    private long audioSamplesDecoded;
     private long videoTrimFirstPts = long.MinValue;
     private long audioTrimFirstSample = long.MinValue;
     private bool videoTrimEnded;
@@ -344,13 +393,37 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
     /// </para>
     /// </remarks>
     private bool SeeksPastStart
-        => options.StartTime.HasValue && options.StartTime.Value > TimeSpan.Zero;
+        => StartTime is { } start && start > TimeSpan.Zero;
+
+    private TimeSpan? startAudioAt;
+
+    private TimeSpan? StartTime => startAudioAt ?? options.StartTime;
+
+    /// <summary>Has <see cref="RunAudio"/> begin at a sample, counted as a player counts.</summary>
+    internal void StartAudioAt(long sample, int sampleRate) =>
+        startAudioAt = TimeSpan.FromTicks((long)Math.Ceiling(sample * (decimal)TimeSpan.TicksPerSecond / sampleRate));
+
+    /// <summary>
+    /// Whether beginning part of the way through gives the very samples a whole decode gives there.
+    /// Not AAC, whose noise comes from one sequence that runs through the file, and not Opus, which
+    /// comes only ever closer. Other containers place a block by a rounded time.
+    /// </summary>
+    internal bool CanBeEnteredExactly
+    {
+        get
+        {
+            string codec = AudioTrack?.CodecId ?? "";
+            return elementaryAudio is not null ? codec is "mp3" or "flac" or "wavpack" || codec.StartsWith("pcm_", StringComparison.Ordinal)
+                 : oggDemuxer is not null ? codec == "vorbis"
+                 : mp4Demuxer is not null && codec == "alac";
+        }
+    }
 
     /// <summary>
     /// Where the window starts on the container's own clock, or null when none was asked for.
     /// </summary>
     private long? TrimStartTicks
-        => SeeksPastStart ? options.StartTime!.Value.Ticks + streamStartTicks : null;
+        => SeeksPastStart ? StartTime!.Value.Ticks + streamStartTicks : null;
 
     // ── The container's own discards: an edit list, not the caller's window ─────────────
     // ffmpeg carries these on the packet - AV_PKT_DATA_SKIP_SAMPLES side data and
@@ -363,6 +436,15 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
     /// front of the decoded stream, seeded from the container and spent as frames come out.
     /// </summary>
     private long audioSkipSamples;
+
+    /// <summary>
+    /// Samples of encoder delay at the beginning of the sound that this has not taken off, because
+    /// only the stream itself states them, in its first frame. FFmpeg drops them and here they are
+    /// played, as silence: positions in the file count from its first frame.
+    /// </summary>
+    internal int EncoderDelayLeftIn =>
+        (audioDecoder is Codecs.Audio.FramingAudioDecoder framing ? framing.Inner : audioDecoder)
+            is Codecs.Audio.AacDecoderAdapter { StatesFaacDelay: true } && ContainerSkipSamples() == 0 ? 1024 : 0;
 
     private long audioSamplesSkipped;
     private long videoFramesDiscarded;
@@ -601,6 +683,7 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
         AudioFramesDecoded = Volatile.Read(ref audioFramesDecoded),
         VideoFramesTrimmed = Volatile.Read(ref videoFramesTrimmed),
         AudioSamplesTrimmed = Volatile.Read(ref audioSamplesTrimmed),
+        AudioSamplesDecoded = Volatile.Read(ref audioSamplesDecoded),
         AudioSamplesSkipped = Volatile.Read(ref audioSamplesSkipped),
         VideoFramesDiscarded = Volatile.Read(ref videoFramesDiscarded),
         CurrentPositionTicks = Volatile.Read(ref currentPositionTicks),
@@ -644,23 +727,16 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
             ownsStream = true;
         }
 
-        // Read header for format probing. This used to be 16 bytes, which is too short for
-        // several probes to do their job: MPEG-TS needs to see the sync byte repeat at a 188-byte
-        // stride, and an elementary audio stream needs a chain of frame headers.
-        byte[] header = new byte[ProbeHeaderSize];
-        long startPos = stream.Position;
-        int read = 0;
-        while (read < header.Length)
-        {
-            int got = stream.Read(header, read, header.Length - read);
-            if (got == 0) break;
-            read += got;
-        }
-        stream.Position = startPos;
+        DemuxerProbeResult probe = DemuxerFactory.Probe(stream, out long contentStart);
 
-        var probe = DemuxerFactory.ProbeByMagic(header[..read]);
         if (!probe.Success)
             throw new NotSupportedException("Could not detect media format");
+
+        // Every demuxer starts after the tag, as FFmpeg's do. Most of them know nothing about
+        // ID3v2 and never needed to: they look for their own magic where they are put down.
+        if (contentStart > 0)
+            stream = IO.TagSkippingStream.At(stream, stream.Position + contentStart,
+                                             leaveOpen: !ownsStream);
 
         Mp4Demuxer? mp4 = null;
         MatroskaDemuxer? mkv = null;
@@ -728,7 +804,10 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
 
             case DemuxerType.Mp3:
             {
-                var mpegAudio = new MpegAudioDemuxer(stream);
+                var mpegAudio = new MpegAudioDemuxer(stream)
+                {
+                    CountFramesWhenUndeclared = options.CountFramesForUndeclaredDurations,
+                };
                 if (!mpegAudio.Parse())
                     throw new InvalidDataException("Failed to initialize MPEG audio demuxer");
                 elementary = new MpegAudioSource(mpegAudio);
@@ -737,7 +816,10 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
 
             case DemuxerType.Adts:
             {
-                var adts = new AacDemuxer(stream);
+                var adts = new AacDemuxer(stream)
+                {
+                    CountFramesWhenUndeclared = options.CountFramesForUndeclaredDurations,
+                };
                 if (!adts.Parse())
                     throw new InvalidDataException("Failed to initialize ADTS demuxer");
                 elementary = new AdtsAudioSource(adts);
@@ -775,6 +857,27 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
                 var wav = new WavDemuxer(stream);
                 if (!wav.Initialize())
                     throw new InvalidDataException("Failed to initialize WAV demuxer");
+
+                // MPEG AUDIO IN A RIFF WRAPPER IS STILL MPEG AUDIO. The format chunk says 0x55
+                // and the data chunk is an ordinary run of frames, which a decoder has to be
+                // handed one at a time; ffmpeg does it by setting need_parsing on the stream.
+                // Cut into tenths of a second like PCM they were not frames at all, and the
+                // decoder threw on the first one. Rippers of about 1999 wrote these, usually
+                // named .mp3 with an ID3v2 tag in front, which ffmpeg cannot open.
+                if (WavAudioSource.CodecIdFor(wav.Format) is "mp3" or "mp2" or "mp1")
+                {
+                    var framed = new MpegAudioDemuxer(
+                        IO.TagSkippingStream.At(stream, wav.DataChunkOffset, leaveOpen: true))
+                    {
+                        CountFramesWhenUndeclared = options.CountFramesForUndeclaredDurations,
+                    };
+                    if (!framed.Parse())
+                        throw new InvalidDataException(
+                            "the WAV file says it holds MPEG audio, and no frame of it was found.");
+                    elementary = new MpegAudioSource(framed);
+                    break;
+                }
+
                 elementary = new WavAudioSource(wav);
                 break;
             }
@@ -1064,6 +1167,84 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
     }
 
     /// <summary>
+    /// Decodes on the calling thread and hands each run of samples straight to
+    /// <paramref name="sink"/>, for a caller that wants every sample once and nothing in between.
+    /// The samples are the ones <see cref="AudioFrames"/> would have carried.
+    /// </summary>
+    internal void RunAudio(AudioSamplesSink sink, CancellationToken cancellation)
+    {
+        if (state != DecodePipelineState.Created)
+            throw new InvalidOperationException($"Pipeline cannot be started in state {state}");
+
+        audioSink = sink;
+        state = DecodePipelineState.Running;
+        DecodeLoop(cancellation);
+        cancellation.ThrowIfCancellationRequested();
+        state = DecodePipelineState.Completed;
+    }
+
+    /// <summary>A run of interleaved samples, valid only until the call returns.</summary>
+    internal delegate void AudioSamplesSink(ReadOnlySpan<float> samples, int channels, int sampleRate);
+
+    private AudioSamplesSink? audioSink;
+
+    /// <summary>The speakers of the last decoded frame, as the decoder names them, or zero.</summary>
+    internal ulong AudioChannelMask => audioDecoder?.ChannelMask ?? 0;
+
+    /// <summary>How the last decoded frame wants to be mixed to fewer channels, or null.</summary>
+    internal Codecs.Audio.AudioMixLevels? AudioMixLevels => (audioDecoder as Codecs.Audio.IStatesMixLevels)?.MixLevels;
+
+    /// <summary>The track being decoded as sound, or null.</summary>
+    internal DemuxerTrackInfo? AudioTrack => FindTrackInfo(audioTrackIndex);
+
+    /// <summary>
+    /// How long the file says its sound is, and whether it says so by counting it: the length to
+    /// hold a finished decode against. Null when it says nothing, or nothing comparable.
+    /// </summary>
+    internal (TimeSpan Length, bool Exact)? DeclaredAudioLength()
+    {
+        bool withVideo = trackInfos.Exists(t => t.TrackType == DemuxerTrackType.Video);
+        long ticks = totalDurationTicks;
+
+        if (elementaryAudio is not null)
+        {
+            return elementaryAudio is { DeclaresLength: true, DeclaresSamples: true }
+                ? (elementaryAudio.Duration, elementaryAudio.CodecId is "flac" or "tta" or "wavpack" or "ape")
+                : null;
+        }
+
+        if (mp4Demuxer is not null && audioTrackIndex >= 0)
+        {
+            // The film can outlast its sound, and an edit list can present less than is stored.
+            Mp4Track media = mp4Demuxer.Tracks[audioTrackIndex];
+            if (media.Timescale > 0 && media.MediaDuration > 0)
+                ticks = Math.Min(ticks, (long)(media.MediaDuration * (double)TimeSpan.TicksPerSecond / media.Timescale));
+        }
+        else if (withVideo || (mkvDemuxer is null && asfDemuxer is not { IsBroadcast: false }))
+        {
+            return null;
+        }
+
+        return ticks > 0 ? (TimeSpan.FromTicks(ticks), false) : null;
+    }
+
+    /// <summary>
+    /// Whether the file says where it ends, so that a decode which reached the end of the bytes
+    /// is known to have reached the end of the sound.
+    /// </summary>
+    internal bool EndIsKnown => oggDemuxer is not null
+        || (elementaryAudio?.DeclaresLength ?? DeclaredAudioLength() is not null);
+
+    /// <summary>
+    /// Whether the decode came to the end of the bytes before the end of what the file set out to
+    /// hold. Asked after the decode; <see cref="IsCutShort"/> is the question a scan can ask.
+    /// </summary>
+    internal bool EndedShort(DemuxerTrackInfo track) =>
+        fileEnded || truncatedPackets > 0
+        || oggDemuxer is { LastPageEndsStream: false }
+        || IsCutShort(track);
+
+    /// <summary>
     /// Cancels the running pipeline.
     /// </summary>
     public void Cancel()
@@ -1218,7 +1399,7 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
                     GC.GetAllocatedBytesForCurrentThread() - audioAllocatedBefore;
                 audioDecoderCalls++;
 
-                for (int emitted = 0; decodedAudio != null && emitted < 64; emitted++)
+                for (int emitted = 0; decodedAudio != null && !ct.IsCancellationRequested; emitted++)
                 {
                     // The last packet of a stream can decode to more audio than the file
                     // actually holds, because the encoder padded the frame out; the container
@@ -1226,8 +1407,14 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
                     // and the copy costs nothing worth avoiding because it happens once.
                     // This runs BEFORE the trim, the order ffmpeg uses: the decoder applies the
                     // container's skip_samples and the filter graph trims what is left.
-                    int available = decodedAudio.SampleCount - (emitted == 0 ? endTrimSamples : 0);
+                    // discard_samples ignores a padding longer than the frame it is in.
+                    int trim = emitted == 0 && endTrimSamples <= decodedAudio.SampleCount ? endTrimSamples : 0;
+                    int available = decodedAudio.SampleCount - trim;
 
+                    if (emitted == 0 && packetKeep.Keep > 0)
+                        available = Math.Min(available, KeptOfLastFrame(decodedAudio.SampleRate));
+
+                    previousAudioSamples = decodedAudio.SampleCount;
                     EmitAudioFrame(decodedAudio, available, ct);
 
                     audioAllocatedBefore = GC.GetAllocatedBytesForCurrentThread();
@@ -1352,6 +1539,12 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
                 // gate asserts that equality rather than trusting this comment.
                 if (mkvTrack.CodecId is not null
                     && mkvTrack.CodecId.StartsWith("A_OPUS", StringComparison.Ordinal))
+                    return 0;
+
+                // SO DOES VORBIS. vorbisdec.c sets avci->skip_samples to the length of its
+                // first frame, over whatever the container had put there, and VorbisDecoder
+                // hands no such frame out. Counting both lost the first 2.7 ms of every file.
+                if (mkvTrack.CodecId == "A_VORBIS")
                     return 0;
 
                 return mkvTrack.InitialPaddingSamples;
@@ -1499,6 +1692,32 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
         return true;
     }
 
+    /// <summary>What an MP4 track's last packet says of itself: how much to play, of how much.</summary>
+    private (long Keep, long Frame) packetKeep;
+
+    private int previousAudioSamples;
+
+    /// <summary>
+    /// How many samples of its last frame an MP4 file presents. The frame before gives the scale,
+    /// because an HE-AAC track may be timed at half the rate it decodes to.
+    /// </summary>
+    private int KeptOfLastFrame(int sampleRate)
+    {
+        (long keep, long frame) = packetKeep;
+
+        // Vorbis frames differ in length by nature and state their own end.
+        if (keep == frame || mp4Demuxer!.Tracks[audioTrackIndex].GetCodecName() == "vorbis")
+            return int.MaxValue;
+
+        if (frame > 0 && previousAudioSamples > 0)
+            return (int)Math.Min(int.MaxValue, Math.Round(keep * (double)previousAudioSamples / frame));
+
+        int timescale = (int)mp4Demuxer.Tracks[audioTrackIndex].Timescale;
+        return timescale > 0
+            ? (int)Math.Min(int.MaxValue, Math.Round(keep * (double)sampleRate / timescale))
+            : int.MaxValue;
+    }
+
     /// <summary>
     /// The half-open sample range of a decoded audio frame that is inside the requested window.
     /// Translated from <c>atrim_filter_frame</c>, which trims to the sample rather than
@@ -1616,6 +1835,15 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
         Interlocked.Add(ref audioSamplesTrimmed, available - (last - first));
 
         int channels = decoded.Channels;
+
+        if (audioSink is not null)
+        {
+            audioSink(decoded.Samples.Span[((skipped + first) * channels)..((skipped + last) * channels)], channels, rate);
+            Interlocked.Increment(ref audioFramesDecoded);
+            Interlocked.Add(ref audioSamplesDecoded, last - first);
+            return;
+        }
+
         var audioFrame = skipped == 0 && first == 0 && last == decoded.SampleCount
             ? AudioFrame.TakeOwnership(decoded)
             : AudioFrame.Create(
@@ -1629,6 +1857,13 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
 
         audioChannel.Writer.WriteAsync(audioFrame, ct).AsTask().GetAwaiter().GetResult();
         Interlocked.Increment(ref audioFramesDecoded);
+
+        // COUNTED HERE BECAUSE HERE IS WHERE A SAMPLE BECOMES OUTPUT. Frames are the wrong unit
+        // for the one thing this counter exists for: a caller that decoded a whole file wants to
+        // know its EXACT length, and a frame count only gives that if every frame is full, which
+        // the trim above and a short final frame both break. Counted after the trim, so it is
+        // what the caller received and not what the decoder produced.
+        Interlocked.Add(ref audioSamplesDecoded, last - first);
     }
 
     /// <summary>
@@ -1787,8 +2022,9 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
 
             // An audio decoder that frames its own input holds the tail of the last packet
             // until something asks for it. Without this the last few frames of every MPEG
-            // program stream were simply missing.
-            for (int i = 0; i < 128 && !ct.IsCancellationRequested; i++)
+            // program stream were simply missing. However many there are: a packet can hold more
+            // than any number that could stand here.
+            while (!ct.IsCancellationRequested)
             {
                 // NoTimestamp, not 0. This loop used to pass a literal zero, so every frame
                 // the decoder had been holding claimed to belong at the very start of the
@@ -1822,6 +2058,7 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
 
         // Only a container with an edit list ever sets this, and only the MP4 demuxer reads one.
         packetIsDiscard = false;
+        packetKeep = default;
 
         payload = default;
         trackIndex = -1;
@@ -1836,6 +2073,23 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
         if (elementaryAudio != null)
         {
             var frame = elementaryAudio.ReadFrame();
+
+            while (skipPacketsUntilTicks > 0 && frame is { } early
+                   && !pipelineCts.IsCancellationRequested)
+            {
+                if (early.PresentationTimestampTicks + early.DurationTicks > skipPacketsUntilTicks)
+                {
+                    skipPacketsUntilTicks = 0;
+                    break;
+                }
+
+                // The encoder's priming is counted off the front of the stream, and this is some
+                // of the front of the stream.
+                audioSkipSamples = Math.Max(0, audioSkipSamples - (long)Math.Round(
+                    early.DurationTicks * (double)elementaryAudio.SampleRate / TimeSpan.TicksPerSecond));
+                frame = elementaryAudio.ReadFrame();
+            }
+
             if (frame is null)
             {
                 endOfStream = true;
@@ -1899,6 +2153,7 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
             dts = pkt.DecodeTimeTicks;
             isKeyframe = pkt.IsKeyframe;
             packetIsDiscard = pkt.IsDiscard;
+            packetKeep = trackIndex == audioTrackIndex ? (pkt.KeepUnits, pkt.FrameUnits) : default;
             payloadPosition = pkt.PayloadPosition;
             payloadSize = pkt.PayloadSize;
             return true;
@@ -1917,6 +2172,12 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
             isKeyframe = pkt.IsKeyframe;
             payloadPosition = pkt.PayloadPosition;
             payloadSize = (int)pkt.PayloadSize;
+
+            // DiscardPadding, what the encoder filled the last packet up with.
+            if (pkt.DiscardPaddingNs > 0 && trackIndex == audioTrackIndex && audioDecoder is not null)
+                endTrimSamples = (int)Math.Min(int.MaxValue, Math.Round(
+                    pkt.DiscardPaddingNs * (double)audioDecoder.SampleRate / 1e9, MidpointRounding.AwayFromZero));
+
             // Set when the demuxer had to rebuild the frame - a track using Matroska header
             // stripping stores its frames without a prefix that the decoder needs back, so the
             // whole frame exists only in memory.
@@ -2142,6 +2403,13 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
         return new ReadOnlySpan<byte>(readBuffer, 0, totalRead);
     }
 
+    /// <summary>
+    /// Elementary packets that end at or before this are dropped undecoded. Zero once the first
+    /// one past it has been handed on, so a dependent AC-3 frame, which repeats the time of the
+    /// frame it extends, is never taken for an early one.
+    /// </summary>
+    private long skipPacketsUntilTicks;
+
     private void SeekDemuxer(double timestampMs)
     {
         if (mp4Demuxer != null) mp4Demuxer.Seek(timestampMs);
@@ -2151,6 +2419,17 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
         else if (flvDemuxer != null) flvDemuxer.Seek(timestampMs);
         else if (oggDemuxer != null) SeekOgg(timestampMs);
         else if (asfDemuxer != null) asfDemuxer.SeekToTime((long)(timestampMs * TimeSpan.TicksPerMillisecond));
+        else if (elementaryAudio != null)
+        {
+            // A format with an index or fixed-size samples goes there; a format whose packets
+            // state their own length is read forward without decoding. This branch did not exist,
+            // so every seek in an MP3, a FLAC or a WAV decoded the file from its first sample and
+            // threw the audio away: 5.4 seconds to land 28 minutes into an MP3.
+            long target = (long)(timestampMs * TimeSpan.TicksPerMillisecond);
+            elementaryAudio.TrySeek(target);
+            if (elementaryAudio.PacketsCanBeSkipped)
+                skipPacketsUntilTicks = target;
+        }
         // AVI seeking handled differently — omit for now
     }
 
@@ -2188,6 +2467,12 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
         else if (multiTrack != null) durationMs = multiTrack.Duration.TotalMilliseconds;
 
         totalDurationTicks = (long)(durationMs * TimeSpan.TicksPerMillisecond);
+
+        // Carried from whichever source produced the figure, which today is only the MPEG audio
+        // one. Every container above states its duration in a header, so a demuxer that found a
+        // number did not guess at it.
+        DurationIsEstimated = elementaryAudio?.DurationIsEstimated ?? false;
+
         streamStartTicks = DiscoverStreamStart();
 
         // THE CLOCK A CONTAINER REALLY STATES, not the one its demuxer hands over. The MPEG
@@ -2208,6 +2493,11 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
             // state a scale that does not divide a second.
             (_, _, not null) when mkvDemuxer.TimestampScale > 0
                 => Math.Max(1, (long)(1_000_000_000UL / mkvDemuxer.TimestampScale)),
+
+            // ASF and FLV state milliseconds and nothing finer. Calling them exact made every
+            // frame after a seek snap to a millisecond, so one second of a WMA came out
+            // anywhere from 44,066 to 44,130 samples long.
+            _ when asfDemuxer is not null || flvDemuxer is not null => 1000,
 
             _ => TimeSpan.TicksPerSecond,
         };
@@ -2263,6 +2553,13 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
             // commonly starts them at a few tens of milliseconds. Already in ticks.
             return mkvDemuxer.ProbeStartTicks() ?? 0;
         }
+        else if (elementaryAudio is { StartSkipSamples: > 0, SampleRate: > 0 } primed)
+        {
+            // mp3dec.c gives a LAME file a start_time of its priming, so that zero is the first
+            // sample anybody hears. Without it every seek in an MP3 landed 25 ms early, and a
+            // track set to begin at 12 s began 1,105 samples before that.
+            return primed.StartSkipSamples * TimeSpan.TicksPerSecond / primed.SampleRate;
+        }
         else
         {
             return 0;
@@ -2275,6 +2572,169 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
     /// <summary>
     /// An elementary stream has no track table - it is one audio track by definition.
     /// </summary>
+    /// <summary>
+    /// Bits a second of one track's coded audio, averaged over its whole length, or zero when the
+    /// container gives no cheap way to know.
+    /// </summary>
+    /// <remarks>
+    /// Worked out when asked for, because it can cost a read at the end of the file or of an MP4's
+    /// size table, and playing a track needs neither. Ogg counts its page headers, under one per
+    /// cent, and ASF is taken at its header's word. Matroska, AVI, FLV and MPEG streams are zero:
+    /// their audio is interleaved, and adding it up means reading the file.
+    /// </remarks>
+    internal double AverageAudioBitRate(DemuxerTrackInfo track)
+    {
+        if (track.TrackType != DemuxerTrackType.Audio || !fileStream.CanSeek)
+            return 0;
+
+        double seconds = totalDurationTicks / (double)TimeSpan.TicksPerSecond;
+
+        if (mp4Demuxer is not null)
+        {
+            Mp4Track media = mp4Demuxer.Tracks[track.TrackId];
+
+            // Uncompressed audio may count single bytes, samples or frames in this table.
+            if (track.CodecId.StartsWith("pcm_", StringComparison.Ordinal))
+                return (double)track.SampleRate * track.ChannelCount * track.BitsPerSample;
+
+            return media.MediaDuration > 0 && media.Timescale > 0
+                ? mp4Demuxer.SampleBytes(media) * 8.0 * media.Timescale / media.MediaDuration
+                : 0;
+        }
+
+        if (asfDemuxer is not null)
+        {
+            // nAvgBytesPerSec, in the WAVEFORMATEX the track carries whole.
+            return track.CodecPrivateData is { Length: >= 12 } format
+                ? System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(format.AsSpan(8)) * 8.0
+                : 0;
+        }
+
+        if (oggDemuxer is not null)
+        {
+            return oggDemuxer.Streams.Count == 1 && oggDemuxer.AudioStart > 0 && seconds > 0
+                ? (fileStream.Length - oggDemuxer.AudioStart) * 8 / seconds
+                : 0;
+        }
+
+        if (elementaryAudio is null)
+            return 0;
+
+        (long start, long end) = BetweenTheTags();
+        return elementaryAudio.AverageBitRate(start, end);
+    }
+
+    /// <summary>
+    /// Whether the file ends before the audio that its own headers declare for a track, which a
+    /// scan reports. False wherever they declare nothing that can be compared.
+    /// </summary>
+    internal bool IsCutShort(DemuxerTrackInfo track)
+    {
+        if (!fileStream.CanSeek)
+            return false;
+
+        if (mp4Demuxer is not null)
+            return mp4Demuxer.IsCutShort(mp4Demuxer.Tracks[track.TrackId]);
+
+        if (track.TrackType != DemuxerTrackType.Audio)
+            return false;
+
+        // Both say how large they are in their first bytes. A recording that was never finished does
+        // not, and there is nothing to hold it against.
+        if (mkvDemuxer is not null)
+            return mkvDemuxer.DeclaredEnd > fileStream.Length;
+        if (aviDemuxer is not null)
+            return aviDemuxer.DeclaredEnd > fileStream.Length + 1;
+
+        if (asfDemuxer is not null)
+        {
+            // A live recording never had its size filled in, and says so.
+            double second = AverageAudioBitRate(track) / 8;
+            return second > 0 && !asfDemuxer.IsBroadcast
+                && asfDemuxer.PacketRegion.End - fileStream.Length > second;
+        }
+
+        if (elementaryAudio is null)
+            return false;
+
+        (long start, long end) = BetweenTheTags();
+        return elementaryAudio.IsCutShort(start, end, fileStream.Length);
+    }
+
+    private (long Start, long End)? betweenTheTags;
+
+    /// <summary>The part of the file between a leading ID3v2 tag and the trailing ones.</summary>
+    private (long Start, long End) BetweenTheTags() => betweenTheTags ??= FindTags();
+
+    private (long Start, long End) FindTags()
+    {
+        long position = fileStream.Position;
+        try
+        {
+            return (Metadata.MetadataReader.LeadingId3v2Length(fileStream),
+                    Metadata.TrailingTags.Locate(fileStream).AudioEnd);
+        }
+        finally
+        {
+            fileStream.Position = position;
+        }
+    }
+
+    /// <summary>
+    /// The <see cref="Metadata.AudioDigest"/> of one track, or zero where the container is not one
+    /// it is defined for: Matroska, AVI, FLV, MPEG streams, fragmented MP4 and PCM in MP4.
+    /// </summary>
+    internal ulong ComputeAudioDigest(DemuxerTrackInfo track)
+    {
+        if (track.TrackType != DemuxerTrackType.Audio || !fileStream.CanSeek)
+            return 0;
+
+        long position = fileStream.Position;
+        try
+        {
+            if (mp4Demuxer is not null)
+            {
+                // The size and place of every sample, which a scan's own open leaves out.
+                fileStream.Position = 0;
+                using var full = new Mp4Demuxer(fileStream);
+
+                return full.Initialize() && full.Tracks[track.TrackId] is
+                    { SampleOffsets: { Length: > 0 } offsets, SampleSizes: { } sizes }
+                    ? Metadata.AudioDigest.OfSamples(track.CodecId, fileStream, offsets, sizes)
+                    : 0;
+            }
+
+            if (asfDemuxer is not null)
+            {
+                (long from, long to) = asfDemuxer.PacketRegion;
+                return Metadata.AudioDigest.OfRegion(track.CodecId, fileStream, from, to);
+            }
+
+            if (oggDemuxer is not null)
+            {
+                return oggDemuxer.Streams.Count == 1 && oggDemuxer.AudioStart > 0
+                    ? Metadata.AudioDigest.OfOggPages(track.CodecId, fileStream, oggDemuxer.AudioStart)
+                    : 0;
+            }
+
+            if (elementaryAudio is null)
+                return 0;
+
+            (long start, long end) = BetweenTheTags();
+            (start, end) = elementaryAudio.AudioRegion(start, end);
+            return Metadata.AudioDigest.OfRegion(track.CodecId, fileStream, start, end);
+        }
+        catch (IOException)
+        {
+            // A file cut short of the samples it lists. It still scans, without a digest.
+            return 0;
+        }
+        finally
+        {
+            fileStream.Position = position;
+        }
+    }
+
     private void DiscoverElementaryAudioTrack()
     {
         trackInfos.Add(new DemuxerTrackInfo
@@ -2287,10 +2747,26 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
             ChannelCount = elementaryAudio.ChannelCount,
             BlockAlign = elementaryAudio.BlockAlign,
             BitsPerCodedSample = elementaryAudio.BitsPerCodedSample,
+
+            // AND THE SAME VALUE AS THE PLAIN SAMPLE WIDTH, which it was not before and which
+            // meant every elementary format reported a bit depth of zero to anything that asked.
+            // Two fields describe this and only one was being filled: the containers populate
+            // `BitsPerSample` and MediaScanner reads it, while this path populated only
+            // `BitsPerCodedSample` - so a FLAC scanned for its stream properties said it had no
+            // bit depth, which it certainly does, in its STREAMINFO. Found because the lossless
+            // trimmer needs the depth to re-encode at and was refusing every FLAC on the ground
+            // that it stated zero bits.
+            //
+            // The coded width is the right value to copy here: for these formats the two are the
+            // same number, and where they deliberately differ - G.726, whose coded width comes
+            // from the bit rate rather than the format chunk - the coded width is the only width
+            // the stream actually has.
+            BitsPerSample = elementaryAudio.BitsPerCodedSample,
             // FLAC's decoder needs the file's header chain to know the channel count and bit
             // depth; a FLAC frame header can leave all three of those as "see STREAMINFO".
             // CAF carries the same kind of thing for ALAC and Opus in its magic cookie.
             CodecPrivateData = elementaryAudio.CodecPrivate,
+            ChannelRoles = elementaryAudio.ChannelRoles,
         });
     }
 
@@ -2317,6 +2793,25 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
         });
     }
 
+    /// <summary>
+    /// <c>mov_read_dops</c>: the OpusHead a decoder reads, from the same fields in an MP4's box,
+    /// which has them big-endian. It states no pre-skip, because the edit list takes it off.
+    /// </summary>
+    private static byte[]? OpusHeadFromDops(byte[]? dops)
+    {
+        if (dops is not { Length: >= 11 } || dops[0] != 0)
+            return dops;
+
+        var head = new byte[dops.Length + 8];
+        "OpusHead"u8.CopyTo(head);
+        head[8] = 1;
+        dops.AsSpan(1).CopyTo(head.AsSpan(9));
+        head[10] = head[11] = 0;
+        head.AsSpan(12, 4).Reverse();
+        head.AsSpan(16, 2).Reverse();
+        return head;
+    }
+
     private void DiscoverMp4Tracks()
     {
         for (int i = 0; i < mp4Demuxer!.Tracks.Count; i++)
@@ -2338,13 +2833,15 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
                 // out FFmpeg's own names. The four-character code alone names no decoder.
                 CodecId = track.GetCodecName(),
                 IsDefault = i == 0,
-                CodecPrivateData = track.CodecPrivate,
+                CodecPrivateData = track.GetCodecName() == "opus"
+                    ? OpusHeadFromDops(track.CodecPrivate) : track.CodecPrivate,
                 Width = track.Width,
                 Height = track.Height,
                 FrameRate = frameRate,
                 SampleRate = (int)track.AudioSampleRate,
                 ChannelCount = track.AudioChannels,
                 BitsPerSample = track.AudioBitsPerSample,
+                ChannelRoles = track.ChannelRoles,
                 // A paletted QuickTime track's colour table, and the depth that selected it.
                 BitsPerCodedSample = track.BitsPerCodedSample,
                 Palette = track.Palette,
@@ -2444,7 +2941,13 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
     /// </summary>
     private void DiscoverMpegPsTracks()
     {
-        foreach (var entry in psDemuxer!.Tracks)
+        Dictionary<int, (int SampleRate, int Channels)> sound = ProbeSound(
+            psDemuxer!.Tracks.Select(entry =>
+                (entry.Key, entry.Value.Type == Demuxers.TrackType.Audio ? PsCodecId(entry.Value) : null)),
+            () => psDemuxer.ReadNextPacket() is { } packet ? (packet.TrackId, packet.Data) : null,
+            psDemuxer.Reset);
+
+        foreach (var entry in psDemuxer.Tracks)
         {
             var track = entry.Value;
             var info = new DemuxerTrackInfo
@@ -2457,38 +2960,40 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
                     Demuxers.TrackType.Subtitle => DemuxerTrackType.Subtitle,
                     _ => DemuxerTrackType.Unknown,
                 },
-                CodecId = track.Codec switch
-                {
-                    Demuxers.CodecType.Mpeg1Video or Demuxers.CodecType.Mpeg2Video => "mpeg2video",
-                    Demuxers.CodecType.H264 => "h264",
-                    Demuxers.CodecType.Hevc => "hevc",
-                    // Layers I, II and III all arrive labelled this way, and the layer is
-                    // in every frame header, so one decoder takes all three.
-                    Demuxers.CodecType.MpegAudio => "mp2",
-                    Demuxers.CodecType.Ac3 => "ac3",
-                    Demuxers.CodecType.Eac3 => "eac3",
-                    Demuxers.CodecType.Aac => "aac",
-                    Demuxers.CodecType.Dts => "dts",
-                    // mpeg.c names a private_stream_1 LPCM substream AV_CODEC_ID_PCM_DVD.
-                    // "pcm" was not a codec id anywhere - pcm.c declares one codec per
-                    // sample format and the registry is keyed by those - so this named a
-                    // decoder that cannot exist. There is no pcm_dvd decoder here either,
-                    // but the track is now named what it is and skipped, rather than named
-                    // something imaginary and skipped.
-                    Demuxers.CodecType.Lpcm => "pcm_dvd",
-                    // Anything else keeps a name no decoder answers to, so the track is listed
-                    // and skipped rather than silently decoded as something it is not.
-                    _ => track.Codec.ToString().ToLowerInvariant(),
-                },
+                CodecId = PsCodecId(track),
                 Width = track.VideoWidth,
                 Height = track.VideoHeight,
-                SampleRate = track.AudioSampleRate,
-                ChannelCount = track.AudioChannels,
+                SampleRate = sound.GetValueOrDefault(entry.Key).SampleRate,
+                ChannelCount = sound.GetValueOrDefault(entry.Key).Channels,
                 BitsPerSample = track.AudioBitsPerSample,
             };
             trackInfos.Add(info);
         }
     }
+
+    private static string PsCodecId(MpegPsTrack track) => track.Codec switch
+    {
+        Demuxers.CodecType.Mpeg1Video or Demuxers.CodecType.Mpeg2Video => "mpeg2video",
+        Demuxers.CodecType.H264 => "h264",
+        Demuxers.CodecType.Hevc => "hevc",
+        // Layers I, II and III all arrive labelled this way, and the layer is
+        // in every frame header, so one decoder takes all three.
+        Demuxers.CodecType.MpegAudio => "mp2",
+        Demuxers.CodecType.Ac3 => "ac3",
+        Demuxers.CodecType.Eac3 => "eac3",
+        Demuxers.CodecType.Aac => "aac",
+        Demuxers.CodecType.Dts => "dts",
+        // mpeg.c names a private_stream_1 LPCM substream AV_CODEC_ID_PCM_DVD.
+        // "pcm" was not a codec id anywhere - pcm.c declares one codec per
+        // sample format and the registry is keyed by those - so this named a
+        // decoder that cannot exist. There is no pcm_dvd decoder here either,
+        // but the track is now named what it is and skipped, rather than named
+        // something imaginary and skipped.
+        Demuxers.CodecType.Lpcm => "pcm_dvd",
+        // Anything else keeps a name no decoder answers to, so the track is listed
+        // and skipped rather than silently decoded as something it is not.
+        _ => track.Codec.ToString().ToLowerInvariant(),
+    };
 
     /// <summary>
     /// A transport stream names its tracks by PMT stream type. The names the demuxer hands out
@@ -2497,6 +3002,11 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
     /// </summary>
     private void DiscoverTsTracks()
     {
+        Dictionary<int, (int SampleRate, int Channels)> sound = ProbeSound(
+            tsDemuxer!.Tracks.Select((track, i) => (i, track.TrackType == TsTrackType.Audio ? TsCodecId(track) : null)),
+            () => tsDemuxer.ReadNextPacket(out TsPacketInfo packet) ? (packet.TrackIndex, packet.PayloadData) : null,
+            tsDemuxer.Rewind);
+
         foreach (var track in tsDemuxer!.Tracks)
         {
             trackInfos.Add(new DemuxerTrackInfo
@@ -2509,20 +3019,90 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
                     TsTrackType.Subtitle => DemuxerTrackType.Subtitle,
                     _ => DemuxerTrackType.Unknown,
                 },
-                CodecId = track.CodecName switch
-                {
-                    // One decoder reads both, and the sequence header says which.
-                    "mpeg1" or "mpeg2" => "mpeg2video",
-                    // Layers I, II and III all arrive under stream type 3 or 4, and the layer is
-                    // in every frame header, so one decoder takes all three.
-                    "mp3" => "mp2",
-                    // Anything else keeps the demuxer's name. A name no decoder answers to leaves
-                    // the track listed and skipped, rather than decoded as something it is not.
-                    string other => other,
-                },
+                CodecId = TsCodecId(track),
                 Language = track.Language,
+                SampleRate = sound.GetValueOrDefault(trackInfos.Count).SampleRate,
+                ChannelCount = sound.GetValueOrDefault(trackInfos.Count).Channels,
             });
         }
+    }
+
+    private static string TsCodecId(TsTrack track) => track.CodecName switch
+    {
+        // One decoder reads both, and the sequence header says which.
+        "mpeg1" or "mpeg2" => "mpeg2video",
+        // Layers I, II and III all arrive under stream type 3 or 4, and the layer is
+        // in every frame header, so one decoder takes all three.
+        "mp3" => "mp2",
+        // Anything else keeps the demuxer's name. A name no decoder answers to leaves
+        // the track listed and skipped, rather than decoded as something it is not.
+        string other => other,
+    };
+
+    /// <summary>
+    /// The rate and channels of every audio track, from its first frames. The tables of an MPEG
+    /// stream do not have them, and ffmpeg decodes the beginning of each track to find out too.
+    /// </summary>
+    /// <param name="tracks">The id of each track, with the codec of those that hold sound.</param>
+    /// <param name="read">The next packet of any track, or null at the end.</param>
+    /// <param name="rewind">Puts the demuxer back at the beginning.</param>
+    private Dictionary<int, (int SampleRate, int Channels)> ProbeSound(
+        IEnumerable<(int Track, string? CodecId)> tracks, Func<(int Track, byte[] Data)?> read, Action rewind)
+    {
+        var found = new Dictionary<int, (int SampleRate, int Channels)>();
+        if (!fileStream.CanSeek)
+            return found;
+
+        // One decoder for all the tracks of a codec. A disc has seven of them, and a library scan
+        // comes through here for every file.
+        var decoders = new Dictionary<string, IAudioDecoder?>();
+        var unknown = new Dictionary<int, string>();
+        foreach ((int id, string? codec) in tracks)
+        {
+            if (codec is null)
+                continue;
+            if (!decoders.TryGetValue(codec, out IAudioDecoder? made))
+                decoders[codec] = made = CreateAudioDecoder(new DemuxerTrackInfo
+                    { TrackId = id, TrackType = DemuxerTrackType.Audio, CodecId = codec });
+            if (made is not null)
+                unknown[id] = codec;
+        }
+
+        // AVFormatContext.probesize. A track that is silent for that long stays unknown.
+        long end = fileStream.Position + 5_000_000;
+        while (unknown.Count > 0 && fileStream.Position < end && read() is var (track, data))
+        {
+            if (!unknown.TryGetValue(track, out string? codec) || decoders[codec] is not { } decoder)
+                continue;
+
+            try
+            {
+                // Each packet by itself: a frame is nearly always whole in the one it starts in,
+                // and where it is not, the next packet is as good.
+                decoder.Flush();
+                DecodedAudioFrame? frame = decoder.Decode(data, 0);
+                if (frame is null)
+                {
+                    decoder.DrainPendingFrames();
+                    frame = decoder.Decode([], 0);
+                }
+
+                if (frame is null)
+                    continue;
+                found[track] = (frame.SampleRate, frame.Channels);
+            }
+            catch (Exception)
+            {
+                // Damaged sound is for decoding to report. Here it only stays unknown.
+            }
+
+            unknown.Remove(track);
+        }
+
+        foreach (IAudioDecoder? decoder in decoders.Values)
+            decoder?.Dispose();
+        rewind();
+        return found;
     }
 
     /// <summary>
@@ -2564,11 +3144,9 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
     /// first packet.
     /// </summary>
     /// <remarks>
-    /// Only Vorbis and Opus are named here as codecs a decoder answers to. The rest are listed
-    /// under a name nothing matches, so the track is visible and skipped rather than decoded as
-    /// something it is not - Ogg FLAC in particular wraps its STREAMINFO in a mapping header, so
-    /// handing that blob to the FLAC decoder as though it came out of a .flac file would be a
-    /// guess, and there is no sample here to settle it.
+    /// Only Vorbis, Opus and FLAC are named here as codecs a decoder answers to. The rest are
+    /// listed under a name nothing matches, so the track is visible and skipped rather than
+    /// decoded as something it is not.
     /// </remarks>
     private void DiscoverOggTracks()
     {
@@ -2591,6 +3169,7 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
                 {
                     OggCodecType.Vorbis => "vorbis",
                     OggCodecType.Opus => "opus",
+                    OggCodecType.Flac => "flac",
                     OggCodecType other => "ogg-" + other.ToString().ToLowerInvariant(),
                 },
                 CodecPrivateData = OggCodecPrivate(stream),
@@ -2609,12 +3188,25 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
     /// <remarks>
     /// A Vorbis decoder is initialised from the three header packets Xiph-laced together, the
     /// form a Matroska file stores them in and the form the adapter already reads. Opus is
-    /// initialised from its identification header alone.
+    /// initialised from its identification header alone, and FLAC from the start of a FLAC file,
+    /// which its first packet carries behind a nine-byte mapping header.
     /// </remarks>
     private static byte[] OggCodecPrivate(OggStream stream)
     {
         if (stream.CodecType == OggCodecType.Opus)
             return stream.HeaderPackets.Count > 0 ? stream.HeaderPackets[0] : [];
+
+        if (stream.CodecType == OggCodecType.Flac)
+        {
+            const int Mapping = 9, FileStart = 4 + 4 + 34;
+            if (stream.HeaderPackets.Count == 0 || stream.HeaderPackets[0].Length < Mapping + FileStart)
+                return [];
+
+            // Marked as the last block, for the comment that follows it is not in here.
+            byte[] fileStart = stream.HeaderPackets[0].AsSpan(Mapping, FileStart).ToArray();
+            fileStart[4] |= 0x80;
+            return fileStart;
+        }
 
         if (stream.CodecType != OggCodecType.Vorbis || stream.HeaderPackets.Count < 3)
             return [];
@@ -2704,7 +3296,7 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
                     _ => DemuxerTrackType.Unknown,
                 },
                 CodecId = isVideo ? AsfVideoCodecId(track.CodecId)
-                                  : AsfAudioCodecId(track.CodecId, track.BitsPerSample),
+                                  : AsfAudioCodecId(track),
                 Width = track.Width,
                 Height = track.Height,
                 SampleRate = track.SampleRate,
@@ -2726,7 +3318,11 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
                 // clip, and emitted no frames at all.
                 CodecPrivateData = isVideo
                     ? (track.CodecPrivate.IsEmpty ? null : track.CodecPrivate.ToArray())
-                    : (track.TypeSpecificData.IsEmpty ? null : track.TypeSpecificData.ToArray()),
+                    : (track.TypeSpecificData.IsEmpty ? null
+                        // AAC has its own configuration behind the WAVEFORMATEX and needs no more.
+                        : AsfAudioCodecId(track) == "aac" && track.TypeSpecificData.Length >= 18
+                            ? track.TypeSpecificData[18..].ToArray()
+                            : track.TypeSpecificData.ToArray()),
             });
         }
     }
@@ -2743,9 +3339,21 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
     /// guess, which is the same reasoning that deleted the reconstructions in Phase 7. A tag
     /// the table does not have keeps a traceable name and finds no decoder.
     /// </remarks>
-    private static string AsfAudioCodecId(uint waveFormatTag, int bitsPerSample)
-        => Demuxers.RiffTags.WavCodecGetId(waveFormatTag, bitsPerSample)
-           ?? $"asf-audio-{waveFormatTag:x4}";
+    private static string AsfAudioCodecId(AsfStreamInfo track)
+    {
+        uint tag = track.CodecId;
+
+        // WAVEFORMATEXTENSIBLE: the codec is in the subformat GUID. 0xFFFE itself is DFPWM's row.
+        if (tag == 0xFFFE && track.TypeSpecificData.Length >= 40)
+        {
+            ReadOnlySpan<byte> guid = track.TypeSpecificData.Span.Slice(24, 16);
+            if (!Demuxers.RiffTags.IsFormatTagGuid(guid))
+                return Demuxers.RiffTags.CodecGuidGetId(Demuxers.RiffTags.CodecWavGuids, guid) ?? "asf-audio-guid";
+            tag = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(guid);
+        }
+
+        return Demuxers.RiffTags.WavCodecGetId(tag, track.BitsPerSample) ?? $"asf-audio-{tag:x4}";
+    }
 
     /// <summary>The four character code in a stream's BITMAPINFOHEADER.</summary>
     /// <summary>
@@ -2802,6 +3410,13 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
 
     private void SelectTracks()
     {
+        if (options.AudioOnly)
+        {
+            audioTrackIndex = trackInfos.Where(t => t.TrackType == DemuxerTrackType.Audio)
+                .ElementAtOrDefault(options.AudioTrackNumber)?.TrackId ?? -1;
+            return;
+        }
+
         if (options.SelectedTrackIndices != null)
         {
             foreach (int idx in options.SelectedTrackIndices)
@@ -2826,6 +3441,9 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
             }
         }
     }
+
+    /// <summary>FFmpeg's name for a track's format, whatever its container calls it.</summary>
+    internal static string CodecName(DemuxerTrackInfo track) => NormalizeCodecId(track.CodecId);
 
     private DemuxerTrackInfo? FindTrackInfo(int trackIndex)
     {
@@ -2962,6 +3580,11 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
     {
         string codecId = NormalizeCodecId(track.CodecId);
 
+        // An MP4 object type says MPEG audio and not which layer, and the mp2 decoder takes all
+        // three. ffmpeg starts from "mp3" too and lets its parser correct it.
+        if (mp4Demuxer is not null && codecId == "mp3")
+            codecId = "mp2";
+
         // Use the codec registry's built-in lookup
         var decoder = CodecRegistry.CreateDecoder(codecId) as IAudioDecoder;
         if (decoder == null) return null;
@@ -2972,10 +3595,34 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
 
         byte[] codecPrivate = track.CodecPrivateData ?? [];
         if (decoder.Initialize(codecPrivate))
-            return decoder;
+            return PacketsAreNotFrames(codecId, codecPrivate)
+                ? Codecs.Audio.FramingAudioDecoder.Wrap(decoder, codecId)
+                : decoder;
 
         decoder.Dispose();
         return null;
+    }
+
+    /// <summary>
+    /// Whether the container's packets have to be joined and cut to get the codec's frames:
+    /// <c>need_parsing = AVSTREAM_PARSE_FULL</c> in mpegts.c, mpeg.c, asfdec_f.c and the raw
+    /// demuxers, and <c>AVSTREAM_PARSE_TIMESTAMPS</c> in avidec.c.
+    /// </summary>
+    private bool PacketsAreNotFrames(string codecId, byte[] codecPrivate)
+    {
+        if (tsDemuxer is not null || psDemuxer is not null)
+            return true;
+
+        // AAC with its configuration in the header has no ADTS headers to cut at.
+        if (aviDemuxer is not null)
+            return codecId != "aac" || codecPrivate.Length == 0;
+
+        if (asfDemuxer is not null)
+            return codecId != "aac";
+
+        // A raw stream is delivered frame by frame, but a dependent E-AC-3 frame belongs to the
+        // one before it.
+        return elementaryAudio is WavAudioSource || (elementaryAudio is not null && codecId is "ac3" or "eac3");
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────
@@ -3015,6 +3662,7 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
             "mp4a" or "aac" or "a_aac" or "a_aac/mpeg4/lc" or "a_aac/mpeg2/lc" => "aac",
             // MP3
             "mp3" or ".mp3" or "a_mpeg/l3" => "mp3",
+            "mp2" or ".mp2" or "a_mpeg/l2" => "mp2",
             // Opus
             "opus" or "a_opus" => "opus",
             // Vorbis
@@ -3023,6 +3671,8 @@ public sealed class DecodePipeline : IAsyncDisposable, IDisposable
             "flac" or "a_flac" => "flac",
             // AC-3
             "ac3" or "ac-3" or "a_ac3" or "a_ac3/bsid9" or "a_ac3/bsid10" => "ac3",
+            // E-AC-3
+            "eac3" or "e-ac-3" or "ec-3" or "ec3" or "a_eac3" => "eac3",
             // DTS. "dtse" is deliberately absent: an MP4 DTS Express sample entry is LBR with
             // no core substream, so naming it "dts" would claim a decoder that yields silence.
             // "dtsl" and "a_dts/lossless" are DTS-HD Master Audio, which does carry a core and

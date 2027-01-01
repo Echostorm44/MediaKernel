@@ -56,6 +56,41 @@ public static class Mp3HuffmanDecoder
     private static readonly HuffNode[][] HuffTrees = BuildHuffTrees();
 
     /// <summary>
+    /// Where the first <see cref="QuickBits"/> bits lead in each tree. A code that ends within
+    /// them is its length and symbols, <c>length &lt;&lt; 16 | x &lt;&lt; 8 | y</c>. A longer one is the
+    /// complement of the node it has reached, from where the tree is walked.
+    /// </summary>
+    private static readonly int[][] QuickCodes = BuildQuickCodes();
+
+    private const int QuickBits = 9;
+
+    private static int[][] BuildQuickCodes()
+    {
+        var quick = new int[HuffTrees.Length][];
+        for (int t = 0; t < quick.Length; t++)
+        {
+            HuffNode[] tree = HuffTrees[t];
+            quick[t] = new int[1 << QuickBits];
+            for (int bits = 0; bits < quick[t].Length; bits++)
+            {
+                int node = 0, length = 0;
+                while (length < QuickBits && tree[node].SymbolX < 0)
+                {
+                    int next = ((bits >> (QuickBits - 1 - length)) & 1) == 0 ? tree[node].Left : tree[node].Right;
+                    if (next < 0)
+                        throw new InvalidOperationException($"MP3 Huffman table {t} has a hole at {bits:b9}.");
+                    node = next;
+                    length++;
+                }
+                quick[t][bits] = tree[node].SymbolX < 0
+                    ? ~node
+                    : (length << 16) | (tree[node].SymbolX << 8) | (ushort)tree[node].SymbolY;
+            }
+        }
+        return quick;
+    }
+
+    /// <summary>
     /// Decodes spectral data (Huffman-coded frequency coefficients) for a granule.
     /// </summary>
     public static bool DecodeSpectralData(
@@ -192,9 +227,20 @@ public static class Mp3HuffmanDecoder
             return true;
         }
 
-        HuffNode[] tree = HuffTrees[canonIdx];
-        if (!DecodeHuffTree(ref reader, tree, out int x, out int y))
-            return false;
+        int quick = QuickCodes[canonIdx][reader.Peek32() >> (32 - QuickBits)];
+        int x, y;
+        if (quick >= 0)
+        {
+            reader.Skip(quick >> 16);
+            x = (quick >> 8) & 0xFF;
+            y = quick & 0xFF;
+        }
+        else
+        {
+            reader.Skip(QuickBits);
+            if (!DecodeHuffTree(ref reader, HuffTrees[canonIdx], ~quick, out x, out y))
+                return false;
+        }
 
         // Handle linbits extension for max values
         int linbits = TableLinbits[table];
@@ -259,14 +305,14 @@ public static class Mp3HuffmanDecoder
     }
 
     /// <summary>
-    /// Decodes a symbol by walking a binary Huffman trie bit-by-bit.
+    /// Decodes a symbol by walking a binary Huffman trie bit-by-bit from a node of it.
     /// </summary>
     private static bool DecodeHuffTree(
         ref Mp3BitReader reader,
         HuffNode[] tree,
+        int node,
         out int x, out int y)
     {
-        int node = 0; // root
         while (tree[node].SymbolX < 0) // while internal node
         {
             int bit = reader.ReadBits(1);

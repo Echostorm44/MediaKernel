@@ -3144,27 +3144,44 @@ internal sealed class DcaCore
     /// </remarks>
     private int SetChannelLayout(int chMask) => SetChannelLayoutInto(chRemap, chMask);
 
+    /// <summary><c>dca2wav_wide</c> for the two wide layouts, <c>dca2wav_norm</c> for the rest.</summary>
+    private static ReadOnlySpan<byte> SpeakerToWav(int chMask) =>
+        chMask is DcaSpeakerLayout.Layout7Point0Wide or DcaSpeakerLayout.Layout7Point1Wide
+            ?
+            [
+                 2,  0, 1, 4,  5,  3,  8,  4,  5,  9, 10, 6, 7, 12,
+                13, 14, 3, 9, 10, 11, 12, 14, 16, 15, 17, 8, 4,  5,
+            ]
+            :
+            [
+                 2,  0, 1, 9, 10,  3,  8,  4,  5,  9, 10, 6, 7, 12,
+                13, 14, 3, 6,  7, 11, 12, 14, 16, 15, 17, 8, 4,  5,
+            ];
+
+    /// <summary>
+    /// The WAVEFORMATEXTENSIBLE bits of the speakers a channel map names, the
+    /// <c>wav_mask</c> of <c>ff_dca_set_channel_layout</c>.
+    /// </summary>
+    public static ulong WavMask(ReadOnlySpan<int> chRemap)
+    {
+        int speakers = 0;
+        foreach (int speaker in chRemap)
+            speakers |= 1 << speaker;
+
+        ReadOnlySpan<byte> dca2wav = SpeakerToWav(speakers);
+        ulong mask = 0;
+        foreach (int speaker in chRemap)
+            mask |= 1UL << dca2wav[speaker];
+
+        return mask;
+    }
+
     /// <summary>
     /// <c>ff_dca_set_channel_layout</c> writing into a caller's map, so XLL can share it.
     /// </summary>
     public static int SetChannelLayoutInto(int[] chRemap, int chMask)
     {
-        ReadOnlySpan<byte> dca2wavNorm =
-        [
-             2,  0, 1, 9, 10,  3,  8,  4,  5,  9, 10, 6, 7, 12,
-            13, 14, 3, 6,  7, 11, 12, 14, 16, 15, 17, 8, 4,  5,
-        ];
-        ReadOnlySpan<byte> dca2wavWide =
-        [
-             2,  0, 1, 4,  5,  3,  8,  4,  5,  9, 10, 6, 7, 12,
-            13, 14, 3, 9, 10, 11, 12, 14, 16, 15, 17, 8, 4,  5,
-        ];
-
-        ReadOnlySpan<byte> dca2wav =
-            chMask == DcaSpeakerLayout.Layout7Point0Wide
-            || chMask == DcaSpeakerLayout.Layout7Point1Wide
-                ? dca2wavWide
-                : dca2wavNorm;
+        ReadOnlySpan<byte> dca2wav = SpeakerToWav(chMask);
 
         int wavMask = 0;
         Span<int> wavMap = stackalloc int[18];

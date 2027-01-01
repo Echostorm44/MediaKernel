@@ -338,6 +338,12 @@ public sealed class AsfDemuxer : IDisposable
     private AsfFileInfo? fileInfo;
     private long dataOffset;
     private long dataSize;
+
+    /// <summary>Whether the header marks the file as a broadcast, whose sizes mean nothing.</summary>
+    public bool IsBroadcast { get; private set; }
+
+    /// <summary>Where the data packets begin and end, in bytes.</summary>
+    public (long Start, long End) PacketRegion => (dataOffset, dataOffset + dataSize - 50);
     private long currentPacket;
     private int packetSize;
     private bool disposed;
@@ -487,7 +493,7 @@ public sealed class AsfDemuxer : IDisposable
                 playDuration, dataPacketCount, maxPacketSize, prerollMs),
             SendDuration = sendDuration,
             PrerollMilliseconds = prerollMs,
-            IsBroadcast = isBroadcast,
+            IsBroadcast = IsBroadcast = isBroadcast,
             IsSeekable = isSeekable,
             MinPacketSize = minPacketSize,
             MaxPacketSize = maxPacketSize,

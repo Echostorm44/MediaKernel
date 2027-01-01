@@ -138,6 +138,41 @@ public sealed class MpegAudioDemuxer : IDisposable
     private XingHeader? _xingHeader;
     private long _dataStartPosition;
     private byte[] _readBuffer = new byte[4096];
+
+    // The clock behind _currentPts: samples since _clockBaseTicks, at _clockRate. Zero rate means
+    // the next frame starts it.
+    private long _clockBaseTicks;
+    private long _clockSamples;
+    private int _clockRate;
+
+    /// <summary>The header of the last frame handed out, which the next one is held against.</summary>
+    private Mp3FrameHeader _currentHeader;
+
+    /// <summary>
+    /// Bytes read from the stream and not yet consumed. Only a resynchronisation ever fills it.
+    /// </summary>
+    /// <remarks>
+    /// Resynchronising means reading ahead to see whether a candidate leads anywhere, and the
+    /// bytes past the frame it finds have to go somewhere. They used to be given back by moving
+    /// the stream's position, which a radio stream cannot do - so on a live source every
+    /// resynchronisation threw away whatever it had read past the frame it found.
+    /// </remarks>
+    private byte[] _ahead = [];
+    private int _aheadPos;
+    private int _aheadEnd;
+
+    /// <summary>
+    /// Times the stream lost its place and found it again, which is what damage looks like here.
+    /// </summary>
+    /// <remarks>
+    /// Public so that a gate can assert the recovery ran, and so that a caller who cares can say
+    /// a file is damaged: the recovery is otherwise invisible, and a repair nobody can see is
+    /// worse than the fault.
+    /// </remarks>
+    public int ResyncCount { get; private set; }
+
+    /// <summary>Bytes passed over while resynchronising.</summary>
+    public long SkippedBytes { get; private set; }
     private bool _disposed;
     
     /// <summary>MPEG version of the stream.</summary>
@@ -205,6 +240,43 @@ public sealed class MpegAudioDemuxer : IDisposable
 
     /// <summary>Duration of the stream.</summary>
     public TimeSpan Duration { get; private set; }
+
+    /// <summary>
+    /// Whether <see cref="Duration"/> was estimated rather than counted.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// TRUE FOR ONE FILE SHAPE ONLY: an MP3 with no Xing and no VBRI header whose bitrate actually
+    /// varies, large enough that counting its frames would mean reading the whole file. Everything
+    /// else is exact and free - a Xing header states the frame count, and a constant-bitrate file
+    /// is answered by arithmetic on its first frame, which for that shape is not an approximation.
+    /// </para>
+    /// <para>
+    /// IT IS NOT A CONFIDENCE FLAG, it is a request to ask again later. The estimate is sampled
+    /// from windows across the file and has a measured worst case of a few percent, which is fine
+    /// for a catalogue row and not fine for a seek bar; anything that reads every sample anyway
+    /// gets the exact length from <c>DecodeProgress.AudioSamplesDecoded</c> and should replace the
+    /// estimate with it.
+    /// </para>
+    /// <para>
+    /// Set <see cref="CountFramesWhenUndeclared"/> to get the exact answer up front instead, at
+    /// the cost of reading the file.
+    /// </para>
+    /// </remarks>
+    public bool DurationIsEstimated { get; private set; }
+
+    /// <summary>
+    /// Count every frame for a file that declares no duration, rather than estimating.
+    /// </summary>
+    /// <remarks>
+    /// False by default, which is a change: this demuxer used to always count. Measured over the
+    /// first 200 files of the user's music library, 16 of them - 8% - had no declared duration and
+    /// read 9.8 to 14.9 MB each at 38 to 56 ms, against 114 KB and 0.3 ms for a file that declares
+    /// its length. A scan is the caller that cannot pay that and does not need to; a transcode or
+    /// a loudness pass reads the file regardless and can set this, though it gets the exact count
+    /// out of the decode for nothing anyway.
+    /// </remarks>
+    public bool CountFramesWhenUndeclared { get; set; }
     
     /// <summary>Codec identifier (mp1, mp2, mp3).</summary>
     public string Codec => GetCodecId(_firstFrameHeader);
@@ -314,6 +386,13 @@ public sealed class MpegAudioDemuxer : IDisposable
             // art alone is often hundreds of kilobytes - so re-read from just beyond it instead of
             // indexing into a span that ends long before the audio starts.
             int tagSize = SkipId3v2Tag(data);
+
+            // Nothing a tag says of itself makes it longer than the file. What follows is looked
+            // through for frames instead, and only a run of them will do.
+            bool notATag = _streamLength > 0 && tagSize >= _streamLength;
+            if (notATag)
+                tagSize = 0;
+
             long bufferBase = 0;
             if (tagSize > 0)
             {
@@ -335,12 +414,43 @@ public sealed class MpegAudioDemuxer : IDisposable
 
             int offset = 0;
             _streamOffset = tagSize;
-            
-            // Find first sync word
-            int syncOffset = Mp3FrameParser.FindSyncWord(data);
+
+            // THE FIRST FRAME IS FOUND BY CHAINING, NOT BY A SYNC WORD, AND THE DIFFERENCE WAS
+            // WORTH 18x ON REAL FILES.
+            //
+            // Eleven set bits occur constantly inside compressed audio and inside the tail of an
+            // ID3v2 tag, so the first sync word after the tag is frequently not a frame. This used
+            // to take it anyway, and every figure derived from the first frame header - sample
+            // rate, samples per frame, bitrate, and therefore the DURATION - came from a misparse.
+            //
+            // Measured against ffprobe on the user's own music library, where 15 of the first 200
+            // files were affected:
+            //
+            //     Steve Winwood - Roll With It.mp3        23.0s reported, 318.0s real  (13.8x)
+            //     The Police - Wrapped Around Your Fin..  23.0s reported, 311.2s real  (13.5x)
+            //     Starship - Sara.mp3                     15.8s reported, 289.6s real  (18.3x)
+            //     Pat Benatar - Love Is A Battlefield     75.1s reported, 248.4s real   (3.3x)
+            //
+            // All four are ordinary 44.1 kHz MP3s; the false header claimed 16000, 32000 and
+            // 48000 Hz, and in one case a samples-per-frame of 1152 at 16 kHz, which no MPEG audio
+            // layer has. An impossible pair like that is the signature.
+            //
+            // It hid because TestMedia contains no file of this shape - a large ID3v2 tag whose
+            // tail happens to produce a false sync - so the duration comparison against ffprobe
+            // passed on 354 files while 7.5% of the real library was wrong. A corpus proves
+            // existence and never limits.
+            //
+            // THE FALLBACK IS DELIBERATE. A file with only one or two frames cannot chain, and
+            // refusing it would turn a wrong duration into no playback at all, so an unvalidated
+            // sync word is still accepted when nothing better exists.
+            int syncOffset = FindChainedStart(data, expectedSampleRate: 0, framesToChain: 3);
+
+            if (syncOffset < 0 && !notATag)
+                syncOffset = Mp3FrameParser.FindSyncWord(data);
+
             if (syncOffset < 0)
                 return false;
-            
+
             offset += syncOffset;
             _dataStartPosition = bufferBase + offset;
             
@@ -375,7 +485,10 @@ public sealed class MpegAudioDemuxer : IDisposable
             _currentPts = 0;
             _frameCount = 0;
             _emittedSamples = 0;
-            
+            _clockRate = 0;
+            _currentHeader = _firstFrameHeader;
+            _aheadPos = _aheadEnd = 0;
+
             return true;
         }
         finally
@@ -392,122 +505,79 @@ public sealed class MpegAudioDemuxer : IDisposable
     {
         // ReadAtLeast, not Read: a socket returns short reads at any point, and treating one
         // as end of stream truncated a live stream at the first metadata boundary.
-        // Read frame header
-        int bytesRead = _stream.ReadAtLeast(_readBuffer.AsSpan(0, 4), 4, throwOnEndOfStream: false);
-        if (bytesRead < 4)
+        if (ReadFully(_readBuffer.AsSpan(0, 4)) < 4)
             return null;
-        
-        // Find sync if needed
-        int syncOffset = 0;
-        int bufferedBeyondHeader = 0; // Extra bytes in buffer past the 4-byte header
-        
-        while (!IsSyncWord(_readBuffer.AsSpan(syncOffset, 2)))
+
+        // A HEADER THAT DOES NOT PARSE IS DAMAGE, NOT THE END OF THE FILE. This returned null for
+        // one, and a null here is end of stream: "The Plaza Of Execution" in the real library has
+        // 834 stray bytes at 1:53 and stopped there, 1:53 into an 8:28 track, with nothing
+        // reported. ffmpeg plays all of it.
+        //
+        // Nor is a header that parses always a header. One that disagrees with the stream about
+        // version, layer or sample rate - the C's SAME_HEADER_MASK - is either a false sync or
+        // a genuine change of format in a concatenated file, and the chain test tells them apart.
+        if (!Mp3FrameParser.TryParseHeader(_readBuffer.AsSpan(0, 4), out var header)
+            || header.FrameSize <= 4
+            || !SameStream(header, _currentHeader))
         {
-            // Try to resync
-            syncOffset = Mp3FrameParser.FindSyncWord(_readBuffer.AsSpan(syncOffset, bytesRead - syncOffset));
-            if (syncOffset < 0)
-            {
-                // Try reading more data
-                bytesRead = _stream.ReadAtLeast(_readBuffer, _readBuffer.Length, throwOnEndOfStream: false);
-                if (bytesRead < 4)
-                    return null;
-                syncOffset = 0;
-            }
+            if (!Resynchronise(out header))
+                return null;
         }
-        
-        // Ensure we have 4 bytes starting at sync
-        if (syncOffset > 0)
-        {
-            // Move data from sync position to start of buffer
-            int available = bytesRead - syncOffset;
-            if (available > 0 && available <= bytesRead)
-                Array.Copy(_readBuffer, syncOffset, _readBuffer, 0, available);
-            else
-                available = 0;
-            // Read remaining bytes to fill 4-byte header
-            int needed = 4 - available;
-            if (needed > 0)
-            {
-                int remaining = _stream.ReadAtLeast(_readBuffer.AsSpan(available, needed), needed, throwOnEndOfStream: false);
-                if (remaining < needed)
-                    return null;
-                bufferedBeyondHeader = 0;
-            }
-            else
-            {
-                // We already have more bytes than just the header
-                bufferedBeyondHeader = available - 4;
-            }
-        }
-        
-        // Parse header
-        if (!Mp3FrameParser.TryParseHeader(_readBuffer.AsSpan(0, 4), out var header))
-            return null;
-        
-        // Read rest of frame
-        int frameDataSize = header.FrameSize - 4;
-        if (frameDataSize <= 0)
-            return null;
-        
-        // Ensure buffer is large enough
+
+        _currentHeader = header;
+
         if (_readBuffer.Length < header.FrameSize)
-        {
             Array.Resize(ref _readBuffer, header.FrameSize);
-        }
-        
-        // Only read bytes we don't already have in the buffer
-        int toRead = frameDataSize - bufferedBeyondHeader;
+
         int frameSize = header.FrameSize;
-        if (toRead > 0)
+        int body = ReadFully(_readBuffer.AsSpan(4, frameSize - 4));
+        if (body < frameSize - 4)
         {
-            bytesRead = _stream.ReadAtLeast(_readBuffer.AsSpan(4 + bufferedBeyondHeader, toRead), toRead, throwOnEndOfStream: false);
-            if (bytesRead < toRead)
-            {
-                // END OF STREAM INSIDE THE LAST FRAME, and the frame still goes out. FFmpeg
-                // reaches the same place by a different route: mp3_read_packet does not parse
-                // frames at all, it hands fixed-size chunks to ff_mpegaudio_parse, and at the
-                // flush call (buf_size == 0) ff_combine_frame turns END_NOT_FOUND into
-                // "ends here" and emits whatever it has accumulated. So a truncated final
-                // frame is decoded, not dropped.
-                //
-                // This returned null, which cost the last frame of every MP3 whose final frame
-                // is short - and that is most of them, since an encoder stops where the audio
-                // does. Audio-MP3-reservoir.mp3 is 53 bytes short of its 60th frame: ffmpeg
-                // decodes 60 frames of it and this demuxer produced 59. Nothing noticed,
-                // because fate-mp3 compares what both decoders produce for the frames they
-                // agree exist. It matters for the radio recorder, where every track's last
-                // frame is this case.
-                if (bytesRead <= 0)
-                    return null;
+            // END OF STREAM INSIDE THE LAST FRAME, and the frame still goes out. FFmpeg
+            // reaches the same place by a different route: mp3_read_packet does not parse
+            // frames at all, it hands fixed-size chunks to ff_mpegaudio_parse, and at the
+            // flush call (buf_size == 0) ff_combine_frame turns END_NOT_FOUND into
+            // "ends here" and emits whatever it has accumulated. So a truncated final
+            // frame is decoded, not dropped.
+            //
+            // This returned null, which cost the last frame of every MP3 whose final frame
+            // is short - and that is most of them, since an encoder stops where the audio
+            // does. Audio-MP3-reservoir.mp3 is 53 bytes short of its 60th frame: ffmpeg
+            // decodes 60 frames of it and this demuxer produced 59. Nothing noticed,
+            // because fate-mp3 compares what both decoders produce for the frames they
+            // agree exist. It matters for the radio recorder, where every track's last
+            // frame is this case.
+            if (body <= 0)
+                return null;
 
-                frameSize = 4 + bufferedBeyondHeader + bytesRead;
+            // The rest of the frame is absent, not zero. Clearing it keeps the decoder
+            // reading a defined value rather than the previous frame's bytes, which is
+            // what AV_INPUT_BUFFER_PADDING_SIZE does for the C.
+            _readBuffer.AsSpan(4 + body, frameSize - 4 - body).Clear();
+            frameSize = 4 + body;
+        }
 
-                // The rest of the frame is absent, not zero. Clearing it keeps the decoder
-                // reading a defined value rather than the previous frame's bytes, which is
-                // what AV_INPUT_BUFFER_PADDING_SIZE does for the C.
-                _readBuffer.AsSpan(frameSize, header.FrameSize - frameSize).Clear();
-            }
-        }
-        
-        // If we buffered data BEYOND this frame (from the sync search read-ahead),
-        // seek the stream back so the next ReadFrame() picks up at the right position.
-        int totalBuffered = 4 + bufferedBeyondHeader;
-        int excessBytes = totalBuffered - frameSize;
-        if (excessBytes > 0 && _stream.CanSeek)
-        {
-            _stream.Position -= excessBytes;
-        }
-        
         // The frame goes out as a window onto the read buffer rather than a copy: see the
         // lifetime note on DemuxerPacket.Data. The copy cost about a kilobyte of garbage per
         // packet, which over an hour of playback is a great deal of collector work for a
         // buffer nothing holds past the next read.
         var frameData = _readBuffer.AsMemory(0, frameSize);
         
-        long pts = _currentPts;
-        long duration = TimeSpan.TicksPerSecond * header.SamplesPerFrame / header.SampleRate;
+        // FROM THE SAMPLE COUNT, NOT BY ADDING UP TICKS. One 44.1 kHz frame is 261,224.49 ticks,
+        // so accumulating the truncated figure loses half a tick a frame - nothing at all until
+        // the file is long, and 4.9 ms, 216 samples, by 43 minutes in. The pipeline's audio clock
+        // follows these, so every seek deep into a long file landed that far out.
+        if (header.SampleRate != _clockRate)
+        {
+            _clockBaseTicks = _currentPts;
+            _clockSamples = 0;
+            _clockRate = header.SampleRate;
+        }
 
-        _currentPts += duration;
+        long pts = _currentPts;
+        _clockSamples += header.SamplesPerFrame;
+        _currentPts = _clockBaseTicks + _clockSamples * TimeSpan.TicksPerSecond / _clockRate;
+        long duration = _currentPts - pts;
         _frameCount++;
 
         // The end of the audio, when the LAME tag states it. A frame decodes whole, so the last
@@ -518,7 +588,12 @@ public sealed class MpegAudioDemuxer : IDisposable
         long frameEndSample = _emittedSamples + header.SamplesPerFrame;
         int endTrim = 0;
         long lastSample = LastDiscardSample;
-        if (lastSample > 0 && frameEndSample > FirstDiscardSample)
+
+        // BOTH ENDS OF THE RANGE, as demux.c tests them: `end_sample >= first_discard_sample &&
+        // sample < last_discard_sample`. Without the second half, a file holding more frames than
+        // its tag counted - which a file with damage spliced into it does - had every frame past
+        // the count thrown away as padding, when it is audio.
+        if (lastSample > 0 && frameEndSample > FirstDiscardSample && _emittedSamples < lastSample)
         {
             // Samples of this frame at or past the discard point. Clamped to the frame, because
             // a file whose tag disagrees with its frame count must not ask for a negative trim
@@ -555,8 +630,14 @@ public sealed class MpegAudioDemuxer : IDisposable
         
         if (_xingHeader?.TocData != null && Duration > TimeSpan.Zero)
         {
-            // Use Xing TOC
-            double percent = timestamp.TotalSeconds / Duration.TotalSeconds * 100;
+            // Use Xing TOC. Its hundred entries divide the WHOLE coded stream, priming and
+            // padding included, so the percentage is of that length and not of Duration, which
+            // leaves both out.
+            double codedSeconds = _xingHeader.Value.TotalFrames > 0
+                ? (double)_xingHeader.Value.TotalFrames * _firstFrameHeader.SamplesPerFrame
+                    / _firstFrameHeader.SampleRate
+                : Duration.TotalSeconds;
+            double percent = timestamp.TotalSeconds / codedSeconds * 100;
             int tocIndex = Math.Clamp((int)percent, 0, 99);
             
             long audioDataSize = _streamLength - _dataStartPosition;
@@ -574,6 +655,7 @@ public sealed class MpegAudioDemuxer : IDisposable
         }
         
         // Seek to position
+        _aheadPos = _aheadEnd = 0;
         _stream.Position = Math.Max(_dataStartPosition, Math.Min(targetPosition, _streamLength));
         
         // Find next sync word
@@ -601,6 +683,7 @@ public sealed class MpegAudioDemuxer : IDisposable
         }
         
         _currentPts = timestamp.Ticks;
+        _clockRate = 0;
 
         // The emitted-sample count has to follow the seek, or the end trim misfires silently:
         // left at its old value it either never reaches FirstDiscardSample and the padding plays,
@@ -640,6 +723,171 @@ public sealed class MpegAudioDemuxer : IDisposable
         }
     }
     
+    /// <summary>Where in the stream the next byte to be looked at is, whatever was read ahead.</summary>
+    internal long Position => _stream.Position - (_aheadEnd - _aheadPos);
+
+    /// <summary>Fills <paramref name="destination"/> from what was read ahead, then the stream.</summary>
+    /// <returns>Bytes delivered; fewer than asked for only at the end of the stream.</returns>
+    private int ReadFully(Span<byte> destination)
+    {
+        int taken = Math.Min(destination.Length, _aheadEnd - _aheadPos);
+        if (taken > 0)
+        {
+            _ahead.AsSpan(_aheadPos, taken).CopyTo(destination);
+            _aheadPos += taken;
+        }
+
+        if (taken == destination.Length)
+            return taken;
+
+        return taken + _stream.ReadAtLeast(destination[taken..], destination.Length - taken,
+                                           throwOnEndOfStream: false);
+    }
+
+    /// <summary>
+    /// Whether two headers could be from one stream: <c>SAME_HEADER_MASK</c>, which is version,
+    /// layer and sample rate. Bitrate and channel mode change from frame to frame legitimately.
+    /// </summary>
+    private static bool SameStream(in Mp3FrameHeader a, in Mp3FrameHeader b)
+        => a.Version == b.Version && a.Layer == b.Layer && a.SampleRate == b.SampleRate;
+
+    /// <summary>How much is read ahead before a candidate that leads nowhere is given up on.</summary>
+    private const int ResyncBufferBytes = 16384;
+
+    /// <summary>
+    /// Finds the next real frame after the four bytes in the read buffer turned out not to be one,
+    /// leaving its header in the read buffer and what follows it ready to be read.
+    /// </summary>
+    /// <returns>False when the stream ends first.</returns>
+    /// <remarks>
+    /// <para>
+    /// A DELIBERATE DIVERGENCE FROM <c>ff_mpegaudio_parse</c>, which takes the first four bytes
+    /// that <c>ff_mpa_decode_header</c> accepts. Damage is mostly compressed audio, where such
+    /// bytes turn up every few hundred, so ffmpeg hands its decoder a run of false frames, logs
+    /// "Header missing" for them and carries on. A chain of three finds the real frame without
+    /// the false ones, which is the test <see cref="FindChainedStart"/> already makes for the
+    /// first frame of a file.
+    /// </para>
+    /// <para>
+    /// THE END OF THE STREAM COUNTS AS A LINK, because the last two frames of a file have nothing
+    /// after them to chain to. Only for a candidate from the same stream as the frames before the
+    /// damage, though: a lone match on any format at all would find one in the trailing tags.
+    /// </para>
+    /// </remarks>
+    private bool Resynchronise(out Mp3FrameHeader header)
+    {
+        ResyncCount++;
+
+        // The four bytes already read go back on the front: the real frame may start inside them.
+        PushBack(_readBuffer.AsSpan(0, 4));
+
+        int at = _aheadPos;
+        bool ended = false;
+
+        while (true)
+        {
+            if (_aheadEnd - at < 4)
+            {
+                if (ended)
+                    break;
+                ReadMore(ref at, ref ended);
+                continue;
+            }
+
+            var candidate = _ahead.AsSpan(at, _aheadEnd - at);
+
+            if (!Mp3FrameParser.TryParseHeader(candidate, out header) || header.FrameSize <= 4)
+            {
+                at++;
+                continue;
+            }
+
+            int chained = 0;
+            int next = 0;
+            bool ranOut = false;
+
+            while (chained < 3)
+            {
+                if (next + 4 > candidate.Length)
+                {
+                    ranOut = true;
+                    break;
+                }
+
+                if (!Mp3FrameParser.TryParseHeader(candidate[next..], out var link)
+                    || link.FrameSize <= 4 || !SameStream(link, header))
+                    break;
+
+                next += link.FrameSize;
+                chained++;
+            }
+
+            if (ranOut && !ended && candidate.Length < ResyncBufferBytes)
+            {
+                // Not enough read to say. Keep the candidate and look again with more.
+                ReadMore(ref at, ref ended);
+                continue;
+            }
+
+            // A full chain may reach past what has been read, where there is no tag to look for.
+            bool lastFrames = chained is > 0 and < 3 && SameStream(header, _currentHeader)
+                              && (ranOut || StartsWithTrailingTag(candidate[next..]));
+
+            if (chained >= 3 || lastFrames)
+            {
+                SkippedBytes += at - _aheadPos;
+                _ahead.AsSpan(at, 4).CopyTo(_readBuffer);
+                _aheadPos = at + 4;
+                return true;
+            }
+
+            at++;
+        }
+
+        SkippedBytes += _aheadEnd - _aheadPos;
+        _aheadPos = _aheadEnd = 0;
+        header = default;
+        return false;
+    }
+
+    /// <summary>Puts bytes back in front of everything not yet consumed.</summary>
+    private void PushBack(ReadOnlySpan<byte> bytes)
+    {
+        int held = _aheadEnd - _aheadPos;
+        if (_ahead.Length < ResyncBufferBytes)
+            Array.Resize(ref _ahead, ResyncBufferBytes);
+
+        _ahead.AsSpan(_aheadPos, held).CopyTo(_ahead.AsSpan(bytes.Length));
+        bytes.CopyTo(_ahead);
+        _aheadPos = 0;
+        _aheadEnd = bytes.Length + held;
+    }
+
+    /// <summary>
+    /// Reads more of the stream behind what is held, dropping everything before
+    /// <paramref name="at"/> to make room. Takes whatever the source has to give rather than
+    /// filling the buffer, so a live stream is not held up waiting for a second of audio.
+    /// </summary>
+    private void ReadMore(ref int at, ref bool ended)
+    {
+        SkippedBytes += at - _aheadPos;
+        int held = _aheadEnd - at;
+        _ahead.AsSpan(at, held).CopyTo(_ahead);
+        _aheadPos = at = 0;
+        _aheadEnd = held;
+
+        int read = _stream.Read(_ahead, _aheadEnd, Math.Min(4096, _ahead.Length - _aheadEnd));
+        if (read <= 0)
+            ended = true;
+        else
+            _aheadEnd += read;
+    }
+
+    /// <summary>Whether these bytes open one of the tags that follow the audio.</summary>
+    private static bool StartsWithTrailingTag(ReadOnlySpan<byte> bytes)
+        => bytes.StartsWith("TAG"u8) || bytes.StartsWith("APETAGEX"u8)
+        || bytes.StartsWith("LYRICSBEGIN"u8) || bytes.StartsWith("ID3"u8);
+
     /// <summary>
     /// Discards <paramref name="count"/> bytes from a stream that cannot seek, which is the normal
     /// case for a network stream. Returns false if the stream ends first.
@@ -693,20 +941,117 @@ public sealed class MpegAudioDemuxer : IDisposable
         return data.Length >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0;
     }
     
+    /// <summary>
+    /// Bits a second over the whole stream, given where the tags behind it begin.
+    /// </summary>
+    /// <remarks>
+    /// Every frame's bytes over every frame's length, the encoder's priming and padding included
+    /// on both sides, so a 128 kbps file says 128 and not a little more. A file that had to be
+    /// counted says what its frames hold, and not the holes between them.
+    /// </remarks>
+    public double AverageBitRate(long audioEnd)
+    {
+        if (_firstFrameHeader.SampleRate <= 0)
+            return 0;
+
+        double seconds = Duration.TotalSeconds;
+        long bytes = _countedBytes > 0 ? _countedBytes : audioEnd - _dataStartPosition;
+
+        if (_xingHeader is { TotalFrames: > 0 } xing)
+        {
+            seconds = (double)xing.TotalFrames * _firstFrameHeader.SamplesPerFrame
+                      / _firstFrameHeader.SampleRate;
+
+            // The frame that carries the header is in its byte count and not in its frame count.
+            if (xing.TotalBytes > 0)
+                bytes = xing.TotalBytes - _firstFrameHeader.FrameSize;
+        }
+
+        return seconds > 0 && bytes > 0 ? bytes * 8.0 / seconds : 0;
+    }
+
+    /// <summary>
+    /// Whether the file holds over a second less audio than its Xing or VBRI header declares.
+    /// </summary>
+    /// <param name="audioEnd">Where the tags behind the audio begin.</param>
+    /// <remarks>
+    /// THE HEADER ONLY RAISES THE QUESTION. Some encoders count the tag in front of the audio in
+    /// the size, and with a cover in it that is seconds that were never there. So a file whose
+    /// header asks for more than it holds has its frames counted, and the count decides. Of 5,697
+    /// library files with a header one needed it, so a scan does not pay for it. A header that
+    /// states no size is always counted, because nothing else about it can be checked, except in a
+    /// constant bitrate, where the frames give the size.
+    /// </remarks>
+    public bool IsCutShort(long audioEnd)
+    {
+        if (_xingHeader is not { } xing || _firstFrameHeader is not { SampleRate: > 0, FrameSize: > 0 }
+            || !_stream.CanSeek)
+            return false;
+
+        double framesPerSecond = _firstFrameHeader.SampleRate / (double)_firstFrameHeader.SamplesPerFrame;
+        long held = audioEnd - _dataStartPosition;
+        long declared = xing.TotalBytes > 0 ? xing.TotalBytes - _firstFrameHeader.FrameSize
+                      : xing.IsCbrInfoTag ? (long)xing.TotalFrames * _firstFrameHeader.FrameSize
+                      : 0;
+
+        if (xing.TotalFrames == 0)
+        {
+            // No frame count to compare with, so the size has to do, less a tag it may include.
+            double second = _firstFrameHeader.BitRate * 1000.0 / 8;
+            return declared - held - _streamOffset > second;
+        }
+
+        if (declared > 0 && declared - held <= declared / (xing.TotalFrames / framesPerSecond))
+            return false;
+
+        return xing.TotalFrames - CountFrames(held) > framesPerSecond;
+    }
+
+    /// <summary>Whether a Xing or VBRI header states how many frames the file holds.</summary>
+    public bool HasLengthHeader => _xingHeader is { TotalFrames: > 0 };
+
+    private long _countedBytes;
+
+    /// <summary>Where the first frame of music begins, past the one that holds a Xing header.</summary>
+    public long FirstAudioFrame => _dataStartPosition;
+
     private void EstimateDuration()
     {
         if (_streamLength <= 0 || _firstFrameHeader.SampleRate <= 0)
             return;
         
-        long audioDataSize = _streamLength - _dataStartPosition;
-        
         if (_xingHeader.HasValue && _xingHeader.Value.TotalFrames > 0)
         {
             // VBR with Xing: use frame count
-            double samplesTotal = (double)_xingHeader.Value.TotalFrames * _firstFrameHeader.SamplesPerFrame;
-            Duration = TimeSpan.FromSeconds(samplesTotal / _firstFrameHeader.SampleRate);
+            long samplesTotal = (long)_xingHeader.Value.TotalFrames * _firstFrameHeader.SamplesPerFrame;
+
+            // LESS THE PRIMING AND THE PADDING, because neither is played. Counting them made
+            // every LAME file 50 to 100 ms longer than it is - 65 ms on 1,152 + 1,105 samples -
+            // which is a progress bar that never reaches its end, on most of the library. ffprobe
+            // subtracts both.
+            if (HasGaplessInfo)
+            {
+                samplesTotal = Math.Max(
+                    0, Math.Min(samplesTotal, FirstDiscardSample) - StartSkipSamples);
+            }
+
+            Duration = TimeSpan.FromSeconds((double)samplesTotal / _firstFrameHeader.SampleRate);
+            return;
         }
-        else if (_firstFrameHeader.BitRate > 0)
+
+        // UP TO THE TRAILING TAGS, NOT TO THE END OF THE FILE. Everything below divides a byte
+        // count by a frame size, and an APE tag is bytes that are not frames: 9 KB of one on a
+        // 128 kbps file is half a second that is not there. Located once, here, only for a file
+        // that has to be measured this way.
+        long position = _stream.Position;
+        long audioEnd = Metadata.TrailingTags.Locate(_stream).AudioEnd;
+        long audioDataSize = audioEnd - _dataStartPosition;
+        _stream.Position = position;
+
+        if (audioDataSize <= 0)
+            return;
+
+        if (_firstFrameHeader.BitRate > 0)
         {
             // NO Xing or VBRI header, so the frame count is not stated anywhere and the length can
             // only be estimated. THE FIRST FRAME'S BITRATE IS THE WORST POSSIBLE SAMPLE TO USE,
@@ -728,38 +1073,373 @@ public sealed class MpegAudioDemuxer : IDisposable
             // place by a different route: its estimate uses the bitrate its probe window measured
             // over many frames, not the first frame's, which is why ffprobe reports 18.54s for the
             // gate's VBR fixture where this reported 4.01s.
-            // THREE CASES, AND ONLY ONE OF THEM COSTS ANYTHING - which is what makes being exact
-            // affordable. Measured over 400 no-tag MP3s from the library: 387 are constant
-            // bitrate, where the first frame's figure is already exact, and 12 are variable. So
-            // the expensive path is needed by about 3% of files, and paying a sequential pass over
-            // those is a trade a scanner can make.
-            long exactFrames = CountFramesIfVariable(audioDataSize);
+            // FOUR CASES, AND THE FIRST QUESTION IS WHETHER THE BITRATE VARIES AT ALL.
+            //
+            // Asking that first is what keeps the estimated flag meaning something. Measured over
+            // 400 no-tag MP3s of the library, 387 are CONSTANT bitrate - and for those the
+            // arithmetic in the last branch is EXACT rather than approximate, because the first
+            // frame's bitrate is the whole file's. Deciding on file size alone instead marked 142
+            // of 400 files estimated with a median error of 0.00%: a flag firing on files that did
+            // not need it, which would have made it mean "this MP3 has no Xing header" - 35% of
+            // the library, and useless for a catalogue to show as approximate.
+            //
+            // One 64 KB window answers it, and the answer is passed down so no path below reads
+            // that window a second time.
+            // SAMPLED ACROSS THE WHOLE FILE, NOT AT ITS START, and the correction cost nothing.
+            //
+            // LooksVariableBitrate reads one 64 KB window at the beginning, on the stated grounds
+            // that "an encoder that varies its bitrate does so within the first few dozen frames".
+            // That is true of an encoder and false of a CONCATENATION, which is how most no-Xing
+            // variable files actually arise - joined recordings, re-encoded compilations. A file
+            // built from 15 s each at 320, 96, 256 and 128 kbps has a first window that is purely
+            // 320 kbps, so it read as constant bitrate and its duration came out as
+            // bytes-over-320kbps: 37.6 s for a file that is 60 s by construction, 37% low, AND
+            // UNFLAGGED. ffprobe gets the same file wrong by the same amount for the same reason.
+            //
+            // Four 16 KB windows spread across the audio is the same 64 KB of reading and answers
+            // both questions at once - whether the bitrate varies, and what the mean frame size is
+            // for the estimate - so one set of reads serves both and neither costs more than the
+            // single start window used to.
+            BitrateSample? spread = SampleFramesAcrossFile(ref audioDataSize);
+
+            // Falling back to the start window when the spread sample found too little: a file
+            // whose windows do not chain is usually tiny, where the start window is all there is.
+            bool variable = spread is { } s ? s.LooksVariable : LooksVariableBitrate();
+
+            // COUNTING IS EXACT AND COSTS A PASS OVER THE AUDIO, so where that pass is cheap it is
+            // simply the right answer. For a 95 KB file it is nothing - and it is also the only
+            // method that works there, because sampling a file that small means windows that
+            // overlap, which is how an earlier sampled estimator read 28% low on the fate-suite's
+            // mp3-conformance files. For a 12 MB file the pass is the file, and a library scan
+            // cannot pay that per file: measured over the first 200 files of the user's library,
+            // 16 of them read 9.8 to 14.9 MB each at 38 to 56 ms against 114 KB and 0.3 ms for a
+            // file that declares its length.
+            //
+            // So the threshold is where the walk stops being free AND where there is enough file
+            // for the windows to be far apart. The same crossing point, which is why one constant
+            // serves both.
+            bool walkIsCheap = audioDataSize <= CountFramesBelowBytes;
+            bool wantExact = walkIsCheap || CountFramesWhenUndeclared;
+
+            // A FILE WITH A HOLE IN IT IS COUNTED WHATEVER ITS SIZE. "Here Comes The Sun" in the real
+            // library is 187 seconds of audio followed by 5.3 MB of something else, and arithmetic
+            // on its size said 562, as ffprobe does. The windows had landed in the something else
+            // and found no frames there, which used to be shrugged off as a thin sample. No
+            // estimate covers that case and it is rare, so it gets the walk.
+            bool damaged = spread is { Damaged: true };
+
+            long exactFrames = damaged || (variable && wantExact)
+                ? CountFrames(audioDataSize)
+                : 0;
+
+            // The estimate reuses the sample already taken, so it costs no further reading.
+            long? sampledFrames = exactFrames == 0 && variable && !wantExact
+                ? spread?.EstimatedFrames(audioDataSize)
+                : null;
+
+            // AND IF THE ESTIMATE CANNOT BE MADE, COUNT AFTER ALL. This is the branch that matters
+            // most and it is the one a first version got wrong: when the windows failed, the code
+            // fell through to the constant-bitrate arithmetic for a file whose bitrate is known to
+            // VARY, which is the case that reads 32 kbps against a mean of 320 and comes out ten
+            // times too long - and it did so with no flag on it. A rare exact walk is the correct
+            // answer at a bounded cost; a silent wrong one is not an answer at all.
+            if (exactFrames == 0 && variable && sampledFrames is null or <= 0)
+                exactFrames = CountFrames(audioDataSize);
 
             if (exactFrames > 0)
             {
-                // Genuinely variable and untagged: the frames were counted, so this is not an
-                // estimate at all.
+                // Counted, so this is not an estimate and is not flagged as one.
                 double samples = (double)exactFrames * _firstFrameHeader.SamplesPerFrame;
                 Duration = TimeSpan.FromSeconds(samples / _firstFrameHeader.SampleRate);
             }
+            else if (sampledFrames is { } estimatedFrames && estimatedFrames > 0)
+            {
+                double samples = (double)estimatedFrames * _firstFrameHeader.SamplesPerFrame;
+                Duration = TimeSpan.FromSeconds(samples / _firstFrameHeader.SampleRate);
+
+                // ONLY SET WHEN THE ESTIMATE IS WHAT CAME OUT. A file answered from a Xing header,
+                // from a frame count, or from constant-bitrate arithmetic is exact, and marking
+                // those estimated would make the flag mean "MP3" instead of "ask again".
+                DurationIsEstimated = true;
+            }
             else
             {
-                // Nothing could be sampled - a file too short to hold a second frame, or one whose
-                // frames do not chain. The first frame's bitrate is then all there is, and it is
-                // right for the constant-bitrate case which is what such a file usually is.
-                double seconds = audioDataSize * 8.0 / (_firstFrameHeader.BitRate * 1000.0);
-                Duration = TimeSpan.FromSeconds(seconds);
+                // Constant bitrate, or a file too short to hold a second frame. The first frame's
+                // bitrate is the file's, so the frame count follows by arithmetic.
+                //
+                // THE ARITHMETIC IS ON THE FRAME SIZE THE FILE USES, NOT THE ONE ITS BITRATE
+                // IMPLIES. 128 kbps at 44.1 kHz is 417.96 bytes a frame, which an encoder is meant
+                // to reach by padding most frames to 418 - and Xing and Blade among others never
+                // did. Their files hold 417-byte frames throughout, 0.23% more of them than the
+                // bitrate says: 1.05 s on a seven-minute track, on the files ffprobe gets wrong by
+                // the same amount for the same reason. Every sampled frame the same size, when the
+                // bitrate does not divide evenly, is that encoder.
+                double frameBytes = _firstFrameHeader.SamplesPerFrame / 8.0
+                                    * _firstFrameHeader.BitRate * 1000.0
+                                    / _firstFrameHeader.SampleRate;
+
+                if (spread is { Frames: >= 16 } uniform
+                    && uniform.MinFrameSize == uniform.MaxFrameSize)
+                {
+                    frameBytes = uniform.MinFrameSize;
+                }
+
+                // WHOLE FRAMES, because a short last one is still decoded whole. The twentieth of
+                // a frame is for a stray byte or two after the audio, which is not one.
+                double frames = Math.Max(1, Math.Ceiling(audioDataSize / frameBytes - 0.05));
+                Duration = TimeSpan.FromSeconds(
+                    frames * _firstFrameHeader.SamplesPerFrame / _firstFrameHeader.SampleRate);
             }
         }
     }
 
     /// <summary>
-    /// The exact frame count, but only for a file that needs it: untagged AND variable bitrate.
+    /// Below this much audio, counting every frame is cheaper than being clever.
     /// </summary>
     /// <remarks>
-    /// Returns zero when the first frame's bitrate is already the right answer, which is the
-    /// common case and costs one sampling window to establish.
+    /// One megabyte, and it is the crossing point of two separate things rather than a round
+    /// number. Below it the sequential walk reads at most a megabyte, which no scan notices; and
+    /// below it there is not enough file for the sampling windows to avoid overlapping, which is
+    /// precisely how an earlier sampled estimator read 28% low on 95 KB files. Above it the walk
+    /// is the file - 12 MB for a four-minute 320 kbps track - and the windows are far apart.
+    /// </remarks>
+    private const long CountFramesBelowBytes = 1024 * 1024;
+
+    /// <summary>
+    /// What a handful of windows spread across the audio say about its frames.
+    /// </summary>
+    /// <param name="Frames">Frames parsed across every window.</param>
+    /// <param name="FrameBytes">Their total encoded size.</param>
+    /// <param name="MinFrameSize">The smallest frame seen.</param>
+    /// <param name="MaxFrameSize">The largest frame seen.</param>
+    /// <param name="Damaged">Whether any window held something other than frames.</param>
+    private readonly record struct BitrateSample(
+        int Frames, long FrameBytes, int MinFrameSize, int MaxFrameSize, bool Damaged)
+    {
+        /// <summary>
+        /// Whether the bitrate varies.
+        /// </summary>
+        /// <remarks>
+        /// More than one byte apart, because a constant-bitrate stream's frames differ by exactly
+        /// the padding byte - the slot MPEG audio uses to carry a sample rate that does not divide
+        /// the frame size evenly. Treating that one byte as variation would call every file
+        /// variable.
+        /// </remarks>
+        public bool LooksVariable => Frames >= 2 && MaxFrameSize - MinFrameSize > 1;
+
+        /// <summary>
+        /// The frame count the remaining bytes imply, at the mean frame size seen.
+        /// </summary>
+        /// <remarks>
+        /// The mean is over frame SIZES rather than over declared bitrates, because the frame size
+        /// is the quantity the audio's byte count has to be divided by. Fewer than sixteen frames
+        /// is an absence of an answer rather than a small one, and returns null so the caller
+        /// counts instead of dividing by a mean of three.
+        /// </remarks>
+        public long? EstimatedFrames(long audioDataSize)
+        {
+            if (Frames < 16 || FrameBytes <= 0 || audioDataSize <= 0)
+                return null;
+
+            double meanFrameBytes = FrameBytes / (double)Frames;
+            return (long)Math.Round(audioDataSize / meanFrameBytes);
+        }
+    }
+
+    /// <summary>
+    /// Samples frames from windows spread across the audio, or null if too little chained.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// ONE SET OF READS, TWO ANSWERS. Whether the bitrate varies and what the mean frame size is
+    /// are the same measurement, and taking them together is what makes the spread affordable:
+    /// four 16 KB windows is the same 64 KB the single start window cost.
+    /// </para>
+    /// <para>
+    /// SPREAD, BECAUSE THE START IS NOT REPRESENTATIVE AND THAT WAS MEASURED. A file of four
+    /// concatenated constant-bitrate segments - 320, 96, 256 then 128 kbps, which is how joined
+    /// recordings and re-encoded compilations arrive - has a first window that is purely 320 kbps.
+    /// Sampled only there it reads as constant bitrate and its duration comes out 37% low with no
+    /// flag on it, which is also exactly how ffprobe gets that file wrong.
+    /// </para>
+    /// <para>
+    /// THE LAST WINDOW ENDS WHERE THE AUDIO DOES, so it also finds a tail that is not audio: a
+    /// MusicMatch Jukebox tag is 8 KB between the last frame and the ID3v1 tag, half a second at
+    /// 128 kbps, and no other mechanism here knows about it.
+    /// <paramref name="audioDataSize"/> is brought in to the end of the last frame when nothing
+    /// follows it. It used to start three quarters of the way in instead, on the grounds that a
+    /// trailing tag is unrepresentative; the trailing tags are excluded before this is called now.
+    /// Four windows over a file of at least a megabyte cannot overlap, which is what made an
+    /// earlier estimator read 28% low on 95 KB files.
+    /// </para>
+    /// </remarks>
+    private BitrateSample? SampleFramesAcrossFile(ref long audioDataSize)
+    {
+        if (audioDataSize <= 0 || !_stream.CanSeek || _firstFrameHeader.SamplesPerFrame <= 0)
+            return null;
+
+        const int windowCount = 4;
+        const int windowBytes = 16 * 1024;
+
+        long position = _stream.Position;
+        byte[]? window = null;
+
+        try
+        {
+            window = ArrayPool<byte>.Shared.Rent(windowBytes);
+
+            long totalFrameBytes = 0;
+            int totalFrames = 0, min = int.MaxValue, max = 0;
+            bool damaged = false;
+            long audioBytes = audioDataSize;
+
+            // Four windows that each stand for a quarter of the audio, and one over its end. The
+            // last is there to see where the audio stops and is left out of the mean: counting it
+            // would weigh the end of the file twice.
+            for (int w = 0; w <= windowCount; w++)
+            {
+                bool atEnd = w == windowCount;
+                long offset = _dataStartPosition
+                            + (long)((audioBytes - windowBytes) * (w / (double)windowCount));
+
+                if (offset < _dataStartPosition)
+                    offset = _dataStartPosition;
+
+                _stream.Position = offset;
+
+                int want = (int)Math.Min(windowBytes, _dataStartPosition + audioBytes - offset);
+                int read = _stream.ReadAtLeast(window.AsSpan(0, want), want,
+                                               throwOnEndOfStream: false);
+
+                var span = new ReadOnlySpan<byte>(window, 0, read);
+
+                // A SYNC WORD IS NOT A FRAME START. Eleven set bits occur constantly inside
+                // compressed audio, so a window beginning mid-stream finds a false one almost at
+                // once, reads a nonsense frame size from it and lands nowhere - which yielded one
+                // frame instead of fifteen, put the whole sample under the minimum, and silently
+                // sent files that needed an estimate down the constant-bitrate path instead. The
+                // same chaining test Parse applies to the first frame fixes it.
+                int at = FindChainedStart(span, _firstFrameHeader.SampleRate, framesToChain: 3);
+                if (at < 0)
+                {
+                    // A whole window with no three frames in a row holds no audio. A short one may
+                    // simply be a short file.
+                    damaged |= read == windowBytes;
+                    continue;
+                }
+
+                while (at + 4 <= span.Length
+                       && Mp3FrameParser.TryParseHeader(span.Slice(at), out Mp3FrameHeader header)
+                       && header.FrameSize >= 4
+                       && header.SampleRate == _firstFrameHeader.SampleRate)
+                {
+                    if (!atEnd)
+                    {
+                        totalFrameBytes += header.FrameSize;
+                        totalFrames++;
+                    }
+
+                    min = Math.Min(min, header.FrameSize);
+                    max = Math.Max(max, header.FrameSize);
+                    at += header.FrameSize;
+                }
+
+                // The frames ran into something else before the window did.
+                if (at + 4 <= span.Length)
+                {
+                    bool tail = offset + read >= _dataStartPosition + audioBytes;
+
+                    if (tail && FindChainedStart(span[at..], _firstFrameHeader.SampleRate,
+                                                 framesToChain: 2) < 0)
+                        audioDataSize = offset + at - _dataStartPosition;
+                    else
+                        damaged = true;
+                }
+            }
+
+            if (totalFrames < 2)
+                return null;
+
+            return new BitrateSample(totalFrames, totalFrameBytes, min, max, damaged);
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+        finally
+        {
+            if (window is not null)
+                ArrayPool<byte>.Shared.Return(window);
+
+            _stream.Position = position;
+        }
+    }
+
+    /// <summary>
+    /// The offset of a header whose size leads to two more valid headers, or -1.
+    /// </summary>
+    /// <remarks>
+    /// The same test <see cref="Parse"/> applies to the first frame, done over a window that may
+    /// begin anywhere. A sample rate change mid-chain is treated as a failure rather than tolerated
+    /// because within one file it means the candidate was never a frame header.
     ///
+    /// INTERNAL RATHER THAN PRIVATE so <c>LosslessTrimmer</c> can use the same walk. It needs to
+    /// find the first real frame of a file whose ID3v2 tag size does not land exactly on one -
+    /// which is most real files - and a second copy of this test is the last thing this project
+    /// needs: accepting a bare sync word as a frame start is a mistake it has already made once,
+    /// and it put the duration of 7.5% of the user's library out by up to 18x.
+    /// </remarks>
+    internal static int FindChainedStart(ReadOnlySpan<byte> span, int expectedSampleRate,
+                                        int framesToChain)
+    {
+        int from = 0;
+
+        while (from < span.Length)
+        {
+            int found = Mp3FrameParser.FindSyncWord(span.Slice(from));
+            if (found < 0)
+                return -1;
+
+            int candidate = from + found;
+
+            // THE CANDIDATE'S OWN HEADER SETS THE EXPECTATION WHEN THE CALLER HAS NONE. Parse is
+            // establishing the first frame and so has no rate to compare against yet; what it
+            // needs is INTERNAL consistency - a header whose declared size lands on another header
+            // saying the same thing. The estimator does have a rate and passes it, which rejects a
+            // chain that is self-consistent but belongs to a different stream.
+            int wantRate = expectedSampleRate;
+            int at = candidate;
+            int chained = 0;
+
+            while (chained < framesToChain
+                   && at + 4 <= span.Length
+                   && Mp3FrameParser.TryParseHeader(span.Slice(at), out Mp3FrameHeader header)
+                   && header.FrameSize >= 4
+                   && (wantRate == 0 || header.SampleRate == wantRate))
+            {
+                if (wantRate == 0)
+                    wantRate = header.SampleRate;
+
+                at += header.FrameSize;
+                chained++;
+            }
+
+            if (chained >= framesToChain)
+                return candidate;
+
+            // Past this candidate's FIRST BYTE and not past the chain it claimed: a false header
+            // declares a frame size that is itself nonsense, so the real frame start is very often
+            // inside the region it said was its body.
+            from = candidate + 1;
+        }
+
+        return -1;
+    }
+
+    /// <summary>
+    /// The exact frame count, by walking the headers of the whole file.
+    /// </summary>
+    /// <remarks>
     /// WHY EXACT RATHER THAN SAMPLED, having tried sampled first. Every MPEG audio frame carries a
     /// fixed number of samples, so the duration follows from the frame COUNT - and a count
     /// estimated from a mean frame size inherits whatever bias the sample had. Eight windows
@@ -767,97 +1447,91 @@ public sealed class MpegAudioDemuxer : IDisposable
     /// 95KB and the windows overlapped heavily, weighting whatever happened to sit in the overlap.
     /// A sampled mean is the wrong tool for a quantity that has to be counted.
     ///
-    /// WHY IT IS AFFORDABLE. The walk reads headers and skips bodies in one sequential pass, and
-    /// it only runs for a file with no Xing or VBRI header whose bitrate actually varies - about
-    /// 3% of the no-tag files in the user's library, which is about 2% of the library. Every other
-    /// file is answered from a header or from one window.
+    /// WHY IT IS AFFORDABLE. The walk is one sequential pass, and it only runs for a file with no
+    /// Xing or VBRI header that is small, or damaged, or whose caller asked. Every other file is
+    /// answered from a header or from the sampling windows.
     ///
     /// MEASURED AGAINST THE EXACT TRUTH RATHER THAN AGAINST FFPROBE, because on this file shape
     /// ffprobe is not a usable oracle: it estimates from the bitrate its probe window measured and
     /// reports 15.56s for a file whose own packet count - 150 packets of 1152 samples at 32 kHz -
     /// says 5.40s. ffprobe contradicts itself by 2.9x there, which is why this gate's duration
     /// comparison for untagged files uses ffprobe's PACKET COUNT and not its duration field.
+    ///
+    /// AFTER DAMAGE IT RESUMES BY CHAINING, as <see cref="Resynchronise"/> does, so that it counts
+    /// the frames <see cref="ReadFrame"/> will deliver and not the false ones among the wreckage.
     /// </remarks>
-    private long CountFramesIfVariable(long audioDataSize)
+    private long CountFrames(long audioDataSize)
     {
         if (audioDataSize <= 0 || !_stream.CanSeek)
             return 0;
 
-        // One window from the start, which is enough to tell constant from variable: an encoder
-        // that varies its bitrate does so within the first few dozen frames.
-        if (!LooksVariableBitrate())
-            return 0;
+        // POOLED, AND SIZED BY A CONSTANT RATHER THAN BY buffer.Length. A rented array is
+        // OVERSIZED, so filling it to its capacity would read bytes left by a previous caller
+        // into the frame sizes this counts.
+        const int bufferBytes = 256 * 1024;
+        const int chainBytes = 8 * 1024;
 
         long position = _stream.Position;
-        byte[]? buffer = null;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(bufferBytes);
 
         try
         {
             _stream.Position = _dataStartPosition;
-
-            // POOLED, AND SIZED BY A CONSTANT RATHER THAN BY buffer.Length. This runs once per
-            // scanned file, and at fifty thousand files a buffer each is the difference between a
-            // scan that allocates and one that does not - Audio-MP3.mp3 sat 1KB under the cost
-            // gate's ceiling on these two buffers alone. The constant matters as much as the
-            // pooling: a rented array is OVERSIZED, so filling it to its capacity would read
-            // bytes left by a previous caller into the frame sizes this counts.
-            const int bufferBytes = 256 * 1024;
-            buffer = ArrayPool<byte>.Shared.Rent(bufferBytes);
+            long left = audioDataSize;
             long frames = 0;
+            _countedBytes = 0;
+            Mp3FrameHeader stream = _firstFrameHeader;
             int have = 0;
             int at = 0;
 
             while (true)
             {
-                if (have - at < 4)
+                // Refilled while there is still room for a chain in what is held, so neither a
+                // header nor a resynchronisation is ever cut off by the edge of the buffer.
+                if (have - at < chainBytes && left > 0)
                 {
-                    // Keep the tail and refill behind it, so a frame header straddling the buffer
-                    // boundary is not lost - which would desynchronise the walk and undercount
-                    // every frame after it.
-                    Buffer.BlockCopy(buffer, at, buffer, 0, have - at);
-                    have -= at;
-                    at = 0;
+                    int held = Math.Max(0, have - at);
+                    int past = Math.Max(0, at - have);
+                    buffer.AsSpan(have - held, held).CopyTo(buffer);
+                    at = past;
 
-                    int got = _stream.Read(buffer, have, bufferBytes - have);
-                    if (got <= 0)
-                        break;
-
-                    have += got;
-                    if (have - at < 4)
-                        break;
+                    int want = (int)Math.Min(bufferBytes - held, left);
+                    int got = _stream.ReadAtLeast(buffer.AsSpan(held, want), want,
+                                                  throwOnEndOfStream: false);
+                    have = held + got;
+                    left = got < want ? 0 : left - got;
                 }
 
-                if (!Mp3FrameParser.TryParseHeader(new ReadOnlySpan<byte>(buffer, at, have - at),
-                                                   out Mp3FrameHeader header)
-                    || header.FrameSize < 4
-                    || header.SampleRate != _firstFrameHeader.SampleRate)
+                if (have - at < 4)
+                    break;
+
+                var rest = new ReadOnlySpan<byte>(buffer, at, have - at);
+
+                if (Mp3FrameParser.TryParseHeader(rest, out Mp3FrameHeader header)
+                    && header.FrameSize > 4 && SameStream(header, stream))
                 {
-                    // Not a frame here. A single byte's advance resynchronises without assuming
-                    // anything about what the stray byte was.
-                    at++;
+                    frames++;
+                    _countedBytes += header.FrameSize;
+                    at += header.FrameSize;
                     continue;
                 }
 
-                frames++;
-
-                if (header.FrameSize <= have - at)
+                // What is found may be another layer, and is followed from here on as ReadFrame
+                // follows it. Its header is taken rather than looked at again against the old one,
+                // which would find it, reject it and find it for ever.
+                int found = FindChainedStart(rest, _firstFrameHeader.SampleRate, framesToChain: 3);
+                if (found >= 0 && Mp3FrameParser.TryParseHeader(rest[found..], out header)
+                    && header.FrameSize > 4)
                 {
-                    at += header.FrameSize;
+                    stream = header;
+                    frames++;
+                    _countedBytes += header.FrameSize;
+                    at += found + header.FrameSize;
                 }
+                else if (left > 0)
+                    at = Math.Max(at + 1, have - chainBytes + 1);
                 else
-                {
-                    // The body runs past what is buffered: skip the remainder by seeking, which
-                    // is cheaper than buffering a frame nobody reads.
-                    long skip = header.FrameSize - (have - at);
-                    _stream.Position += skip;
-                    at = 0;
-                    have = 0;
-                }
-
-                // A file claiming more frames than a day of audio is malformed or hostile, and
-                // walking it is the slow way to find that out.
-                if (frames > 10_000_000)
-                    return 0;
+                    break;
             }
 
             return frames;
@@ -868,9 +1542,7 @@ public sealed class MpegAudioDemuxer : IDisposable
         }
         finally
         {
-            if (buffer is not null)
-                ArrayPool<byte>.Shared.Return(buffer);
-
+            ArrayPool<byte>.Shared.Return(buffer);
             _stream.Position = position;
         }
     }
@@ -948,7 +1620,7 @@ public sealed class MpegAudioDemuxer : IDisposable
     // resynchronising from two chained headers to eight moved the answer by half a percent.
     // The approach was the problem, not the tuning.
     //
-    // CountFramesIfVariable replaced it by counting exactly, which is affordable because it
+    // CountFrames replaced it by counting exactly, which is affordable because it
     // runs only for a file that is both untagged AND variable - 12 of 400 no-tag files in the
     // library. With it, the three conformance files land on 5.40s, 10.71s and 3.60s, which is
     // their packet count to the hundredth. Deleted rather than left beside it: an estimator

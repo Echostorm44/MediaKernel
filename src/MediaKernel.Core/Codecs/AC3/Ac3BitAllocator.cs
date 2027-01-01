@@ -90,12 +90,24 @@ public static class Ac3BitAllocator
         int start, int end, int fastGain, bool isLfe,
         int dbaMode, int dbaSegments,
         ReadOnlySpan<byte> dbaOffsets, ReadOnlySpan<byte> dbaLengths, ReadOnlySpan<byte> dbaValues,
-        Span<int> mask)
+        Span<int> mask) =>
+        CalculateMask(in p, bandPsd, start, end, fastGain, isLfe, dbaMode, dbaSegments,
+                      dbaOffsets, dbaLengths, dbaValues, mask, stackalloc int[CriticalBands]);
+
+    /// <summary>
+    /// The same with the caller's scratch of <see cref="CriticalBands"/> values: a method with
+    /// stackalloc never reaches the JIT's last tier.
+    /// </summary>
+    internal static bool CalculateMask(
+        in Ac3BitAllocParameters p, ReadOnlySpan<int> bandPsd,
+        int start, int end, int fastGain, bool isLfe,
+        int dbaMode, int dbaSegments,
+        ReadOnlySpan<byte> dbaOffsets, ReadOnlySpan<byte> dbaLengths, ReadOnlySpan<byte> dbaValues,
+        Span<int> mask, Span<int> excite)
     {
         if (end <= 0)
             return false;
 
-        Span<int> excite = stackalloc int[CriticalBands];
         ReadOnlySpan<byte> binToBand = Ac3Tables.BinToBandTable;
         ReadOnlySpan<ushort> hearing = Ac3Tables.HearingThresholdTable;
 
@@ -194,7 +206,16 @@ public static class Ac3BitAllocator
     /// </summary>
     public static void CalculateBap(
         ReadOnlySpan<int> mask, ReadOnlySpan<int> psd,
-        int start, int end, int snrOffset, int floor, Span<int> bap)
+        int start, int end, int snrOffset, int floor, Span<int> bap) =>
+        CalculateBap(mask, psd, start, end, snrOffset, floor, Ac3Tables.BapTable, bap);
+
+    /// <summary>
+    /// The same with the table to look up: <c>ff_ac3_bap_tab</c>, or <c>ff_eac3_hebap_tab</c> for
+    /// a channel that uses the adaptive hybrid transform.
+    /// </summary>
+    internal static void CalculateBap(
+        ReadOnlySpan<int> mask, ReadOnlySpan<int> psd,
+        int start, int end, int snrOffset, int floor, ReadOnlySpan<byte> bapTab, Span<int> bap)
     {
         // A -960 SNR offset means "allocate nothing".
         if (snrOffset == -960)
@@ -205,7 +226,6 @@ public static class Ac3BitAllocator
 
         ReadOnlySpan<byte> bandStart = Ac3Tables.BandStartTable;
         ReadOnlySpan<byte> binToBand = Ac3Tables.BinToBandTable;
-        ReadOnlySpan<byte> bapTab = Ac3Tables.BapTable;
 
         int bin = start;
         int band = binToBand[start];

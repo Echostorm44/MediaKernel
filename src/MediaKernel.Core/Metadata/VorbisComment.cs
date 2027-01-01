@@ -32,6 +32,24 @@ public static class VorbisComment
         public Dictionary<string, string> Tags { get; } = new(StringComparer.OrdinalIgnoreCase);
         public byte[]? AttachedPicture { get; set; }
         public string? AttachedPictureMimeType { get; set; }
+
+        /// <summary>
+        /// What the block declares about each picture, without the pictures. See
+        /// <see cref="PictureSummary"/>; a FLAC block is one of only two mechanisms that states
+        /// the dimensions.
+        /// </summary>
+        public List<PictureSummary> PictureSummaries { get; } = new();
+
+        /// <summary>
+        /// EVERY picture, with its bytes, when the payloads were read at all.
+        /// </summary>
+        /// <remarks>
+        /// <see cref="AttachedPicture"/> is the FIRST picture and the one field a player needs;
+        /// this is all of them, which is what a read-modify-write needs if it is to put back the
+        /// pictures the file had rather than one picture called a front cover. The same addition
+        /// as <c>Id3v2Metadata.Id3Tags.Pictures</c> and for the same measured reason.
+        /// </remarks>
+        public List<EmbeddedPicture> Pictures { get; } = new();
     }
 
     /// <summary>
@@ -133,12 +151,58 @@ public static class VorbisComment
     }
 
     /// <summary>
+    /// ogm_chapter: the chapters among a file's comments, without their ends.
+    /// </summary>
+    /// <remarks>
+    /// A name before its time names nothing, and a number stated twice moves the chapter it is on,
+    /// since avpriv_new_chapter finds a chapter by its number.
+    /// </remarks>
+    internal static List<Demuxers.Chapter> OgmChapters(IEnumerable<KeyValuePair<string, string>> comments)
+    {
+        var chapters = new List<Demuxers.Chapter>();
+
+        foreach ((string key, string value) in comments)
+        {
+            if (!IsOgmChapter(key, value))
+                continue;
+
+            ulong number = ulong.Parse(key.AsSpan(7, 3), NumberStyles.None, CultureInfo.InvariantCulture);
+            int at = chapters.FindIndex(c => c.Id == number);
+            TimeSpan start;
+            string title;
+
+            if (key.Length <= 10)
+            {
+                string[] parts = value.Split(':', '.');
+                long At(int i) => long.Parse(parts[i], NumberStyles.None, CultureInfo.InvariantCulture);
+                start = TimeSpan.FromMilliseconds(At(3) + (1000 * (At(2) + (60 * (At(1) + (60 * At(0)))))));
+                title = at < 0 ? "" : chapters[at].Title;
+            }
+            else if (at >= 0)
+            {
+                (start, title) = (chapters[at].StartTime, value);
+            }
+            else
+            {
+                continue;
+            }
+
+            var chapter = new Demuxers.Chapter { Id = number, StartTime = start, Title = title };
+            if (at < 0)
+                chapters.Add(chapter);
+            else
+                chapters[at] = chapter;
+        }
+
+        return chapters;
+    }
+
+    /// <summary>
     /// ogm_chapter's recognition half: whether this key is an OGM chapter line rather than a tag.
     /// </summary>
     /// <remarks>
-    /// Recognition only. ffmpeg turns these into chapters; chapter reading is its own piece of
-    /// work and is not translated yet, so this says "not a tag" and stops - which keeps the tag
-    /// set equal to ffmpeg's, since ffmpeg does not put these in the metadata dictionary either.
+    /// This keeps the tag set equal to ffmpeg's, which does not put these in the metadata
+    /// dictionary; <see cref="OgmChapters"/> is what makes the chapters.
     /// The value has to parse before the key counts: ffmpeg returns "not a chapter" when the time
     /// does not scan, and the line is then kept as an ordinary tag. A reader that claimed the key
     /// on its name alone would silently drop a tag that ffprobe reports.
@@ -215,7 +279,7 @@ public static class VorbisComment
             return v;
         }
 
-        ReadU32();                                  // picture type
+        uint pictureType = ReadU32();
         uint mimeLength = ReadU32();
 
         if (mimeLength > (uint)(block.Length - p))
@@ -227,20 +291,55 @@ public static class VorbisComment
         uint descriptionLength = ReadU32();
         if (descriptionLength > (uint)(block.Length - p))
             return;
+
+        // The description is UTF-8 here, unlike APIC's per-frame encoding byte. Read rather than
+        // skipped now, for the reason the block comment on PictureSummary gives: it is one of the
+        // two fields ffmpeg puts on the attached-picture stream, so dropping it made this reader
+        // report less than ffprobe does about the same bytes.
+        string description = Encoding.UTF8.GetString(block, p, (int)descriptionLength);
         p += (int)descriptionLength;
 
         if (block.Length - p < 20) return;
-        ReadU32();                                  // width
-        ReadU32();                                  // height
-        ReadU32();                                  // depth
-        ReadU32();                                  // colours
+
+        // ALL FOUR OF THESE WERE READ AND DISCARDED. A FLAC PICTURE block is the only mechanism
+        // in this project that DECLARES the picture's dimensions - ID3v2, MP4, APE and ASF state
+        // nothing but a MIME type - so these four fields are the difference between a library
+        // scan knowing a cover is 600x600 for free and paying a decode per file to find out.
+        //
+        // Declared, and not necessarily true: nothing obliges a tagger to write the real figures,
+        // and ffprobe reports the dimensions of the decoded image. They are carried as what the
+        // file says, which is the only thing this function can honestly claim about them.
+        uint width = ReadU32();
+        uint height = ReadU32();
+        uint depth = ReadU32();
+        ReadU32();                                  // colours, for an indexed image
         uint dataLength = ReadU32();
 
         if (dataLength == 0 || dataLength > (uint)(block.Length - p))
             return;
 
-        result.AttachedPicture ??= block[p..(p + (int)dataLength)];
+        result.PictureSummaries.Add(new PictureSummary(
+            Id3v2Metadata.ToPictureType((byte)Math.Min(pictureType, byte.MaxValue)),
+            mime,
+            description.Length > 0 ? description : null,
+            (int)dataLength,
+            DeclaredWidth: width > 0 ? (int)width : null,
+            DeclaredHeight: height > 0 ? (int)height : null,
+            DeclaredBitsPerPixel: depth > 0 ? (int)depth : null));
+
+        byte[] data = block[p..(p + (int)dataLength)];
+
+        result.AttachedPicture ??= data;
         result.AttachedPictureMimeType ??= mime;
+
+        // And the whole picture, for a writer rather than a player. See VorbisTags.Pictures.
+        result.Pictures.Add(new EmbeddedPicture
+        {
+            Type = Id3v2Metadata.ToPictureType((byte)Math.Min(pictureType, byte.MaxValue)),
+            MimeType = mime,
+            Description = description.Length > 0 ? description : null,
+            Data = data,
+        });
     }
 
     // =============================================================================================
@@ -264,6 +363,19 @@ public static class VorbisComment
         ("DISCNUMBER", "disc"),
         ("DESCRIPTION", "comment"),
     ];
+
+    /// <summary>The field a comment feeds, which for most is its own name.</summary>
+    internal static string FieldOf(string name)
+    {
+        foreach ((string from, string to) in VorbisCommentMetadataConv)
+        {
+            if (name.Equals(from, StringComparison.OrdinalIgnoreCase))
+                return to;
+        }
+
+        // Not one of ffmpeg's names. The reader takes it for the date when nothing better states one.
+        return name.Equals("YEAR", StringComparison.OrdinalIgnoreCase) ? "date" : name;
+    }
 
     /// <summary>
     /// Renames the tags in the table above, as ff_metadata_conv does once the headers are read.

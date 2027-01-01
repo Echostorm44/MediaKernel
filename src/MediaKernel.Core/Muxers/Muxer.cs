@@ -379,6 +379,11 @@ public sealed class WavMuxer : Muxer
     {
         if (!_headerWritten)
             return;
+
+        // Chunks begin on even offsets, so one with an odd length is followed by a byte that it does
+        // not count.
+        if ((_totalSamplesWritten & 1) != 0)
+            await _outputStream.WriteAsync(new byte[1], cancellationToken);
         
         // Seek back and update sizes if possible
         if (_outputStream.CanSeek)

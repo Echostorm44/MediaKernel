@@ -96,6 +96,9 @@ public sealed class CafDec
 
     public int ChannelCount { get; private set; }
 
+    /// <summary>What the chan chunk says each channel is, or null.</summary>
+    internal Audio.Ebur128ChannelRole[]? ChannelRoles { get; private set; }
+
     /// <summary>Bits per CODED sample - what the 'desc' chunk calls mBitsPerChannel.</summary>
     public int BitsPerCodedSample { get; private set; }
 
@@ -106,6 +109,12 @@ public sealed class CafDec
     public int FrameSize { get; private set; }
 
     public long BitRate { get; private set; }
+
+    /// <summary>Bytes in the data chunk, or -1 when it does not say.</summary>
+    public long DataSize => dataSize;
+
+    /// <summary>Where the audio in the data chunk begins.</summary>
+    public long DataStart => dataStart;
 
     /// <summary>Total sample frames including priming and remainder, as the packet table says.</summary>
     public long NbFrames { get; private set; }
@@ -420,10 +429,13 @@ public sealed class CafDec
             }
             else if (tag == MkBeTag('c', 'h', 'a', 'n'))
             {
-                // ff_mov_read_chan, which turns the channel layout chunk into an
-                // AVChannelLayout. Nothing downstream here carries a layout - a track has a
-                // channel COUNT, which the desc chunk already gave - so the chunk is skipped
-                // below with every other one whose contents this port does not use.
+                // ff_mov_read_chan, kept only as far as a loudness measurement needs it.
+                if (size is >= 12 and <= 4096)
+                {
+                    var layout = new byte[(int)size];
+                    int held = stream.ReadAtLeast(layout, layout.Length, throwOnEndOfStream: false);
+                    ChannelRoles = Audio.ChannelRoles.FromChanBox(layout.AsSpan(0, held), ChannelCount);
+                }
             }
             else if (tag == MkBeTag('k', 'u', 'k', 'i'))
             {

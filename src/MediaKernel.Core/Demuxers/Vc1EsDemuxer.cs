@@ -126,6 +126,64 @@ public sealed class Vc1EsDemuxer : IDisposable
     }
     
     /// <summary>
+    /// <c>vc1_probe</c> (libavformat/vc1dec.c): how convincingly a buffer is a raw VC-1 stream.
+    /// </summary>
+    /// <remarks>
+    /// A start code is not enough: 00 00 01 0F turns up by chance in compressed audio, and an MP3
+    /// holding one used to be opened as video. This wants a sequence header whose fields make
+    /// sense, then an entry point, then a frame, and it is weighed against the other raw formats.
+    /// </remarks>
+    internal static int Vc1Probe(ReadOnlySpan<byte> buf)
+    {
+        int seq = 0, entry = 0, invalid = 0, frame = 0;
+
+        for (int i = 0; i + 4 < buf.Length; i++)
+        {
+            if (buf[i] != 0 || buf[i + 1] != 0 || buf[i + 2] != 1 || buf[i + 3] > 0x1F)
+                continue;
+            int type = buf[i + 3];
+            i += 4;
+            switch (type)
+            {
+                case 0x0F: // VC1_CODE_SEQHDR
+                    int profile = (buf[i] & 0xC0) >> 6;
+                    int level = (buf[i] & 0x38) >> 3;
+                    int chromaFormat = (buf[i] & 0x06) >> 1;
+                    if (profile != (int)Vc1Profile.Advanced || level >= 5 || chromaFormat != 1)
+                    {
+                        seq = 0;
+                        invalid++;
+                        continue;
+                    }
+                    seq++;
+                    i += 6;
+                    break;
+
+                case 0x0E: // VC1_CODE_ENTRYPOINT
+                    if (seq == 0)
+                    {
+                        invalid++;
+                        continue;
+                    }
+                    entry++;
+                    i += 2;
+                    break;
+
+                case 0x0D: // VC1_CODE_FRAME
+                case 0x0C: // VC1_CODE_FIELD
+                case 0x0B: // VC1_CODE_SLICE
+                    if (seq != 0 && entry != 0)
+                        frame++;
+                    break;
+            }
+        }
+
+        if (frame > 1 && frame >> 1 > invalid)
+            return MpegAudioDemuxer.AvprobeScoreExtension / 2 + 1;
+        return frame >= 1 ? MpegAudioDemuxer.AvprobeScoreExtension / 4 : 0;
+    }
+
+    /// <summary>
     /// Probes raw data for VC-1 content.
     /// </summary>
     public static Vc1EsProbeResult ProbeData(ReadOnlySpan<byte> data)

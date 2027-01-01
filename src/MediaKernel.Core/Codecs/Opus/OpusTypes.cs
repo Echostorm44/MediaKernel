@@ -286,6 +286,9 @@ public struct OpusPacketInfo
     /// <summary>Frame sizes in bytes.</summary>
     public OpusFrameSizes FrameSizes;
     
+    /// <summary>Bytes the packet takes, which is all it was given unless it states its own length.</summary>
+    public int PacketSize;
+
     /// <summary>Offset to frame data in packet.</summary>
     public int PayloadOffset;
     
@@ -405,120 +408,152 @@ public static class OpusPacketParser
         return true;
     }
     
+    private const int MaxFrames = 48, MaxFrameSize = 1275, MaxPacketDuration = 5760;
+
     /// <summary>
     /// Parses an Opus packet to extract frame information.
     /// </summary>
     /// <param name="packet">Raw packet data.</param>
     /// <param name="info">Parsed packet info.</param>
     /// <returns>True if parsing succeeded.</returns>
-    public static bool TryParsePacket(ReadOnlySpan<byte> packet, out OpusPacketInfo info)
+    public static bool TryParsePacket(ReadOnlySpan<byte> packet, out OpusPacketInfo info) =>
+        TryParsePacket(packet, selfDelimiting: false, out info);
+
+    /// <summary>
+    /// <c>ff_opus_parse_packet</c>.
+    /// </summary>
+    /// <param name="packet">Raw packet data.</param>
+    /// <param name="selfDelimiting">
+    /// Whether the packet states its own length, as all but the last of a surround packet's streams do.
+    /// </param>
+    /// <param name="info">Parsed packet info.</param>
+    /// <returns>True if parsing succeeded.</returns>
+    public static bool TryParsePacket(ReadOnlySpan<byte> packet, bool selfDelimiting, out OpusPacketInfo info)
     {
         info = default;
-        
         if (packet.Length < 1)
             return false;
-        
+
         info.Toc = new OpusToc(packet[0]);
-        int offset = 1;
-        
+        int offset = 1, end = packet.Length, padding = 0, stated = 0;
+
         switch (info.Toc.FrameCountCode)
         {
             case 0:
-                // 1 frame
-                info.FrameCount = 1;
-                info.FrameSizes[0] = packet.Length - offset;
-                break;
-                
             case 1:
-                // 2 frames, equal size, CBR
-                if ((packet.Length - offset) % 2 != 0)
+                info.FrameCount = info.Toc.FrameCountCode + 1;
+                if (selfDelimiting)
+                {
+                    if (!TryParseFrameLength(packet, ref offset, out stated) || info.FrameCount * stated > end - offset)
+                        return false;
+                    end = offset + (info.FrameCount * stated);
+                }
+
+                if ((end - offset) % info.FrameCount != 0 || (end - offset) / info.FrameCount > MaxFrameSize)
                     return false;
-                    
-                info.FrameCount = 2;
-                int halfSize = (packet.Length - offset) / 2;
-                info.FrameSizes[0] = halfSize;
-                info.FrameSizes[1] = halfSize;
+                for (int i = 0; i < info.FrameCount; i++)
+                    info.FrameSizes[i] = (end - offset) / info.FrameCount;
                 break;
-                
+
             case 2:
-                // 2 frames, different sizes, VBR
-                info.IsVariableBitRate = true;
                 info.FrameCount = 2;
-                
-                if (!TryParseFrameLength(packet, ref offset, out int firstFrameSize))
+                info.IsVariableBitRate = true;
+                if (!TryParseFrameLength(packet, ref offset, out int first))
                     return false;
-                    
-                info.FrameSizes[0] = firstFrameSize;
-                info.FrameSizes[1] = packet.Length - offset - firstFrameSize;
-                
-                if (info.FrameSizes[1] < 0)
+                if (selfDelimiting)
+                {
+                    if (!TryParseFrameLength(packet, ref offset, out stated) || stated + first > end - offset)
+                        return false;
+                    end = offset + first + stated;
+                }
+
+                info.FrameSizes[0] = first;
+                info.FrameSizes[1] = end - offset - first;
+                if (info.FrameSizes[1] is < 0 or > MaxFrameSize)
                     return false;
                 break;
-                
-            case 3:
-                // Arbitrary number of frames
+
+            default:
                 if (packet.Length < 2)
                     return false;
-                
-                byte frameCountByte = packet[offset++];
-                info.FrameCount = frameCountByte & 0x3F;
-                bool isVbr = (frameCountByte & 0x80) != 0;
-                info.IsPadding = (frameCountByte & 0x40) != 0;
-                info.IsVariableBitRate = isVbr;
-                
-                if (info.FrameCount == 0)
+
+                byte counts = packet[offset++];
+                info.FrameCount = counts & 0x3F;
+                info.IsPadding = (counts & 0x40) != 0;
+                info.IsVariableBitRate = (counts & 0x80) != 0;
+                if (info.FrameCount is 0 or > MaxFrames)
                     return false;
-                
-                // Parse padding length (RFC 6716 §3.2.1): padding data is at end of packet
-                // Each 255-byte indicator contributes 254 to the count (matches xiph_lacing_full)
-                int paddingBytes = 0;
-                if (info.IsPadding)
+
+                // xiph_lacing_full: a byte of 255 counts for 254 and says that another follows.
+                for (int next = info.IsPadding ? 255 : 0; next == 255;)
                 {
-                    while (offset < packet.Length)
-                    {
-                        byte padByte = packet[offset++];
-                        paddingBytes += padByte;
-                        if (padByte < 255)
-                            break;
-                        paddingBytes--; // 255-byte indicators contribute 254, not 255
-                    }
+                    if (offset >= end)
+                        return false;
+                    next = packet[offset++];
+                    padding += next == 255 ? 254 : next;
                 }
-                
-                if (isVbr)
+
+                if (info.IsVariableBitRate)
                 {
-                    // Variable bit rate: each frame except last has size encoded
-                    int totalFrameBytes = 0;
+                    int total = 0;
                     for (int i = 0; i < info.FrameCount - 1; i++)
                     {
-                        if (!TryParseFrameLength(packet, ref offset, out int frameSize))
+                        if (!TryParseFrameLength(packet, ref offset, out int size))
                             return false;
-                        info.FrameSizes[i] = frameSize;
-                        totalFrameBytes += frameSize;
+                        info.FrameSizes[i] = size;
+                        total += size;
                     }
-                    
-                    // Last frame gets remaining bytes (minus padding at end)
-                    info.FrameSizes[info.FrameCount - 1] = packet.Length - offset - totalFrameBytes - paddingBytes;
+
+                    if (selfDelimiting)
+                    {
+                        if (!TryParseFrameLength(packet, ref offset, out stated) || stated + total + padding > end - offset)
+                            return false;
+                        end = offset + total + stated + padding;
+                    }
+
+                    int last = end - offset - padding - total;
+                    if (last < 0)
+                        return false;
+                    info.FrameSizes[info.FrameCount - 1] = last;
                 }
                 else
                 {
-                    // Constant bit rate: all frames same size (minus padding at end)
-                    int remainingBytes = packet.Length - offset - paddingBytes;
-                    if (remainingBytes < 0 || remainingBytes % info.FrameCount != 0)
-                        return false;
-                        
-                    int frameSize = remainingBytes / info.FrameCount;
-                    for (int i = 0; i < info.FrameCount; i++)
+                    if (selfDelimiting)
                     {
-                        info.FrameSizes[i] = frameSize;
+                        if (!TryParseFrameLength(packet, ref offset, out stated)
+                            || (info.FrameCount * stated) + padding > end - offset)
+                            return false;
+                        end = offset + (info.FrameCount * stated) + padding;
                     }
+
+                    int rest = end - offset - padding;
+                    if (rest < 0 || rest % info.FrameCount != 0 || rest / info.FrameCount > MaxFrameSize)
+                        return false;
+                    for (int i = 0; i < info.FrameCount; i++)
+                        info.FrameSizes[i] = rest / info.FrameCount;
                 }
                 break;
         }
-        
+
         info.PayloadOffset = offset;
-        return true;
+        info.PacketSize = end;
+        return GetPacketDuration(info) <= MaxPacketDuration;
     }
-    
+
+    /// <summary>
+    /// The duration of a packet in samples at 48 kHz from its first two bytes, which the first
+    /// stream of a surround packet has as well, or 0.
+    /// </summary>
+    internal static int PacketDuration(ReadOnlySpan<byte> packet)
+    {
+        if (packet.IsEmpty)
+            return 0;
+        var toc = new OpusToc(packet[0]);
+        int frames = toc.FrameCountCode switch { 0 => 1, 1 or 2 => 2, _ => packet.Length > 1 ? packet[1] & 0x3F : 0 };
+        int duration = frames * toc.FrameSamples;
+        return duration <= MaxPacketDuration ? duration : 0;
+    }
+
     /// <summary>
     /// Parses a variable-length frame size.
     /// </summary>

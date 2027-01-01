@@ -49,6 +49,8 @@ public sealed class DtsDecoderAdapter : AudioDecoderAdapterBase
 
     public override int Channels => decoder.ChannelRemap.Length;
 
+    public override ulong ChannelMask => DcaCore.WavMask(decoder.ChannelRemap);
+
     public override void ConfigureAudio(int sampleRate, int channels, int blockAlign = 0,
                                         int bitsPerCodedSample = 0)
     {

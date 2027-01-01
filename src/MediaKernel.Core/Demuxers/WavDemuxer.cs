@@ -254,20 +254,25 @@ public sealed class WavDemuxer : IDisposable
         if (!isInitialized)
             return 0;
 
-        long remaining = dataChunkSize - currentPosition;
-        if (remaining <= 0)
-            return 0;
+        int toRead = (int)Math.Min(buffer.Length, Math.Max(0, dataChunkSize - currentPosition));
 
-        int toRead = (int)Math.Min(buffer.Length, remaining);
-        
         // Align to block boundary
         if (format.BlockAlign > 0)
             toRead = (toRead / format.BlockAlign) * format.BlockAlign;
 
-        if (toRead == 0)
+        return ReadBytes(buffer[..toRead]);
+    }
+
+    /// <summary>Reads on in the data chunk, without regard to where a block ends.</summary>
+    internal int ReadBytes(Span<byte> buffer)
+    {
+        int toRead = (int)Math.Min(buffer.Length, Math.Max(0, dataChunkSize - currentPosition));
+        if (!isInitialized || toRead == 0)
             return 0;
 
-        int bytesRead = inputStream.Read(buffer[..toRead]);
+        // ReadAtLeast, not Read: a short read is not a multiple of anything, and one from a socket
+        // or an unbuffered file put every sample after it across a block boundary.
+        int bytesRead = inputStream.ReadAtLeast(buffer[..toRead], toRead, throwOnEndOfStream: false);
         currentPosition += bytesRead;
 
         return bytesRead;

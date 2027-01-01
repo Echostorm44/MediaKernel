@@ -3,6 +3,7 @@
 
 using System.Globalization;
 using System.Text;
+using System.Xml;
 using System.Xml.Linq;
 
 namespace MediaKernel.Core.Playlist;
@@ -34,6 +35,11 @@ public enum PlaylistFormat
 /// <summary>
 /// Reads and writes playlist files in various formats.
 /// </summary>
+/// <remarks>
+/// A local entry is read as a full path whichever way the file names it, and an entry on a network
+/// as the address in the file. Text that is not the format asked for is an
+/// <see cref="InvalidDataException"/>; a playlist with nothing in it is an empty playlist.
+/// </remarks>
 public static class PlaylistSerializer
 {
     /// <summary>
@@ -64,6 +70,7 @@ public static class PlaylistSerializer
 
     private const string M3UHeader = "#EXTM3U";
     private const string ExtInfPrefix = "#EXTINF:";
+    private const string PlaylistTitlePrefix = "#PLAYLIST:";
     private const string PlsHeader = "[playlist]";
     private static readonly XNamespace XspfNamespace = "http://xspf.org/ns/0/";
 
@@ -72,6 +79,7 @@ public static class PlaylistSerializer
     /// </summary>
     /// <param name="filePath">Path to the playlist file.</param>
     /// <returns>A new Playlist populated with items from the file.</returns>
+    /// <exception cref="InvalidDataException">The file is not a playlist.</exception>
     public static Playlist Load(string filePath)
     {
         ArgumentException.ThrowIfNullOrEmpty(filePath);
@@ -79,19 +87,11 @@ public static class PlaylistSerializer
         if (!File.Exists(filePath))
             throw new FileNotFoundException("Playlist file not found.", filePath);
 
-        var content = File.ReadAllText(filePath);
+        var content = PlaylistText.Decode(File.ReadAllBytes(filePath));
         var format = DetectFormat(content, filePath);
-        var baseDir = Path.GetDirectoryName(filePath) ?? string.Empty;
+        var baseDir = Path.GetDirectoryName(Path.GetFullPath(filePath)) ?? string.Empty;
 
-        return format switch
-        {
-            PlaylistFormat.M3U or PlaylistFormat.M3U8 => ParseM3U(content, baseDir),
-            PlaylistFormat.PLS => ParsePLS(content, baseDir),
-            PlaylistFormat.XSPF => ParseXSPF(content, baseDir),
-            PlaylistFormat.ASX => ParseASX(content, baseDir),
-            PlaylistFormat.WPL => ParseWPL(content, baseDir),
-            _ => throw new NotSupportedException($"Unsupported playlist format: {format}")
-        };
+        return Parse(content, format, baseDir);
     }
 
     /// <summary>
@@ -99,23 +99,31 @@ public static class PlaylistSerializer
     /// </summary>
     /// <param name="stream">Stream containing playlist data.</param>
     /// <param name="format">Format of the playlist data.</param>
-    /// <param name="baseDirectory">Base directory for resolving relative paths.</param>
+    /// <param name="baseDirectory">
+    /// The folder relative entries start from. Without one they are returned as written.
+    /// </param>
     /// <returns>A new Playlist populated with items from the stream.</returns>
+    /// <exception cref="InvalidDataException">The data is not in that format.</exception>
     public static Playlist Load(Stream stream, PlaylistFormat format, string baseDirectory = "")
     {
-        using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
-        var content = reader.ReadToEnd();
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(baseDirectory);
 
-        return format switch
-        {
-            PlaylistFormat.M3U or PlaylistFormat.M3U8 => ParseM3U(content, baseDirectory),
-            PlaylistFormat.PLS => ParsePLS(content, baseDirectory),
-            PlaylistFormat.XSPF => ParseXSPF(content, baseDirectory),
-            PlaylistFormat.ASX => ParseASX(content, baseDirectory),
-            PlaylistFormat.WPL => ParseWPL(content, baseDirectory),
-            _ => throw new NotSupportedException($"Unsupported playlist format: {format}")
-        };
+        using var buffer = new MemoryStream();
+        stream.CopyTo(buffer);
+
+        return Parse(PlaylistText.Decode(buffer.GetBuffer().AsSpan(0, (int)buffer.Length)), format, baseDirectory);
     }
+
+    private static Playlist Parse(string content, PlaylistFormat format, string baseDirectory) => format switch
+    {
+        PlaylistFormat.M3U or PlaylistFormat.M3U8 => ParseM3U(content, baseDirectory),
+        PlaylistFormat.PLS => ParsePLS(content, baseDirectory),
+        PlaylistFormat.XSPF => ParseXSPF(content, baseDirectory),
+        PlaylistFormat.ASX => AsxReader.Read(content, baseDirectory),
+        PlaylistFormat.WPL => ParseWPL(content, baseDirectory),
+        _ => throw new NotSupportedException($"Unsupported playlist format: {format}")
+    };
 
     /// <summary>
     /// Saves a playlist to a file.
@@ -206,7 +214,12 @@ public static class PlaylistSerializer
 
     private static Playlist ParseM3U(string content, string baseDirectory)
     {
+        // Any line of text is an entry, so only what cannot be one tells another kind of file.
+        if (content.Contains('\0') || content.AsSpan().TrimStart().StartsWith("<"))
+            throw new InvalidDataException("This is not an M3U playlist.");
+
         var playlist = new Playlist();
+        var start = new PlaylistBase(baseDirectory);
         var lines = content.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
 
         string? pendingTitle = null;
@@ -214,7 +227,8 @@ public static class PlaylistSerializer
 
         foreach (var rawLine in lines)
         {
-            var line = rawLine.Trim();
+            // Only these: a name may start with another kind of blank.
+            var line = rawLine.Trim(' ', '\t');
 
             if (string.IsNullOrEmpty(line))
                 continue;
@@ -227,23 +241,24 @@ public static class PlaylistSerializer
                     var info = line.AsSpan(ExtInfPrefix.Length);
                     int commaIndex = info.IndexOf(',');
 
-                    if (commaIndex > 0)
+                    if (commaIndex >= 0)
                     {
-                        var durationPart = info[..commaIndex].Trim();
-                        if (int.TryParse(durationPart, out int durationSec))
-                        {
-                            pendingDuration = durationSec * 1000L; // Convert to ms
-                        }
-
+                        pendingDuration = ParseSeconds(info[..commaIndex]);
                         pendingTitle = info[(commaIndex + 1)..].Trim().ToString();
                     }
+                }
+                else if (line.StartsWith(PlaylistTitlePrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    string title = line[PlaylistTitlePrefix.Length..].Trim();
+                    if (title.Length > 0)
+                        playlist.Title = title;
                 }
                 // Skip other comments/directives
                 continue;
             }
 
             // This is a media URI
-            string uri = ResolveUri(line, baseDirectory);
+            string uri = PlaylistLocation.Resolve(line, start);
             var item = new PlaylistItem(uri, pendingTitle ?? string.Empty, pendingDuration);
             playlist.Add(item);
 
@@ -255,9 +270,28 @@ public static class PlaylistSerializer
         return playlist;
     }
 
+    /// <summary>
+    /// The milliseconds in an EXTINF length, which may have a fraction and attributes behind it.
+    /// </summary>
+    /// <returns>0 for the -1 that means a stream, and for anything that is not a length.</returns>
+    private static long ParseSeconds(ReadOnlySpan<char> text)
+    {
+        text = text.Trim();
+        int end = text.IndexOfAny(' ', '\t');
+        if (end >= 0)
+            text = text[..end];
+
+        return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double seconds)
+            && seconds > 0 && seconds < int.MaxValue
+                ? (long)Math.Round(seconds * 1000)
+                : 0;
+    }
+
     private static Playlist ParsePLS(string content, string baseDirectory)
     {
         var playlist = new Playlist();
+        var start = new PlaylistBase(baseDirectory);
+        bool hasHeader = false;
         var lines = content.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
 
         // Parse into a dictionary by entry number
@@ -265,17 +299,21 @@ public static class PlaylistSerializer
 
         foreach (var rawLine in lines)
         {
-            var line = rawLine.Trim();
+            // Only these: a name may start with another kind of blank.
+            var line = rawLine.Trim(' ', '\t');
 
-            if (string.IsNullOrEmpty(line) || line.StartsWith('['))
+            if (line.StartsWith('['))
+            {
+                hasHeader |= line.StartsWith(PlsHeader, StringComparison.OrdinalIgnoreCase);
                 continue;
+            }
 
             int equalsIndex = line.IndexOf('=');
             if (equalsIndex <= 0)
                 continue;
 
             var key = line[..equalsIndex].Trim();
-            var value = line[(equalsIndex + 1)..].Trim();
+            var value = line[(equalsIndex + 1)..].Trim(' ', '\t');
 
             // Extract entry number from key (e.g., File1, Title1, Length1)
             if (TryParseEntryKey(key, "File", out int fileNum))
@@ -301,6 +339,9 @@ public static class PlaylistSerializer
             }
         }
 
+        if (!hasHeader && entries.Count == 0)
+            throw new InvalidDataException($"This is not a PLS playlist: it has no {PlsHeader} section.");
+
         // Create playlist items in order
         foreach (var num in entries.Keys.Order())
         {
@@ -308,7 +349,7 @@ public static class PlaylistSerializer
             if (string.IsNullOrEmpty(entry.File))
                 continue;
 
-            string uri = ResolveUri(entry.File, baseDirectory);
+            string uri = PlaylistLocation.Resolve(entry.File, start);
             var item = new PlaylistItem(uri, entry.Title ?? string.Empty, entry.Duration);
             playlist.Add(item);
         }
@@ -326,26 +367,6 @@ public static class PlaylistSerializer
         return int.TryParse(numPart, out number);
     }
 
-    private static string ResolveUri(string uri, string baseDirectory)
-    {
-        // Check if it's already an absolute path or URL
-        if (Uri.TryCreate(uri, UriKind.Absolute, out _))
-            return uri;
-
-        if (Path.IsPathRooted(uri))
-            return uri;
-
-        // Resolve relative path
-        if (!string.IsNullOrEmpty(baseDirectory))
-        {
-            var resolved = Path.Combine(baseDirectory, uri);
-            if (File.Exists(resolved))
-                return Path.GetFullPath(resolved);
-        }
-
-        return uri;
-    }
-
     private static string GenerateM3U(Playlist playlist, string baseDirectory, bool useRelativePaths, bool extended)
     {
         var builder = new StringBuilder();
@@ -353,6 +374,8 @@ public static class PlaylistSerializer
         if (extended)
         {
             builder.AppendLine(M3UHeader);
+            if (!string.IsNullOrWhiteSpace(playlist.Title))
+                builder.AppendLine(PlaylistTitlePrefix + PlaylistText.OneLine(playlist.Title));
         }
 
         foreach (var item in playlist.Items)
@@ -367,11 +390,10 @@ public static class PlaylistSerializer
                     title = $"{item.Artist} - {title}";
                 }
 
-                builder.AppendLine($"{ExtInfPrefix}{durationSeconds},{title}");
+                builder.AppendLine($"{ExtInfPrefix}{durationSeconds},{PlaylistText.OneLine(title)}");
             }
 
-            string uri = useRelativePaths ? MakeRelativePath(item.Uri, baseDirectory) : item.Uri;
-            builder.AppendLine(uri);
+            builder.AppendLine(PlaylistLocation.ToPlain(item.Uri, baseDirectory, useRelativePaths));
         }
 
         return builder.ToString();
@@ -385,7 +407,7 @@ public static class PlaylistSerializer
         int index = 1;
         foreach (var item in playlist.Items)
         {
-            string uri = useRelativePaths ? MakeRelativePath(item.Uri, baseDirectory) : item.Uri;
+            string uri = PlaylistLocation.ToPlain(item.Uri, baseDirectory, useRelativePaths);
             builder.AppendLine($"File{index}={uri}");
 
             string title = string.IsNullOrEmpty(item.Title) ? Path.GetFileName(item.Uri) : item.Title;
@@ -393,7 +415,7 @@ public static class PlaylistSerializer
             {
                 title = $"{item.Artist} - {title}";
             }
-            builder.AppendLine($"Title{index}={title}");
+            builder.AppendLine($"Title{index}={PlaylistText.OneLine(title)}");
 
             int durationSeconds = (int)(item.DurationMilliseconds / 1000);
             builder.AppendLine($"Length{index}={durationSeconds}");
@@ -407,87 +429,73 @@ public static class PlaylistSerializer
         return builder.ToString();
     }
 
-    private static string MakeRelativePath(string fullPath, string baseDirectory)
-    {
-        if (string.IsNullOrEmpty(baseDirectory))
-            return fullPath;
-
-        try
-        {
-            // Check if it's a URL
-            if (Uri.TryCreate(fullPath, UriKind.Absolute, out var uri) && !uri.IsFile)
-                return fullPath;
-
-            var basePath = Path.GetFullPath(baseDirectory);
-            var filePath = Path.GetFullPath(fullPath);
-
-            // Use Path.GetRelativePath (.NET Core 2.0+)
-            return Path.GetRelativePath(basePath, filePath);
-        }
-        catch
-        {
-            return fullPath;
-        }
-    }
-    
     private static Playlist ParseXSPF(string content, string baseDirectory)
     {
-        var playlist = new Playlist();
-        
-        try
+        XElement root = ParseXml(content, "playlist", "an XSPF");
+        XNamespace ns = root.Name.Namespace;
+        PlaylistBase start = WithXmlBase(root, new PlaylistBase(baseDirectory));
+
+        var playlist = new Playlist { Title = NullIfBlank(root.Element(ns + "title")?.Value) };
+
+        var trackList = root.Element(ns + "trackList");
+        if (trackList == null)
+            return playlist;
+
+        start = WithXmlBase(trackList, start);
+
+        foreach (var track in trackList.Elements(ns + "track"))
         {
-            var doc = XDocument.Parse(content);
-            var root = doc.Root;
-            if (root == null)
-                return playlist;
-            
-            XNamespace ns = root.Name.Namespace ?? XNamespace.None;
-            
-            // Get playlist title if available
-            string? playlistTitle = root.Element(ns + "title")?.Value;
-            if (!string.IsNullOrEmpty(playlistTitle))
+            var location = track.Element(ns + "location");
+            string written = location?.Value.Trim() ?? string.Empty;
+            if (written.Length == 0)
+                continue;
+
+            PlaylistBase from = WithXmlBase(location!, WithXmlBase(track, start));
+            string uri = PlaylistLocation.Resolve(written, from, isReference: true);
+
+            _ = long.TryParse(track.Element(ns + "duration")?.Value, NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out long durationMs);
+
+            playlist.Add(new PlaylistItem(uri, track.Element(ns + "title")?.Value ?? string.Empty, durationMs)
             {
-                // Could store in playlist properties if Playlist class supported it
-            }
-            
-            var trackList = root.Element(ns + "trackList");
-            if (trackList == null)
-                return playlist;
-            
-            foreach (var track in trackList.Elements(ns + "track"))
-            {
-                string? location = track.Element(ns + "location")?.Value;
-                if (string.IsNullOrEmpty(location))
-                    continue;
-                
-                string uri = ResolveUri(location, baseDirectory);
-                string? title = track.Element(ns + "title")?.Value;
-                string? artist = track.Element(ns + "creator")?.Value;
-                string? album = track.Element(ns + "album")?.Value;
-                
-                long durationMs = 0;
-                string? durationStr = track.Element(ns + "duration")?.Value;
-                if (!string.IsNullOrEmpty(durationStr) && long.TryParse(durationStr, out long ms))
-                {
-                    durationMs = ms;
-                }
-                
-                var item = new PlaylistItem(uri, title ?? string.Empty, durationMs)
-                {
-                    Artist = artist,
-                    Album = album
-                };
-                playlist.Add(item);
-            }
+                Artist = track.Element(ns + "creator")?.Value ?? string.Empty,
+                Album = track.Element(ns + "album")?.Value ?? string.Empty
+            });
         }
-        catch
-        {
-            // Return empty playlist on parse error
-        }
-        
+
         return playlist;
     }
-    
+
+    /// <summary>XSPF lets any element say where the relative locations inside it start.</summary>
+    private static PlaylistBase WithXmlBase(XElement element, PlaylistBase from) =>
+        element.Attribute(XNamespace.Xml + "base")?.Value.Trim() is { Length: > 0 } written
+            ? PlaylistLocation.Rebase(written, from, isReference: true)
+            : from;
+
+    private static string? NullIfBlank(string? text) =>
+        string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+
+    /// <summary>
+    /// Parses XML and checks that it is the kind of document asked for.
+    /// </summary>
+    private static XElement ParseXml(string content, string rootName, string kind)
+    {
+        XElement root;
+        try
+        {
+            root = XDocument.Parse(content.TrimStart()).Root!;
+        }
+        catch (XmlException ex)
+        {
+            throw new InvalidDataException($"This is not {kind} playlist: {ex.Message}", ex);
+        }
+
+        return root.Name.LocalName.Equals(rootName, StringComparison.OrdinalIgnoreCase)
+            ? root
+            : throw new InvalidDataException(
+                $"This is not {kind} playlist: its root element is '{root.Name.LocalName}'.");
+    }
+
     private static string GenerateXSPF(Playlist playlist, string baseDirectory, bool useRelativePaths)
     {
         var doc = new XDocument(
@@ -504,24 +512,24 @@ public static class PlaylistSerializer
         // a named playlist and loading it back lost the name - silently, and the reader has
         // always read this element. XSPF requires title to precede trackList.
         if (!string.IsNullOrEmpty(playlist.Title))
-            root.Add(new XElement(XspfNamespace + "title", playlist.Title));
+            root.Add(new XElement(XspfNamespace + "title", PlaylistText.OneLine(playlist.Title)));
 
         var trackList = new XElement(XspfNamespace + "trackList");
         
         foreach (var item in playlist.Items)
         {
-            string uri = useRelativePaths ? MakeRelativePath(item.Uri, baseDirectory) : item.Uri;
+            string uri = PlaylistLocation.ToReference(item.Uri, baseDirectory, useRelativePaths);
             
             var track = new XElement(XspfNamespace + "track",
                 new XElement(XspfNamespace + "location", uri)
             );
             
             if (!string.IsNullOrEmpty(item.Title))
-                track.Add(new XElement(XspfNamespace + "title", item.Title));
+                track.Add(new XElement(XspfNamespace + "title", PlaylistText.OneLine(item.Title)));
             if (!string.IsNullOrEmpty(item.Artist))
-                track.Add(new XElement(XspfNamespace + "creator", item.Artist));
+                track.Add(new XElement(XspfNamespace + "creator", PlaylistText.OneLine(item.Artist)));
             if (!string.IsNullOrEmpty(item.Album))
-                track.Add(new XElement(XspfNamespace + "album", item.Album));
+                track.Add(new XElement(XspfNamespace + "album", PlaylistText.OneLine(item.Album)));
             if (item.DurationMilliseconds > 0)
                 track.Add(new XElement(XspfNamespace + "duration", item.DurationMilliseconds));
             
@@ -562,211 +570,39 @@ public static class PlaylistSerializer
     }
     
     /// <summary>
-    /// Parses an ASX (Advanced Stream Redirector) playlist.
-    /// </summary>
-    private static Playlist ParseASX(string content, string baseDirectory)
-    {
-        var playlist = new Playlist();
-        
-        try
-        {
-            // ASX files may have uppercase tags or other quirks - normalize
-            var doc = XDocument.Parse(content);
-            var root = doc.Root;
-            
-            if (root == null)
-                return playlist;
-            
-            // Extract base URL if present
-            string baseUrl = string.Empty;
-            var baseElement = FindElementIgnoreCase(root, "BASE");
-            if (baseElement != null)
-            {
-                baseUrl = GetAttributeIgnoreCase(baseElement, "HREF") ?? string.Empty;
-            }
-            
-            // Extract global title
-            var titleElement = FindElementIgnoreCase(root, "TITLE");
-            if (titleElement != null)
-            {
-                playlist.Title = titleElement.Value.Trim();
-            }
-            
-            // Parse entries
-            foreach (var entry in FindElementsIgnoreCase(root, "ENTRY"))
-            {
-                var refElement = FindElementIgnoreCase(entry, "REF");
-                if (refElement == null)
-                    continue;
-                
-                var href = GetAttributeIgnoreCase(refElement, "HREF");
-                if (string.IsNullOrEmpty(href))
-                    continue;
-                
-                // Resolve path
-                string resolvedPath = ResolveAsxPath(href, baseUrl, baseDirectory);
-                
-                // Extract metadata first
-                string? itemTitle = null;
-                string? itemArtist = null;
-                long itemDuration = 0;
-                
-                var entryTitle = FindElementIgnoreCase(entry, "TITLE");
-                if (entryTitle != null)
-                    itemTitle = entryTitle.Value.Trim();
-                
-                var author = FindElementIgnoreCase(entry, "AUTHOR");
-                if (author != null)
-                    itemArtist = author.Value.Trim();
-                
-                var duration = FindElementIgnoreCase(entry, "DURATION");
-                if (duration != null)
-                {
-                    var durationValue = GetAttributeIgnoreCase(duration, "VALUE") ?? duration.Value;
-                    if (TryParseAsxDuration(durationValue, out long durationMs))
-                        itemDuration = durationMs;
-                }
-                
-                // Create item with constructor
-                var item = new PlaylistItem(resolvedPath, itemTitle ?? string.Empty, itemDuration);
-                if (!string.IsNullOrEmpty(itemArtist))
-                    item.Artist = itemArtist;
-                
-                playlist.Add(item);
-            }
-        }
-        catch
-        {
-            // Failed to parse as XML - return empty playlist
-        }
-        
-        return playlist;
-    }
-    
-    private static string ResolveAsxPath(string href, string baseUrl, string baseDirectory)
-    {
-        // If it's already an absolute URL, use it directly
-        if (Uri.TryCreate(href, UriKind.Absolute, out _))
-            return href;
-        
-        // Try combining with base URL
-        if (!string.IsNullOrEmpty(baseUrl))
-        {
-            if (Uri.TryCreate(new Uri(baseUrl), href, out var combinedUri))
-                return combinedUri.ToString();
-        }
-        
-        // Try as local path
-        if (!string.IsNullOrEmpty(baseDirectory))
-        {
-            var fullPath = Path.Combine(baseDirectory, href.Replace('/', Path.DirectorySeparatorChar));
-            if (File.Exists(fullPath))
-                return fullPath;
-        }
-        
-        return href;
-    }
-    
-    private static bool TryParseAsxDuration(string value, out long milliseconds)
-    {
-        milliseconds = 0;
-        
-        if (string.IsNullOrEmpty(value))
-            return false;
-        
-        // Format: HH:MM:SS.mmm or HH:MM:SS
-        var parts = value.Trim().Split(':');
-        if (parts.Length < 2)
-            return false;
-        
-        try
-        {
-            int hours = 0;
-            int minutes = 0;
-            double seconds = 0;
-            
-            if (parts.Length == 3)
-            {
-                hours = int.Parse(parts[0]);
-                minutes = int.Parse(parts[1]);
-                seconds = double.Parse(parts[2], CultureInfo.InvariantCulture);
-            }
-            else if (parts.Length == 2)
-            {
-                minutes = int.Parse(parts[0]);
-                seconds = double.Parse(parts[1], CultureInfo.InvariantCulture);
-            }
-            
-            milliseconds = (long)((hours * 3600 + minutes * 60 + seconds) * 1000);
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-    
-    /// <summary>
     /// Parses a WPL (Windows Media Player Playlist) file.
     /// WPL uses SMIL-like XML structure.
     /// </summary>
     private static Playlist ParseWPL(string content, string baseDirectory)
     {
+        XElement root = ParseXml(content, "smil", "a WPL");
+        var start = new PlaylistBase(baseDirectory);
         var playlist = new Playlist();
-        
-        try
+
+        // Extract title from head/title
+        if (FindElementIgnoreCase(root, "head") is { } head
+            && FindElementIgnoreCase(head, "title") is { } title)
         {
-            var doc = XDocument.Parse(content);
-            var root = doc.Root;
-            
-            if (root == null)
-                return playlist;
-            
-            // Extract title from head/title
-            var head = FindElementIgnoreCase(root, "head");
-            if (head != null)
-            {
-                var title = FindElementIgnoreCase(head, "title");
-                if (title != null)
-                    playlist.Title = title.Value.Trim();
-            }
-            
-            // Find the seq element containing media items
-            var body = FindElementIgnoreCase(root, "body");
-            if (body == null)
-                return playlist;
-            
-            var seq = FindElementIgnoreCase(body, "seq");
-            if (seq == null)
-                return playlist;
-            
-            // Parse media elements
-            foreach (var media in FindElementsIgnoreCase(seq, "media"))
-            {
-                var src = GetAttributeIgnoreCase(media, "src");
-                if (string.IsNullOrEmpty(src))
-                    continue;
-                
-                // Resolve path
-                string resolvedPath = src;
-                if (!Path.IsPathRooted(src) && !Uri.TryCreate(src, UriKind.Absolute, out _))
-                {
-                    if (!string.IsNullOrEmpty(baseDirectory))
-                        resolvedPath = Path.Combine(baseDirectory, src.Replace('/', Path.DirectorySeparatorChar));
-                }
-                
-                var item = new PlaylistItem(resolvedPath);
-                playlist.Add(item);
-            }
+            playlist.Title = title.Value.Trim();
         }
-        catch
+
+        // Find the seq element containing media items
+        if (FindElementIgnoreCase(root, "body") is not { } body
+            || FindElementIgnoreCase(body, "seq") is not { } seq)
         {
-            // Failed to parse - return empty playlist
+            return playlist;
         }
-        
+
+        foreach (var media in FindElementsIgnoreCase(seq, "media"))
+        {
+            var src = GetAttributeIgnoreCase(media, "src");
+            if (!string.IsNullOrEmpty(src))
+                playlist.Add(new PlaylistItem(PlaylistLocation.Resolve(src, start)));
+        }
+
         return playlist;
     }
-    
+
     // Helper methods for case-insensitive XML parsing
     private static XElement? FindElementIgnoreCase(XElement parent, string name)
     {

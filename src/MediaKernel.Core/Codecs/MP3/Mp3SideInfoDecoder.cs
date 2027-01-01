@@ -263,16 +263,32 @@ public ref struct Mp3BitReader
     {
         if (count == 0)
             return 0;
-        
-        int result = 0;
-        
-        // Read bit by bit for simplicity (can optimize later)
-        for (int i = 0; i < count; i++)
-        {
-            result = (result << 1) | (ReadBit() ? 1 : 0);
-        }
-        
+
+        int result = (int)(Peek32() >> (32 - count));
+        bitPosition += count;
         return result;
+    }
+
+    /// <summary>
+    /// The next 25 bits or more, from the top of the word down, without moving on. Past the end
+    /// they are zero, as FFmpeg's padding is.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal readonly uint Peek32()
+    {
+        int at = bitPosition >> 3;
+        uint word = (uint)at <= (uint)data.Length && data.Length - at >= 4
+            ? System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(data[at..])
+            : PeekNearEnd(at);
+        return word << (bitPosition & 7);
+    }
+
+    private readonly uint PeekNearEnd(int at)
+    {
+        uint word = 0;
+        for (int i = 0; i < 4; i++)
+            word = (word << 8) | (at + i < data.Length ? data[at + i] : 0u);
+        return word;
     }
     
     /// <summary>

@@ -68,6 +68,12 @@ x265 - https://bitbucket.org/multicoreware/x265
     SharpImage contains a translation of it, which puts it in the distributed
     whole and is the reason this project is GPL rather than LGPL.
 
+Sonic - https://github.com/waywardgeek/sonic
+    Apache-2.0 (http://www.apache.org/licenses/LICENSE-2.0). Copyright 2010
+    Bill Cox. Playing speech faster or slower at the same pitch, in
+    Audio/SpeechTempo.cs, which is a changed translation of sonic.c and says
+    in its comments what was changed.
+
 Xiph.Org Foundation - https://xiph.org/
     BSD-3-Clause. FLAC, Vorbis, Opus and Speex formats and reference behaviour.
 

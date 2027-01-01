@@ -53,6 +53,9 @@ public sealed class DsfDemuxer
     private long dataSize;
     private long dataOffset;
 
+    /// <summary>Where the samples begin and end, in bytes.</summary>
+    public (long Start, long End) DataRegion => (dataOffset, dataEnd);
+
     private int channels;
     private int sampleRate;
     private int blockAlign;

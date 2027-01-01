@@ -98,9 +98,14 @@ public sealed class AacDemuxer : IDisposable
     private long _streamLength;
     private AdtsHeader _firstFrameHeader;
     private long _currentPts;
+    private long _clockBaseTicks;
+    private long _clockSamples;
     private long _frameDurationTicks;
     private int _frameCount;
     private long _dataStartPosition;
+
+    /// <summary>Where the first frame begins, in bytes.</summary>
+    public long DataStart => _dataStartPosition;
     private byte[] _readBuffer = new byte[4096];
     private bool _disposed;
     
@@ -268,7 +273,7 @@ public sealed class AacDemuxer : IDisposable
                 _stream.Position = _dataStartPosition;
             }
             
-            _currentPts = 0;
+            RestartClock(0);
             _frameCount = 0;
             
             return true;
@@ -285,60 +290,26 @@ public sealed class AacDemuxer : IDisposable
     /// <returns>The demuxer packet containing frame data, or null at end of stream.</returns>
     public DemuxerPacket? ReadFrame()
     {
-        // ReadAtLeast, not Read: a socket returns short reads at any point, and treating one
-        // as end of stream truncated a live stream at the first metadata boundary.
-        // Read frame header (7 bytes minimum, 9 with CRC)
-        int bytesRead = _stream.ReadAtLeast(_readBuffer.AsSpan(0, 9), 9, throwOnEndOfStream: false);
-        if (bytesRead < 7)
+        if (ReadFully(_readBuffer.AsSpan(0, FixedHeaderBytes)) < FixedHeaderBytes)
             return null;
-        
-        // Find sync if needed
-        int attempts = 0;
-        while (!AdtsParser.HasSyncWord(_readBuffer.AsSpan(0, Math.Min(2, bytesRead))) && attempts < 1000)
-        {
-            // Shift buffer and read more
-            int syncOffset = FindAdtsSync(_readBuffer.AsSpan(0, bytesRead));
-            if (syncOffset > 0)
-            {
-                // Move to sync position
-                Array.Copy(_readBuffer, syncOffset, _readBuffer, 0, bytesRead - syncOffset);
-                int additional = _stream.ReadAtLeast(_readBuffer.AsSpan(bytesRead - syncOffset, syncOffset), syncOffset, throwOnEndOfStream: false);
-                if (additional < syncOffset && bytesRead - syncOffset < 7)
-                    return null;
-                bytesRead = bytesRead - syncOffset + additional;
-            }
-            else
-            {
-                // Read fresh data
-                bytesRead = _stream.ReadAtLeast(_readBuffer.AsSpan(0, 9), 9, throwOnEndOfStream: false);
-                if (bytesRead < 7)
-                    return null;
-            }
-            attempts++;
-        }
-        
-        if (bytesRead < 2 || !AdtsParser.HasSyncWord(_readBuffer.AsSpan(0, 2)))
+
+        // Bytes that are not a header are damage, not the end of the stream. This gave up on the
+        // first header that did not parse, so one bad frame ended the file or the station there.
+        if ((!AdtsParser.TryParseHeader(_readBuffer, out var header)
+             || !header.IsValid || header.SampleRate != _firstFrameHeader.SampleRate)
+            && !Resynchronise(out header))
             return null;
-        
-        // Parse header
-        if (!AdtsParser.TryParseHeader(_readBuffer.AsSpan(0, 7), out var header))
-            return null;
-        
+
         // Ensure buffer is large enough for the full frame
         if (_readBuffer.Length < header.FrameLength)
         {
             Array.Resize(ref _readBuffer, header.FrameLength);
         }
-        
-        // Read remaining bytes of the frame
-        int bytesNeeded = header.FrameLength - bytesRead;
-        if (bytesNeeded > 0)
-        {
-            int remaining = _stream.ReadAtLeast(_readBuffer.AsSpan(bytesRead, bytesNeeded), bytesNeeded, throwOnEndOfStream: false);
-            if (remaining < bytesNeeded)
-                return null;
-        }
-        
+
+        int rest = header.FrameLength - FixedHeaderBytes;
+        if (ReadFully(_readBuffer.AsSpan(FixedHeaderBytes, rest)) < rest)
+            return null;
+
         // The frame goes out as a window onto the read buffer rather than a copy: see the
         // lifetime note on DemuxerPacket.Data. The copy cost about a kilobyte of garbage per
         // packet, which over an hour of playback is a great deal of collector work for a
@@ -347,19 +318,139 @@ public sealed class AacDemuxer : IDisposable
         
         long pts = _currentPts;
         
-        _currentPts += _frameDurationTicks;
+        // From the running sample count. A 1024-sample frame at 44.1 kHz is 232199.54 ticks, and
+        // adding 232199 for each one put the clock 3 ms behind the audio every hour.
+        _clockSamples += 1024L * (header.RawDataBlocksInFrame + 1);
+        _currentPts = _clockBaseTicks
+                    + _clockSamples * TimeSpan.TicksPerSecond / _firstFrameHeader.SampleRate;
         _frameCount++;
         
         return new DemuxerPacket(
             trackId: 0,
             presentationTimestamp: pts,
             decodeTimestamp: pts,
-            duration: _frameDurationTicks,
+            duration: _currentPts - pts,
             isKeyframe: true,  // All audio frames are keyframes
             data: frameData
         );
     }
     
+    /// <summary>The part of an ADTS header that is always there; a CRC may follow it.</summary>
+    private const int FixedHeaderBytes = 7;
+
+    /// <summary>Room for a chain of the longest frames a 13-bit length can state.</summary>
+    private const int AheadBytes = 32 * 1024;
+
+    private byte[] _ahead = [];
+    private int _aheadPos;
+    private int _aheadEnd;
+
+    /// <summary>How many times <see cref="ReadFrame"/> found something that was not a frame.</summary>
+    public int ResyncCount { get; private set; }
+
+    /// <summary>Fills <paramref name="destination"/> from what was read ahead, then the stream.</summary>
+    private int ReadFully(Span<byte> destination)
+    {
+        int taken = Math.Min(destination.Length, _aheadEnd - _aheadPos);
+        _ahead.AsSpan(_aheadPos, taken).CopyTo(destination);
+        _aheadPos += taken;
+
+        // ReadAtLeast, not Read: a socket returns short reads at any point, and treating one
+        // as end of stream truncated a live stream at the first metadata boundary.
+        return taken == destination.Length
+            ? taken
+            : taken + _stream.ReadAtLeast(destination[taken..], destination.Length - taken,
+                                          throwOnEndOfStream: false);
+    }
+
+    /// <summary>
+    /// Finds the next run of frames after the bytes in the read buffer turned out not to start
+    /// one, leaving its header there and what follows it ready to be read.
+    /// </summary>
+    /// <returns>False when the stream ends first, which trailing tags lead to as well.</returns>
+    private bool Resynchronise(out AdtsHeader header)
+    {
+        ResyncCount++;
+
+        if (_ahead.Length == 0)
+            _ahead = new byte[AheadBytes];
+
+        // The bytes already read go back on the front: the real frame may start inside them.
+        int held = _aheadEnd - _aheadPos;
+        _ahead.AsSpan(_aheadPos, held).CopyTo(_ahead.AsSpan(FixedHeaderBytes));
+        _readBuffer.AsSpan(0, FixedHeaderBytes).CopyTo(_ahead);
+        _aheadPos = 0;
+        _aheadEnd = held + FixedHeaderBytes;
+        bool ended = false;
+
+        while (true)
+        {
+            // A chain needs its frames in hand before it proves anything, except at the end.
+            while (!ended && _aheadEnd - _aheadPos < AheadBytes / 2)
+            {
+                held = _aheadEnd - _aheadPos;
+                _ahead.AsSpan(_aheadPos, held).CopyTo(_ahead);
+                _aheadPos = 0;
+                _aheadEnd = held;
+
+                int read = _stream.Read(_ahead, held, AheadBytes / 2 - held);
+                ended = read <= 0;
+                _aheadEnd += Math.Max(0, read);
+
+                // Three frames in a row settle it without waiting for more of a live stream.
+                if (TryFindRun(requireWholeRun: true, out header))
+                    return true;
+            }
+
+            if (TryFindRun(requireWholeRun: !ended, out header))
+                return true;
+            if (ended)
+                return false;
+
+            // Nothing in all of that. Keep what a frame could still start in.
+            _aheadPos = Math.Max(_aheadPos, _aheadEnd - AheadBytes / 4);
+        }
+    }
+
+    private bool TryFindRun(bool requireWholeRun, out AdtsHeader header)
+    {
+        for (int at = _aheadPos; at + FixedHeaderBytes <= _aheadEnd; at++)
+        {
+            var candidate = _ahead.AsSpan(at, _aheadEnd - at);
+            if (!AdtsParser.TryParseHeader(candidate, out header) || !header.IsValid
+                || header.SampleRate != _firstFrameHeader.SampleRate)
+                continue;
+
+            int offset = 0, frames = 0;
+            while (frames < SyncChainFrames
+                   && AdtsParser.TryParseHeader(candidate[offset..], out var link)
+                   && link.IsValid && link.SampleRate == header.SampleRate)
+            {
+                frames++;
+                offset += link.FrameLength;
+                if (offset + FixedHeaderBytes > candidate.Length)
+                    break;
+            }
+
+            bool ranOut = offset + FixedHeaderBytes > candidate.Length;
+            if (frames < SyncChainFrames && (requireWholeRun || !ranOut))
+                continue;
+
+            candidate[..FixedHeaderBytes].CopyTo(_readBuffer);
+            _aheadPos = at + FixedHeaderBytes;
+            return true;
+        }
+
+        header = default;
+        return false;
+    }
+
+    private void RestartClock(long ticks)
+    {
+        _currentPts = _clockBaseTicks = ticks;
+        _clockSamples = 0;
+    }
+
     /// <summary>
     /// Seeks to a position in the stream.
     /// </summary>
@@ -370,6 +461,8 @@ public sealed class AacDemuxer : IDisposable
         if (!_stream.CanSeek)
             return SeekResult.Failed("Stream is not seekable");
         
+        _aheadPos = _aheadEnd = 0;
+
         // AAC is typically CBR at the frame level (same samples/frame)
         // Calculate approximate position based on timestamp ratio
         if (Duration > TimeSpan.Zero)
@@ -399,7 +492,7 @@ public sealed class AacDemuxer : IDisposable
             else
             {
                 _stream.Position = _dataStartPosition;
-                _currentPts = 0;
+                RestartClock(0);
                 return SeekResult.Failed("Could not find sync after seek");
             }
         }
@@ -408,7 +501,7 @@ public sealed class AacDemuxer : IDisposable
             ArrayPool<byte>.Shared.Return(buffer);
         }
         
-        _currentPts = timestamp.Ticks;
+        RestartClock(timestamp.Ticks);
         return SeekResult.Succeeded(_currentPts, isApproximate: true);
     }
     
@@ -523,40 +616,71 @@ public sealed class AacDemuxer : IDisposable
         return true;
     }
     
+    /// <summary>
+    /// A file small enough to walk without anyone noticing: a five-minute track at 128 kbps.
+    /// </summary>
+    private const long WalkIsCheapBelow = 5 * 1024 * 1024;
+
+    /// <summary>
+    /// Whether <see cref="Duration"/> is a guess from the size of the first frames. ADTS has no
+    /// header to state a length in, so only counting the frames gives the real one.
+    /// </summary>
+    public bool DurationIsEstimated { get; private set; }
+
+    /// <summary>Count every frame however large the file is, instead of estimating.</summary>
+    public bool CountFramesWhenUndeclared { get; init; }
+
     private void EstimateDuration(ReadOnlySpan<byte> initialData, int dataLength, int startOffset)
     {
         if (_streamLength <= 0 || _firstFrameHeader.SampleRate <= 0)
             return;
-        
-        // Count frames in initial probe data to estimate average frame size
+
+        long audioDataSize = _streamLength - _dataStartPosition;
+
+        if (CountFramesWhenUndeclared || audioDataSize <= WalkIsCheapBelow)
+        {
+            Duration = TimeSpan.FromTicks(CountSamples() * TimeSpan.TicksPerSecond
+                                          / _firstFrameHeader.SampleRate);
+            return;
+        }
+
+        // The mean size of the first frames, which is all that has been read.
         int frameCount = 0;
         int totalBytes = 0;
         int offset = startOffset;
-        
-        while (offset + 7 < dataLength && frameCount < 50)
+
+        while (offset + FixedHeaderBytes < dataLength
+               && AdtsParser.TryParseHeader(initialData[offset..], out var header))
         {
-            if (AdtsParser.TryParseHeader(initialData[offset..], out var header))
-            {
-                frameCount++;
-                totalBytes += header.FrameLength;
-                offset += header.FrameLength;
-            }
-            else
-            {
-                break;
-            }
+            frameCount += header.RawDataBlocksInFrame + 1;
+            totalBytes += header.FrameLength;
+            offset += header.FrameLength;
         }
-        
+
         if (frameCount > 0)
         {
-            double avgFrameSize = (double)totalBytes / frameCount;
-            long audioDataSize = _streamLength - _dataStartPosition;
-            double estimatedFrames = audioDataSize / avgFrameSize;
-            double samplesTotal = estimatedFrames * 1024;  // 1024 samples per AAC frame
-            Duration = TimeSpan.FromSeconds(samplesTotal / _firstFrameHeader.SampleRate);
+            double estimatedFrames = audioDataSize * (double)frameCount / totalBytes;
+            Duration = TimeSpan.FromSeconds(estimatedFrames * 1024 / _firstFrameHeader.SampleRate);
+            DurationIsEstimated = true;
         }
     }
-    
+
+    /// <summary>Samples in the whole file, by reading it exactly as playback will.</summary>
+    private long CountSamples()
+    {
+        _stream.Position = _dataStartPosition;
+        RestartClock(0);
+
+        while (ReadFrame() is not null)
+        {
+        }
+
+        long samples = _clockSamples;
+        _aheadPos = _aheadEnd = 0;
+        ResyncCount = 0;
+        return samples;
+    }
+
     private static string GetProfileName(AudioObjectType profile)
     {
         return profile switch

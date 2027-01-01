@@ -304,7 +304,8 @@ public static class AsfTagWriter
     }
 
     public static byte[] BuildExtendedContentDescription(
-        IEnumerable<KeyValuePair<string, string>> entries)
+        IEnumerable<KeyValuePair<string, string>> entries,
+        IEnumerable<KeyValuePair<string, uint>>? dwordEntries = null)
     {
         ArgumentNullException.ThrowIfNull(entries);
 
@@ -334,6 +335,38 @@ public static class AsfTagWriter
             count++;
         }
 
+        // THE ONE PLACE A NON-STRING TYPE IS WRITTEN, and it is written because the field's only
+        // consumer insists on it. ffmpeg writes every descriptor as a string - `avio_wl16(pb, 0)`
+        // at asfenc.c:580 - and so does everything above. WM/SharedUserRating is the exception:
+        // Windows writes it as a DWORD and Explorer and Windows Media Player read the stars from
+        // that type, so a string-typed one round-trips through our own reader and shows nothing
+        // where the user expects it. Our ASF reader renders every numeric descriptor as a decimal
+        // string on the way in, so this reads back exactly as a string-typed one would.
+        foreach ((string name, uint value) in
+                 dwordEntries ?? Enumerable.Empty<KeyValuePair<string, uint>>())
+        {
+            if (string.IsNullOrEmpty(name))
+                continue;
+
+            byte[] nameBytes = Utf16WithTerminator(name);
+
+            BinaryPrimitives.WriteUInt16LittleEndian(field, (ushort)nameBytes.Length);
+            payload.Write(field);
+            payload.Write(nameBytes);
+
+            BinaryPrimitives.WriteUInt16LittleEndian(field, DwordType);
+            payload.Write(field);
+
+            BinaryPrimitives.WriteUInt16LittleEndian(field, sizeof(uint));
+            payload.Write(field);
+
+            Span<byte> dword = stackalloc byte[sizeof(uint)];
+            BinaryPrimitives.WriteUInt32LittleEndian(dword, value);
+            payload.Write(dword);
+
+            count++;
+        }
+
         byte[] body = payload.ToArray();
         byte[] block = new byte[ObjectHeaderBytes + 2 + body.Length];
 
@@ -341,6 +374,91 @@ public static class AsfTagWriter
         BinaryPrimitives.WriteUInt16LittleEndian(
             block.AsSpan(ObjectHeaderBytes, 2), (ushort)count);
         body.CopyTo(block, ObjectHeaderBytes + 2);
+
+        return block;
+    }
+
+    /// <summary>The field a descriptor feeds, which is <see cref="ToAsfName"/> backwards.</summary>
+    internal static string FieldOf(string name)
+    {
+        foreach ((string asf, string generic) in MetadataConv)
+        {
+            if (string.Equals(name, asf, StringComparison.Ordinal))
+                return generic;
+        }
+
+        return name;
+    }
+
+    /// <summary>One string descriptor, as the extended content description stores it.</summary>
+    internal static AsfDescriptor Descriptor(string name, string value)
+    {
+        byte[] block = BuildExtendedContentDescription(
+            [new KeyValuePair<string, string>(name, value)], null);
+        return new AsfDescriptor(name, block[(ObjectHeaderBytes + 2)..]);
+    }
+
+    /// <summary>The descriptors of an extended content description, each with its own bytes.</summary>
+    internal static List<AsfDescriptor> ReadDescriptors(ReadOnlySpan<byte> block)
+    {
+        var descriptors = new List<AsfDescriptor>();
+
+        if (block.Length < ObjectHeaderBytes + 2)
+            return descriptors;
+
+        int count = BinaryPrimitives.ReadUInt16LittleEndian(block[ObjectHeaderBytes..]);
+        int at = ObjectHeaderBytes + 2;
+
+        for (int i = 0; i < count; i++)
+        {
+            int start = at;
+
+            if (at + 2 > block.Length)
+                throw Truncated(i);
+
+            // An odd length is one that broken lavf versions wrote a byte short, as the reader says.
+            int nameLength = BinaryPrimitives.ReadUInt16LittleEndian(block[at..]);
+            nameLength += nameLength & 1;
+            at += 2 + nameLength;
+
+            if (at + 4 > block.Length)
+                throw Truncated(i);
+
+            int type = BinaryPrimitives.ReadUInt16LittleEndian(block[at..]);
+            int valueLength = BinaryPrimitives.ReadUInt16LittleEndian(block[(at + 2)..]);
+            at += 4 + valueLength + (type == UnicodeStringType ? valueLength & 1 : 0);
+
+            if (at > block.Length)
+                throw Truncated(i);
+
+            string name = Encoding.Unicode.GetString(block.Slice(start + 2, nameLength)).TrimEnd('\0');
+            descriptors.Add(new AsfDescriptor(name, block[start..at].ToArray()));
+        }
+
+        return descriptors;
+
+        static InvalidDataException Truncated(int index) => new(
+            $"Descriptor {index} of the extended content description runs past the end of it, so " +
+            "what follows cannot be carried into a new one. The file has not been modified.");
+    }
+
+    /// <summary>An extended content description made of descriptors already in their stored form.</summary>
+    internal static byte[] BuildExtendedContentDescription(List<AsfDescriptor> descriptors)
+    {
+        if (descriptors.Count > ushort.MaxValue)
+            throw new InvalidDataException("An ASF file has room to count 65,535 descriptors.");
+
+        byte[] block = new byte[ObjectHeaderBytes + 2 + descriptors.Sum(d => d.Bytes.Length)];
+        WriteObjectHeader(block, ExtendedContentHeaderGuid, block.Length);
+        BinaryPrimitives.WriteUInt16LittleEndian(
+            block.AsSpan(ObjectHeaderBytes, 2), (ushort)descriptors.Count);
+
+        int at = ObjectHeaderBytes + 2;
+        foreach (AsfDescriptor descriptor in descriptors)
+        {
+            descriptor.Bytes.CopyTo(block, at);
+            at += descriptor.Bytes.Length;
+        }
 
         return block;
     }
@@ -448,6 +566,18 @@ public static class AsfTagWriter
     private const int ObjectHeaderBytes = 24;      // 16 of GUID, 8 of size
     private const ushort UnicodeStringType = 0;    // ASF's value type for a string
     private const ushort ByteArrayType = 1;        // and for a picture, which is not text
+
+    // ASF's 32-bit integer type, read by AsfMetadata as AsfDword = 3. The only non-string type
+    // written here, and only for WM/SharedUserRating - see BuildExtendedContentDescription.
+    private const ushort DwordType = 3;
+
+    /// <summary>
+    /// The descriptor name ASF carries a rating under, spelled once. The same string
+    /// <c>MovTagWriter.SharedUserRatingName</c> holds for the MP4 Xtra atom, because it is the
+    /// same field in two containers and a second spelling of it would be a second chance to get
+    /// it wrong.
+    /// </summary>
+    public const string SharedUserRatingName = "WM/SharedUserRating";
 
     /// <summary>
     /// ff_asf_metadata_header (asf_tags.c:102), the Metadata Object's GUID.

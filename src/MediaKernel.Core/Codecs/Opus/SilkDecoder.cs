@@ -60,6 +60,11 @@ internal class SilkDecoder
 
     private readonly SilkFrame[] frame = [new SilkFrame(), new SilkFrame()];
     private readonly float[] prevStereoWeights = new float[2];
+
+    // Working memory of DecodeFrame.
+    private readonly float[] lpcLeadin = new float[16];
+    private readonly float[] lpcBody = new float[16];
+    private readonly float[] residual = new float[SilkMaxLag + SilkTables.SilkHistory];
     private readonly float[] stereoWeights = new float[2];
     private int prevCodedChannels;
 
@@ -567,9 +572,9 @@ internal class SilkDecoder
         int frameNum, int channel, int codedChannels,
         int active, int active1, bool redundant)
     {
-        float[] lpcLeadin = new float[16];
-        float[] lpcBody = new float[16];
-        float[] residual = new float[SilkMaxLag + SilkTables.SilkHistory];
+        Array.Clear(lpcLeadin);
+        Array.Clear(lpcBody);
+        Array.Clear(residual);
         bool hasLpcLeadin;
         float ltpScale;
 

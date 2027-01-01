@@ -57,6 +57,88 @@ public sealed class MediaMetadata
 
     /// <summary>The language the work is performed in, preferably ISO 639-2.</summary>
     public string? Language { get; set; }
+
+    /// <summary>
+    /// Beats per minute, exactly as the file states it, including values that cannot be a tempo.
+    /// </summary>
+    /// <remarks>
+    /// NO CONTAINER AGREES WITH ANOTHER ON THE NAME AND libavformat NORMALISES NONE OF THEM.
+    /// ID3v2 spells it TBPM and has no conversion entry, so it arrives as the frame id itself;
+    /// a Vorbis comment and an APE item both say BPM; ASF says WM/BeatsPerMinute; and MP4's
+    /// `tmpo` atom is a third thing ffmpeg writes and cannot read - movenc.c has
+    /// mov_write_tmpo_tag, mov.c's table has no entry for it.
+    ///
+    /// NOT VALIDATED, AND THAT IS THE POINT. Three of the user's 6,386 MP3s carry a TBPM, and
+    /// their values are 900, 0 and 0. 900 is not a tempo any of those tracks has, and 0 means
+    /// "nobody filled this in" rather than a tempo of zero. Both are carried through: a reader
+    /// that rejects implausible values hides what the file says, and whether to show "900 BPM"
+    /// is a decision for whatever is displaying it. Null means the file stated nothing; 0 means
+    /// the file stated zero, and the two are not the same fact.
+    /// </remarks>
+    public int? Bpm { get; set; }
+
+    /// <summary>
+    /// The grouping - a section a track belongs to within a larger work.
+    /// </summary>
+    /// <remarks>
+    /// TWO ID3v2 FRAMES MEAN THIS AND libavformat ONLY KNOWS ONE. TIT1 is the specification's
+    /// "content group description" and ffmpeg maps it to <c>grouping</c>; GRP1 is what iTunes
+    /// actually writes and ffmpeg has no entry for it, so it arrives spelled GRP1. Both are read
+    /// here, with the canonical name winning. MP4 says ©grp and ASF says
+    /// WM/ContentGroupDescription; a Vorbis comment and an APE item say GROUPING.
+    /// </remarks>
+    public string? Grouping { get; set; }
+
+    /// <summary>
+    /// Whether the file says it is part of a compilation.
+    /// </summary>
+    /// <remarks>
+    /// Nullable because absent and false are different facts and iTunes relies on the difference:
+    /// its own guidance is to write 1 or delete the field rather than write 0. A caller grouping
+    /// an album by album artist needs "this file declines to say" to behave like the default and
+    /// "this file says no" to behave like a stated no.
+    ///
+    /// ID3v2 spells it TCMP (TCP in v2.2) and ffmpeg maps both to <c>compilation</c>; MP4's cpil
+    /// arrives as the same canonical name, so those two agree for once. ASF says
+    /// WM/IsCompilation as a VT_BOOL; a Vorbis comment and an APE item say COMPILATION. The
+    /// stated values are not consistent across writers, so 1/true/yes and 0/false/no are all
+    /// accepted and anything else leaves the field unset rather than guessing.
+    /// </remarks>
+    public bool? Compilation { get; set; }
+
+    /// <summary>The title as it should sort - "Eagles, The" for "The Eagles" and so on.</summary>
+    /// <remarks>
+    /// THE SORT FIELDS ARE WHERE libavformat'S CANONICAL NAMES DISAGREE WITH THEMSELVES, which
+    /// is the one thing about this group that a single mapping would get wrong. ID3v2's table
+    /// gives <c>title-sort</c>, <c>artist-sort</c> and <c>album-sort</c>; mov.c's table gives
+    /// <c>sort_name</c>, <c>sort_artist</c> and <c>sort_album</c>. A hyphen suffix against an
+    /// underscore prefix, and "title" against "name", for the same field - so a reader that
+    /// knows one spelling silently reads nothing from half the containers.
+    ///
+    /// And two of the five have no canonical name at all: ID3v2's TSO2 (album artist) and TSOC
+    /// (composer) are in neither of ffmpeg's conversion tables, so they arrive as frame ids. That
+    /// is not a corner case in this library - TSO2 appears in 16 of the user's MP3s against
+    /// TSOA's 9, so the unmapped frame is commoner than the mapped one it sits beside. One file
+    /// carries both an <c>artist-sort</c> and a raw <c>TSO2</c>, which is the whole trap in a
+    /// single tag.
+    /// </remarks>
+    public string? SortTitle { get; set; }
+
+    /// <summary>The artist as it should sort. See <see cref="SortTitle"/> for the naming trap.</summary>
+    public string? SortArtist { get; set; }
+
+    /// <summary>The album as it should sort. See <see cref="SortTitle"/>.</summary>
+    public string? SortAlbum { get; set; }
+
+    /// <summary>
+    /// The album artist as it should sort. ID3v2's TSO2, which libavformat does not map.
+    /// </summary>
+    public string? SortAlbumArtist { get; set; }
+
+    /// <summary>
+    /// The composer as it should sort. ID3v2's TSOC, which libavformat does not map.
+    /// </summary>
+    public string? SortComposer { get; set; }
     public double? ReplayGainTrack { get; set; }
     public double? ReplayGainAlbum { get; set; }
 
@@ -100,13 +182,182 @@ public sealed class MediaMetadata
     /// </remarks>
     public List<EmbeddedPicture> Pictures { get; } = new();
 
+    /// <summary>
+    /// What the file says about every picture it carries, without the pictures themselves.
+    /// </summary>
+    /// <remarks>
+    /// EVERY picture, where <see cref="AlbumArt"/> is only the first one's bytes - a tag holding
+    /// a front cover and a back cover reports two summaries here and one <see cref="AlbumArt"/>.
+    /// Populated by the readers on every read, because it costs nothing: the fields were already
+    /// being parsed and discarded.
+    ///
+    /// Distinct from <see cref="Pictures"/>, which is a WRITE-side input and which no reader in
+    /// this project has ever filled - a fact worth stating, because its emptiness after a read
+    /// looks like a bug and is not.
+    /// </remarks>
+    public List<PictureSummary> PictureSummaries { get; } = new();
+
     /// <summary>Raw tag frames for advanced access.</summary>
+
+    /// <summary>
+    /// Every rating the file carries, exactly as the file states it, in the order found.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A LIST BECAUSE A FILE REALLY HAS MORE THAN ONE. ID3v2's POPM is keyed by an owner
+    /// identifier and the specification expects one frame per owner, so a file passed between
+    /// Windows Media Player, MediaMonkey and a phone can carry three. Collapsing them on the way
+    /// in would mean choosing whose rating wins inside a tag reader, which is a decision for
+    /// whatever is showing the rating and not for the code that reads bytes.
+    /// </para>
+    /// <para>
+    /// RAW, AND NOT CONVERTED TO STARS. There is no conversion to make: the ID3v2 specification
+    /// fixes only three points on POPM's scale - 0 means unrated, 1 is worst, 255 is best - and
+    /// every star ladder in circulation is one application's convention. A measurement of the
+    /// user's own library found 2,857 POPM frames whose rating bytes cluster in two families,
+    /// neither attributable to a particular tagger, with 86 stragglers that no published ladder
+    /// accounts for. Any exact-value lookup reads those 86 as unrated. So the byte is handed over
+    /// untouched and the mapping belongs to the caller, who can at least be wrong on purpose.
+    /// </para>
+    /// </remarks>
+    public List<TrackRating> Ratings { get; } = new();
+
+    /// <summary>
+    /// How many times the file says it has been played, where it says so outside a rating.
+    /// </summary>
+    /// <remarks>
+    /// ID3v2's PCNT frame, which is a play counter and nothing else - POPM's own counter travels
+    /// with the rating that owns it, in <see cref="TrackRating.PlayCount"/>.
+    ///
+    /// READ AND NEVER WRITTEN. PCNT is a single counter for the whole file with no owner, so two
+    /// applications sharing a library have no way to disagree without overwriting each other; the
+    /// counter in a POPM frame is per-owner and does not have that problem. Of the user's 6,423
+    /// MP3s, 13 carry a PCNT and 2,857 carry a POPM. The frame is read so that a file's existing
+    /// count is not invisible, and never created, so this library does not add a field that
+    /// cannot be shared.
+    /// </remarks>
+    public long? PlayCount { get; set; }
+
+    /// <summary>
+    /// The unsynchronised lyrics frames the file carries, with their languages and descriptors.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="Lyrics"/> IS STILL THE CONVENIENCE AND IS STILL THE FIRST TEXT FOUND, so
+    /// nothing that reads it needs to change. This list is what makes a lyrics WRITE possible: a
+    /// USLT frame needs a language and a descriptor, and the bare string has neither, which is
+    /// why writing lyrics used to produce a TXXX frame whose description was "lyrics-eng" and
+    /// why 60 of 60 real files from the user's library lost their USLT frame on a retag. See the
+    /// header of Lyrics.cs for the measurement and for the reason our own reader did not notice.
+    ///
+    /// A LIST BECAUSE A TAG REALLY CARRIES SEVERAL: the specification allows one frame per
+    /// language and descriptor, and a file sampled from the corpus carries two USLT frames.
+    /// </remarks>
+    public List<UnsynchronisedLyrics> UnsynchronisedLyrics { get; } = new();
+
+    /// <summary>
+    /// The synchronised lyrics frames the file carries - SYLT, which ffmpeg cannot read or write.
+    /// </summary>
+    /// <remarks>
+    /// Timestamps are carried in the units the frame declares, not normalised to milliseconds;
+    /// <see cref="SynchronisedLyrics.MillisecondsOf"/> says why a tag reader cannot do that
+    /// conversion and what it needs to be handed in order to.
+    /// </remarks>
+    public List<SynchronisedLyrics> SynchronisedLyrics { get; } = new();
+
     public Dictionary<string, string> CustomTags { get; } = new();
 }
 
-/// <summary>
-/// ID3v2 tag version.
-/// </summary>
+/// <summary>Where a rating came from, which is also what its numbers mean.</summary>
+/// <remarks>
+/// THE MECHANISM IS PART OF THE VALUE. 196 is four stars under one ID3v2 convention and
+/// nonsense on a scale that stops at 100, and there is no container-independent rating scale to
+/// normalise into - so the two travel together and a caller that ignores the mechanism is
+/// guessing. The name says the mechanism, never the application: WindowsSharedUserRating is the
+/// field's name, and files carrying it were written by Windows Media Player, by Zune, and by
+/// taggers imitating both.
+/// </remarks>
+public enum RatingMechanism
+{
+    /// <summary>
+    /// ID3v2's POPM frame: an owner identifier, one rating byte and a counter.
+    /// </summary>
+    /// <remarks>
+    /// 0 means unrated, 1 is worst and 255 is best, and the specification says nothing else -
+    /// notably not where the stars fall. The byte is in <see cref="TrackRating.PopmByte"/>.
+    /// </remarks>
+    Id3v2Popm,
+
+    /// <summary>A Vorbis comment named RATING, whose value is text and whose scale is a convention.</summary>
+    VorbisRating,
+
+    /// <summary>
+    /// A Vorbis comment from the FMPS set, whose ratings are a decimal fraction from 0 to 1.
+    /// </summary>
+    /// <remarks>
+    /// A different scale AND a different type from <see cref="VorbisRating"/> - "0.8" rather than
+    /// "80" - so the two cannot share a mechanism even though they sit in the same comment block.
+    /// </remarks>
+    VorbisFmpsRating,
+
+    /// <summary>An APE tag item named RATING.</summary>
+    ApeRating,
+
+    /// <summary>MP4's `rate` atom in the iTunes metadata list.</summary>
+    /// <remarks>
+    /// NOT `rtng`, which is content advisory - explicit or clean - and is not a rating at all.
+    /// `rate` has no specification: a survey of the user's 55 MP4 files found it in 7, every one
+    /// of them a UTF-8 TEXT atom holding "-1", which is this mechanism's way of saying unrated,
+    /// and all 7 written by the same 2007 encoder toolchain. Published convention elsewhere has
+    /// it as an integer from 0 to 100. Both are read; neither is assumed.
+    /// </remarks>
+    Mp4Rate,
+
+    /// <summary>
+    /// An MP4 freeform atom named RATING: <c>----:com.apple.iTunes:RATING</c> from EZ CD Audio
+    /// Converter, foobar2000 and VLC, or a bare freeform <c>Rating</c> from dbPoweramp.
+    /// </summary>
+    /// <remarks>
+    /// One mechanism for both, because ffmpeg's mov_read_custom keys a freeform atom by its name
+    /// and throws the `mean` away, so by the time either reaches this code the two are the same
+    /// object. The key as the file spelled it is kept in <see cref="TrackRating.Owner"/>, which
+    /// is all that is left to tell them apart. Neither appears in any of the user's 55 MP4s.
+    /// </remarks>
+    Mp4FreeformRating,
+
+    /// <summary>
+    /// The WM/SharedUserRating field, as ASF carries it in a descriptor and Windows carries it
+    /// inside an MP4's `Xtra` atom.
+    /// </summary>
+    /// <remarks>
+    /// Windows writes 0, 1, 25, 50, 75 and 99 for zero through five stars. One of the user's MP4
+    /// files carries one, in an Xtra atom beside a ZuneCollectionID, and its value is 0.
+    /// </remarks>
+    WindowsSharedUserRating,
+}
+
+/// <summary>A rating as the file states it, before anyone decides how many stars that is.</summary>
+/// <param name="Mechanism">Which field this came out of, and therefore what its scale is.</param>
+/// <param name="RawValue">
+/// The value exactly as stored, rendered as text. Always present, whatever the mechanism, so a
+/// caller that does not recognise a mechanism can still show and preserve what the file said.
+/// </param>
+/// <param name="PopmByte">
+/// POPM's single rating byte, 0 to 255. Null for every other mechanism - not zero, because zero
+/// is a value POPM gives a meaning to.
+/// </param>
+/// <param name="Owner">
+/// POPM's owner identifier, which the specification defines as an email address and which in
+/// practice holds anything: an application's name, a user name, a bare string. Null where the
+/// mechanism has no notion of an owner.
+/// </param>
+/// <param name="PlayCount">
+/// The counter stored with this rating. POPM carries one and nothing else here does.
+/// </param>
+public sealed record TrackRating(RatingMechanism Mechanism, string RawValue,
+                                int? PopmByte = null, string? Owner = null,
+                                long? PlayCount = null);
+
+/// <summary>ID3v2 tag version.</summary>
 public enum Id3Version
 {
     None = 0,

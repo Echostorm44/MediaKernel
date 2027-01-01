@@ -38,6 +38,9 @@ public abstract class AudioDecoderAdapterBase : IAudioDecoder
     public abstract int SampleRate { get; }
     public abstract int Channels { get; }
 
+    /// <summary>Unknown by default. See IAudioDecoder.ChannelMask.</summary>
+    public virtual ulong ChannelMask => 0;
+
     /// <summary>Decoded samples are always 32-bit float.</summary>
     public int BitsPerSample => 32;
 
@@ -145,6 +148,10 @@ public sealed class AacDecoderAdapter : AudioDecoderAdapterBase
     public override string CodecId => "aac";
     public override int SampleRate => decoder.SampleRate;
     public override int Channels => channels;
+    public override ulong ChannelMask => decoder.ChannelMask;
+
+    /// <inheritdoc cref="AacDecoder.StatesFaacDelay"/>
+    internal bool StatesFaacDelay => decoder.StatesFaacDelay;
 
     public override bool Initialize(ReadOnlySpan<byte> codecPrivate)
     {
@@ -387,10 +394,11 @@ public sealed class VorbisDecoderAdapter : AudioDecoderAdapterBase
 public sealed class OpusDecoderAdapter : AudioDecoderAdapterBase
 {
     private OpusDecoder? decoder;
+    private OpusMultistreamDecoder? surround;
     private int channels = 2;
 
     public override string CodecId => "opus";
-    public override int SampleRate => decoder?.SampleRate ?? 48000;
+    public override int SampleRate => OpusDecoder.OutputSampleRate;
     public override int Channels => channels;
 
     public override bool Initialize(ReadOnlySpan<byte> codecPrivate)
@@ -399,13 +407,23 @@ public sealed class OpusDecoderAdapter : AudioDecoderAdapterBase
         if (codecPrivate.Length >= 10 && codecPrivate[..8].SequenceEqual("OpusHead"u8))
             channels = codecPrivate[9];
 
+        // Any mapping but the plain one is several streams in one packet.
+        if (channels > OpusDecoder.MaxChannels || (codecPrivate.Length > 18 && codecPrivate[18] != 0))
+        {
+            surround = OpusMultistreamDecoder.Create(codecPrivate);
+            return surround is not null;
+        }
+
+        if (channels < 1)
+            return false;
+
         decoder = new OpusDecoder(channels);
         return codecPrivate.Length == 0 || decoder.Initialize(codecPrivate);
     }
 
     public override DecodedAudioFrame? Decode(ReadOnlySpan<byte> data, long presentationTimeTicks)
     {
-        if (decoder is null)
+        if (decoder is null && surround is null)
             return null;
 
         // An empty span is the pipeline asking whether anything is still buffered, not a lost
@@ -415,9 +433,9 @@ public sealed class OpusDecoderAdapter : AudioDecoderAdapterBase
         if (data.IsEmpty)
             return null;
 
-        // Largest Opus frame is 120 ms at 48 kHz.
-        EnsureBuffer(5760 * channels);
-        if (!decoder.DecodePacket(data, SampleBuffer, out int samplesPerChannel))
+        EnsureBuffer(OpusMultistreamDecoder.MaxPacketSamples * channels);
+        if (!(surround?.DecodePacket(data, SampleBuffer, out int samplesPerChannel)
+              ?? decoder!.DecodePacket(data, SampleBuffer, out samplesPerChannel)))
             return null;
         return MakeFrame(samplesPerChannel, presentationTimeTicks);
     }
@@ -428,25 +446,76 @@ public sealed class OpusDecoderAdapter : AudioDecoderAdapterBase
 // ── AC-3 ─────────────────────────────────────────────────────────────────
 
 [Codec("ac3", CodecType.Audio, DisplayName = "AC-3 Software Decoder", Priority = 5)]
-public sealed class Ac3DecoderAdapter : AudioDecoderAdapterBase
+public class Ac3DecoderAdapter : AudioDecoderAdapterBase, IStatesMixLevels
 {
+    AudioMixLevels? IStatesMixLevels.MixLevels => decoder.MixLevels;
+
     private readonly Ac3Decoder decoder = new();
+
+    /// <summary>What is left of a packet that holds more than one frame.</summary>
+    private byte[] rest = [];
+    private int restLength;
 
     public override string CodecId => "ac3";
     public override int SampleRate => decoder.SampleRate;
     public override int Channels => decoder.ChannelCount;
+    public override ulong ChannelMask => decoder.ChannelMask;
 
     /// <summary>AC-3 is self-describing; the sync frame carries rate and channel layout.</summary>
     public override bool Initialize(ReadOnlySpan<byte> codecPrivate) => true;
 
     public override DecodedAudioFrame? Decode(ReadOnlySpan<byte> data, long presentationTimeTicks)
     {
-        // 6 blocks x 256 samples across up to 6 channels.
-        EnsureBuffer(1536 * 6);
-        if (!decoder.DecodeFrame(data, SampleBuffer, out int samplesPerChannel))
-            return null;
-        return MakeFrame(samplesPerChannel, presentationTimeTicks);
+        EnsureBuffer(Ac3Decoder.SamplesPerFrame * Ac3Decoder.MaxChannels);
+
+        // Six E-AC-3 frames of one block each are one sample of an MP4 file, so the decoder says
+        // how much of the packet it used and gets the rest on the next call.
+        if (data.IsEmpty)
+            data = rest.AsSpan(0, restLength);
+        else
+            restLength = 0;
+
+        while (!data.IsEmpty)
+        {
+            int used = decoder.DecodePacket(data, SampleBuffer, out int samplesPerChannel);
+
+            // A packet that makes no sense is dropped whole, as FFmpeg drops it.
+            data = used <= 0 ? [] : data[used..];
+
+            if (samplesPerChannel > 0)
+            {
+                Keep(data);
+                return MakeFrame(samplesPerChannel, presentationTimeTicks);
+            }
+        }
+
+        restLength = 0;
+        return null;
     }
 
-    public override void Flush() => decoder.Reset();
+    private void Keep(ReadOnlySpan<byte> data)
+    {
+        restLength = data.Length;
+        if (data.IsEmpty)
+            return;
+        if (rest.Length < data.Length)
+            rest = new byte[Math.Max(data.Length, rest.Length * 2)];
+        data.CopyTo(rest);
+    }
+
+    public override void Flush()
+    {
+        restLength = 0;
+        decoder.Reset();
+    }
+}
+
+/// <summary>
+/// The same decoder under the other name, as in FFmpeg, where both are ac3dec.c. Each reads the
+/// bit stream id and takes either.
+/// </summary>
+[Codec("eac3", CodecType.Audio, DisplayName = "E-AC-3 Software Decoder", Priority = 5)]
+public sealed class Eac3DecoderAdapter : Ac3DecoderAdapter
+{
+    public override string CodecId => "eac3";
 }

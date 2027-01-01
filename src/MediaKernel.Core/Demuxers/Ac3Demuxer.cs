@@ -135,11 +135,17 @@ public sealed class Ac3Demuxer : IDisposable
     private long _streamLength;
     private Ac3SyncFrame _firstFrameHeader;
     private long _currentPts;
+    private long _clockBaseTicks;
+    private long _clockSamples;
+    private int _clockRate;
     private long _lastFrameStartPts;
     private long _frameDurationTicks;
     private int _outputFrameBytes;
     private int _frameCount;
     private long _dataStartPosition;
+
+    /// <summary>Where the first frame begins, in bytes.</summary>
+    public long DataStart => _dataStartPosition;
     private byte[] _readBuffer = new byte[4096];
     private bool _disposed;
     private bool _bigEndian;
@@ -299,6 +305,7 @@ public sealed class Ac3Demuxer : IDisposable
             }
             
             _currentPts = 0;
+            _clockRate = 0;
             _lastFrameStartPts = 0;
             _frameCount = 0;
             
@@ -386,12 +393,14 @@ public sealed class Ac3Demuxer : IDisposable
         }
         
         // Read remaining bytes of the frame
+        // A file cut inside its last frame gives what there is of it. The decoder makes up the rest,
+        // as FFmpeg's does.
+        int frameBytes = header.FrameSize;
         int bytesNeeded = header.FrameSize - bytesRead;
         if (bytesNeeded > 0)
         {
-            int remaining = _stream.ReadAtLeast(_readBuffer.AsSpan(bytesRead, bytesNeeded), bytesNeeded, throwOnEndOfStream: false);
-            if (remaining < bytesNeeded)
-                return null;
+            frameBytes = bytesRead
+                + _stream.ReadAtLeast(_readBuffer.AsSpan(bytesRead, bytesNeeded), bytesNeeded, throwOnEndOfStream: false);
         }
         
         // The frame goes out as a window onto the read buffer rather than a copy: see the
@@ -402,11 +411,11 @@ public sealed class Ac3Demuxer : IDisposable
         // destination was a fresh array and the source was this same buffer.
         if (_bigEndian)
         {
-            for (int i = 0; i < header.FrameSize - 1; i += 2)
+            for (int i = 0; i < frameBytes - 1; i += 2)
                 (_readBuffer[i], _readBuffer[i + 1]) = (_readBuffer[i + 1], _readBuffer[i]);
         }
 
-        var frameData = _readBuffer.AsMemory(0, header.FrameSize);
+        var frameData = _readBuffer.AsMemory(0, frameBytes);
 
         // A DEPENDENT SYNC FRAME CARRIES NO TIME OF ITS OWN. It extends the frame the independent
         // one before it began, so it repeats that frame's timestamp and claims none of the
@@ -417,8 +426,18 @@ public sealed class Ac3Demuxer : IDisposable
 
         if (header.StartsNewFrame)
         {
+            // From the running sample count: 32 ms at 48 kHz is a whole number of ticks, and
+            // 1536 samples at 44.1 kHz is not.
+            if (header.SampleRate != _clockRate)
+            {
+                _clockBaseTicks = _currentPts;
+                _clockSamples = 0;
+                _clockRate = header.SampleRate;
+            }
+
             _lastFrameStartPts = _currentPts;
-            _currentPts += frameTicks;
+            _clockSamples += header.SamplesPerFrame;
+            _currentPts = _clockBaseTicks + _clockSamples * TimeSpan.TicksPerSecond / _clockRate;
             _frameCount++;
         }
 
@@ -485,6 +504,7 @@ public sealed class Ac3Demuxer : IDisposable
         }
         
         _currentPts = timestamp.Ticks;
+        _clockRate = 0;
         _lastFrameStartPts = _currentPts;
         return SeekResult.Succeeded(_currentPts, isApproximate: true);
     }

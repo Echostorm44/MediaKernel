@@ -224,6 +224,31 @@ public sealed class Mp4AudioTrack
     /// </remarks>
     public int EncoderDelaySamples { get; init; }
 
+    /// <summary>
+    /// Exactly how many samples the track should present, or null for everything after the
+    /// priming.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// THIS IS HOW MP4 EXPRESSES AN END TRIM, and it is the same box that expresses the start
+    /// one. An edit list entry is a <c>segment_duration</c> as well as a <c>media_time</c>, so a
+    /// track whose last frame runs past the point the audio should stop says so by presenting
+    /// for less than it holds. Nothing is re-encoded and no frame is cut in half.
+    /// </para>
+    /// <para>
+    /// Null leaves the behaviour this writer has always had: everything the track holds minus
+    /// the priming, which is what a freshly encoded file wants. A value is clamped to that same
+    /// figure, because an edit list cannot present media the track does not contain - asking for
+    /// more would write a duration that disagrees with the sample table, and readers resolve
+    /// that disagreement differently.
+    /// </para>
+    /// <para>
+    /// Set by <c>LosslessTrimmer</c>, which copies whole coded frames either side of the region
+    /// asked for and then uses this to say where the audio really begins and ends.
+    /// </para>
+    /// </remarks>
+    public long? PresentedSamples { get; init; }
+
     public required int SampleRate { get; init; }
     public required int Channels { get; init; }
 
@@ -337,6 +362,12 @@ public sealed class Mp4AudioWriter
 
     /// <summary>Total audio samples (per channel) written so far.</summary>
     public long TotalSamples => totalSamples;
+
+    /// <summary>
+    /// The same as <see cref="Mp4AudioTrack.PresentedSamples"/>, for a caller that knows only when
+    /// everything is encoded. It counts over the track's.
+    /// </summary>
+    public long? PresentedSamples { get; set; }
 
     /// <summary>Writes <c>ftyp</c> and opens <c>mdat</c>.</summary>
     public async Task StartAsync(CancellationToken cancellationToken = default)
@@ -452,7 +483,11 @@ public sealed class Mp4AudioWriter
 
         // BETWEEN tkhd AND mdia, which is where FFmpeg's mov_write_track_tag puts it and where
         // a reference .m4a has it. Only when there is priming to trim - see EncoderDelaySamples.
-        if (track.EncoderDelaySamples > 0)
+        // AN EDIT LIST IS NEEDED FOR EITHER TRIM, not only for priming. The condition used to be
+        // the delay alone, which was right while the only caller was an encoder; a trimmed track
+        // can have no priming at all and still need to stop before its last frame ends, and
+        // without the box that end trim simply would not be written.
+        if (track.EncoderDelaySamples > 0 || PresentationSamples < totalSamples)
             WriteBox(trak, "edts", BuildEdts());
 
         WriteBox(trak, "mdia", BuildMdia());
@@ -492,8 +527,17 @@ public sealed class Mp4AudioWriter
     /// <c>mvhd</c> and <c>tkhd</c> durations of exactly 2,000 at its 1,000-tick movie timescale.
     /// 89,224 is 88,200 plus 1,024.
     /// </remarks>
-    private long PresentationSamples =>
-        Math.Max(0, totalSamples - track.EncoderDelaySamples);
+    private long PresentationSamples
+    {
+        get
+        {
+            long afterPriming = Math.Max(0, totalSamples - track.EncoderDelaySamples);
+
+            return (PresentedSamples ?? track.PresentedSamples) is long stated
+                ? Math.Clamp(stated, 0, afterPriming)
+                : afterPriming;
+        }
+    }
 
     /// <summary>
     /// <c>mov_write_edts_tag</c>: one edit that starts the presentation past the priming.

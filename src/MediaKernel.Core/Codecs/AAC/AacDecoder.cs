@@ -384,28 +384,28 @@ public sealed class AacDecoder : IDisposable
             tnsMaxBandsShort = AacHuffmanTables.GetTnsMaxBands(audioConfig.SampleRateIndex, isShortBlock: true);
         }
         
-        // Build channel routing from the PCE if there is one (channelConfig = 0).
-        //
-        // Only as a fallback, and only when the PCE's own layout could not be worked out. Picking
-        // a routing table by channel count alone assumes the elements arrive in the order the
-        // standard layout lists them, and a PCE is exactly the case where they need not: the ISO
-        // 5.1 conformance streams declare three front elements and no back elements, so
-        // "6 channels => Routing6" sends the front pair to the back pair's outputs. The PCE's
-        // position groups are the authority, and BuildPceChannelOrder has already read them.
-        if (audioConfig.Pce != null && pceOutputChannel is null)
-        {
-            int pceChannels = audioConfig.Pce.TotalChannels;
-            detectedRouting = pceChannels switch
-            {
-                3 => Routing3,
-                4 => Routing4,
-                5 => Routing5,
-                6 => Routing6,
-                8 => Routing7,
-                _ => null
-            };
-        }
+        // No routing table for a program config element whose layout could not be worked out:
+        // "otherwise output the channels in the order the PCE declared them", which is what
+        // PceChannelOffset does without one. A table picked by channel count was used here, and
+        // it swapped the front pair of every 5.1(side) file FFmpeg's own encoder writes.
     }
+
+    /// <summary>
+    /// Which speakers the output channels are, as WAVEFORMATEXTENSIBLE bits, or zero when the
+    /// stream leaves it open.
+    /// </summary>
+    public ulong ChannelMask => usacDecoder is not null ? 0 : config?.ChannelConfiguration switch
+    {
+        ChannelConfiguration.ThreeChannels => 0x7,
+        ChannelConfiguration.FourChannels => 0x107,
+        ChannelConfiguration.FiveChannels => 0x37,
+        ChannelConfiguration.FivePointOne => 0x3F,
+        ChannelConfiguration.SevenPointOne => 0x63F,
+        ChannelConfiguration.AotSpecificConfig when detectedRouting == Routing3 => 0x7,
+        ChannelConfiguration.AotSpecificConfig when detectedRouting == Routing4 => 0x107,
+        ChannelConfiguration.AotSpecificConfig => pceChannelMask,
+        _ => 0,
+    };
 
     /// <summary>
     /// Initializes the decoder from ADTS header.
@@ -2846,6 +2846,7 @@ if (info.WindowSequence == WindowSequence.EightShortSequence)
         // Port of FFmpeg's decode_pce() — we parse enough to skip correctly
         // Note: element_instance_tag (4 bits) is the first field we read here
         // (element_type was already read by the caller's switch)
+        AacBitReader named = reader;
         reader.ReadBits(4);  // element_instance_tag
         reader.ReadBits(2);  // object_type
         reader.ReadBits(4);  // sampling_frequency_index
@@ -2872,6 +2873,16 @@ if (info.WindowSequence == WindowSequence.EightShortSequence)
         // Front, side, back channels: 1 bit (CPE flag) + 4 bits (tag) = 5 bits each
         for (int i = 0; i < numFront + numSide + numBack; i++)
             reader.ReadBits(5);
+
+        // A stream whose configuration is in its frames names its speakers here and nowhere else.
+        if (pceChannelMask == 0 && config is { ChannelConfiguration: ChannelConfiguration.AotSpecificConfig, Pce: null })
+        {
+            int bit = named.BitsRead;
+            config.Pce = AdtsParser.ParseProgramConfigElement(named.Data, ref bit);
+            BuildPceChannelOrder();
+            config.Pce = null;
+            pceOutputChannel = null;
+        }
         
         // LFE elements: 4 bits each (tag only, no CPE flag)
         for (int i = 0; i < numLfe; i++)
@@ -3146,8 +3157,47 @@ if (info.WindowSequence == WindowSequence.EightShortSequence)
             return;
         }
 
+        if (extensionType == 0 && !StatesFaacDelay)
+            StatesFaacDelay = IsFaacsName(reader, count);
+
         // Anything else is skipped whole, without byte alignment, as FFmpeg does.
         reader.SkipBits(count * 8);
+    }
+
+    /// <summary>
+    /// Whether the stream has named FAAC as its encoder, which puts a frame of 1024 samples before
+    /// the sound and has no other way of saying so. <c>decode_fill</c>.
+    /// </summary>
+    internal bool StatesFaacDelay { get; private set; }
+
+    /// <summary>"libfaac 1.2", after 17 bits, as FFmpeg's sscanf takes it.</summary>
+    private static bool IsFaacsName(AacBitReader reader, int count)
+    {
+        ReadOnlySpan<byte> name = "libfaac "u8;
+        if ((count * 8) - 4 < 13 + (7 * 8) || reader.BitsRemaining < count * 8)
+            return false;
+
+        reader.SkipBits(4 + 13);
+        int left = ((count * 8) - 17) / 8;
+        if (left < name.Length + 3)
+            return false;
+        foreach (byte expected in name)
+        {
+            if (reader.ReadBits(8) != expected)
+                return false;
+        }
+
+        left -= name.Length;
+        int digits = 0;
+        for (; left > 0; left--)
+        {
+            int next = reader.ReadBits(8);
+            if (next is >= '0' and <= '9')
+                digits++;
+            else
+                return digits > 0 && next == '.' && left > 1 && reader.ReadBits(8) is >= '0' and <= '9';
+        }
+        return false;
     }
 
     /// <summary>
@@ -3230,13 +3280,16 @@ if (info.WindowSequence == WindowSequence.EightShortSequence)
     ///   config=4: SCE, CPE, SCE           → FFmpeg output: CPE.L(FL), CPE.R(FR), SCE0(FC), SCE1(BC)
     ///   config=5: SCE, CPE, CPE           → FFmpeg output: CPE0.L(FL), CPE0.R(FR), SCE(FC), CPE1.L(BL), CPE1.R(BR)
     ///   config=6: SCE, CPE, CPE, LFE      → FFmpeg output: CPE0.L(FL), CPE0.R(FR), SCE(FC), LFE, CPE1.L(BL), CPE1.R(BR)
-    ///   config=7: SCE, CPE, CPE, CPE, LFE → FFmpeg output: CPE0.L(FL), CPE0.R(FR), SCE(FC), LFE, CPE1.L(FLc), CPE1.R(FRc), CPE2.L(BL), CPE2.R(BR)
+    ///   config=7: SCE, CPE, CPE, CPE, LFE → FFmpeg output: CPE0.L(FL), CPE0.R(FR), SCE(FC), LFE, CPE2.L(BL), CPE2.R(BR), CPE1.L(SL), CPE1.R(SR)
+    ///
+    /// The standard calls config 7's second pair front-of-centre. Encoders put the side channels
+    /// there, and FFmpeg reads it as they mean it, which sorts that pair behind the back one.
     /// </remarks>
     private static readonly int[][] Routing3 = { new[]{2}, new[]{0, 1} };
     private static readonly int[][] Routing4 = { new[]{2}, new[]{0, 1}, new[]{3} };
     private static readonly int[][] Routing5 = { new[]{2}, new[]{0, 1}, new[]{3, 4} };
     private static readonly int[][] Routing6 = { new[]{2}, new[]{0, 1}, new[]{4, 5}, new[]{3} };
-    private static readonly int[][] Routing7 = { new[]{2}, new[]{0, 1}, new[]{4, 5}, new[]{6, 7}, new[]{3} };
+    private static readonly int[][] Routing7 = { new[]{2}, new[]{0, 1}, new[]{6, 7}, new[]{4, 5}, new[]{3} };
     
     /// <summary>
     /// Gets channel routing table for a channel configuration.
@@ -3514,12 +3567,16 @@ if (info.WindowSequence == WindowSequence.EightShortSequence)
     /// </summary>
     private int[]? pceOutputChannel;
 
+    /// <summary>The speakers a program config element's channels land on, zero if unknown.</summary>
+    private ulong pceChannelMask;
+
     /// <summary>
     /// Works out the output channel order from the program config element, once per configuration.
     /// </summary>
     private void BuildPceChannelOrder()
     {
         pceOutputChannel = null;
+        pceChannelMask = 0;
         var pce = config?.Pce;
         if (pce is null || pce.Elements.Length == 0) return;
 
@@ -3561,6 +3618,7 @@ if (info.WindowSequence == WindowSequence.EightShortSequence)
                 }
 
             channel += entry.Type == SyntaxElementType.ChannelPairElement ? 2 : 1;
+            pceChannelMask |= entry.AvPosition;
         }
 
         pceOutputChannel = offsets;

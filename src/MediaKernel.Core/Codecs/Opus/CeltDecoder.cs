@@ -117,6 +117,13 @@ public sealed class CeltFrame
     public int TfSelect;
     public int AllocTrim;
     public readonly int[] AllocBoost = new int[CeltDecoder.MaxBands];
+
+    // Working memory of BitAlloc and QuantBands, which are locals in the C and would be garbage
+    // for every frame here.
+    internal readonly int[] BitAllocScratch = new int[5 * CeltDecoder.MaxBands];
+    internal readonly float[] LowbandScratch = new float[8 * 22];
+    internal readonly float[] Norm = new float[2 * 8 * 100];
+    internal readonly uint[] CollapseScratch = new uint[2];
     public int Blocks;     // number of IMDCT blocks per frame
     public int BlockSize;
     public int Silence;
@@ -869,11 +876,12 @@ public sealed class CeltDecoder
         int dynalloc = 6;
         int extrabits = 0;
 
-        int[] boost = new int[MaxBands];
-        int[] trimOffset = new int[MaxBands];
-        int[] threshold = new int[MaxBands];
-        int[] bits1 = new int[MaxBands];
-        int[] bits2 = new int[MaxBands];
+        Array.Clear(f.BitAllocScratch);
+        Span<int> boost = f.BitAllocScratch.AsSpan(0, MaxBands);
+        Span<int> trimOffset = f.BitAllocScratch.AsSpan(MaxBands, MaxBands);
+        Span<int> threshold = f.BitAllocScratch.AsSpan(2 * MaxBands, MaxBands);
+        Span<int> bits1 = f.BitAllocScratch.AsSpan(3 * MaxBands, MaxBands);
+        Span<int> bits2 = f.BitAllocScratch.AsSpan(4 * MaxBands, MaxBands);
 
         ReadOnlySpan<byte> freqRange = CeltTables.FreqRange;
         ReadOnlySpan<byte> freqBands = CeltTables.FreqBands;
@@ -1282,8 +1290,11 @@ public sealed class CeltDecoder
                                          OpusRangeEncoder? enc, CeltPvq pvq)
         where TDir : IOpusCodeDirection
     {
-        float[] lowbandScratch = new float[8 * 22];
-        float[] norm1 = new float[2 * 8 * 100];
+        float[] lowbandScratch = f.LowbandScratch;
+        float[] norm1 = f.Norm;
+        uint[] cm = f.CollapseScratch;
+        Array.Clear(lowbandScratch);
+        Array.Clear(norm1);
         float[] norm2Buf = norm1; // norm2 starts at offset 8*100
         int norm2Offset = 8 * 100;
 
@@ -1296,7 +1307,7 @@ public sealed class CeltDecoder
 
         for (int i = f.StartBand; i < f.EndBand; i++)
         {
-            uint[] cm = [(1u << f.Blocks) - 1, (1u << f.Blocks) - 1];
+            cm[0] = cm[1] = (1u << f.Blocks) - 1;
             int bandOffset = freqBands[i] << f.Size;
             int bandSize = freqRange[i] << f.Size;
 

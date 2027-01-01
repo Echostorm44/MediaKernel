@@ -284,7 +284,7 @@ public static class OggTagWriter
     /// The vendor string. ffmpeg writes "ffmpeg" under AVFMT_FLAG_BITEXACT and LIBAVFORMAT_IDENT
     /// otherwise, so a byte comparison against its output has to be told which to expect.
     /// </param>
-    public static byte[] BuildCommentPacket(IReadOnlyDictionary<string, string> tags,
+    public static byte[] BuildCommentPacket(IEnumerable<KeyValuePair<string, string>> tags,
                                             OggCommentCodec codec, string vendor)
     {
         ArgumentNullException.ThrowIfNull(tags);

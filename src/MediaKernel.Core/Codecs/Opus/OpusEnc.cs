@@ -1063,6 +1063,8 @@ internal static class OpusEnc
         s.FrameSize = OpusBlockSize(Math.Min(
             OpusEncConstants.SamplesToBlockSize(maxDelaySamples),
             (int)CeltBlockSize.Block960));
+        if (s.Options.SubmitSteps)
+            s.FrameSize = CeltOverlap;
         /* Initial padding will change if SILK is ever supported */
         s.InitialPadding = 120;
 

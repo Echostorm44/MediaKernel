@@ -321,11 +321,11 @@ public sealed class PulseAudioOutput : IAudioOutput
     }
 
     /// <inheritdoc/>
-    public bool SetDevice(string deviceId)
+    public bool SetDevice(string? deviceId)
     {
         // pa_simple uses system default; changing device requires reconnection
         // For full device selection, use the async API (pa_context, pa_stream)
-        return deviceId == "default";
+        return deviceId is null or "default";
     }
 
     /// <summary>Applies volume scaling to audio data.</summary>

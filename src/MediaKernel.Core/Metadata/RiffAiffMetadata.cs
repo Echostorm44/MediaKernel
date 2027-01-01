@@ -29,6 +29,22 @@ public static class RiffAiffMetadata
         public Dictionary<string, string> Tags { get; } = new(StringComparer.OrdinalIgnoreCase);
         public byte[]? AttachedPicture { get; set; }
         public string? AttachedPictureMimeType { get; set; }
+
+        /// <summary>What the file declares about each picture, without the pictures. See PictureSummary.</summary>
+        public List<PictureSummary> PictureSummaries { get; } = new();
+
+        /// <summary>
+        /// EVERY picture, with its bytes, when the payloads were read at all - all of them rather
+        /// than the first, which is what a read-modify-write needs. See
+        /// <c>Id3v2Metadata.Id3Tags.Pictures</c>.
+        /// </summary>
+        public List<EmbeddedPicture> Pictures { get; } = new();
+
+        /// <summary>The lyrics frames of the ID3v2 tag, with the language and timing they state.</summary>
+        public List<UnsynchronisedLyrics> UnsynchronisedLyrics { get; } = new();
+
+        /// <inheritdoc cref="UnsynchronisedLyrics"/>
+        public List<SynchronisedLyrics> SynchronisedLyrics { get; } = new();
     }
 
     /// <summary>ff_riff_info_conv, from libavformat/riff.c.</summary>
@@ -135,6 +151,21 @@ public static class RiffAiffMetadata
                             result.Tags.TryAdd(key, value);
                         result.AttachedPicture ??= id3.AttachedPicture;
                         result.AttachedPictureMimeType ??= id3.AttachedPictureMimeType;
+
+                        if (result.PictureSummaries.Count == 0)
+
+                            result.PictureSummaries.AddRange(id3.PictureSummaries);
+
+                        // And the pictures themselves, so a read-modify-write of a WAV or AIFF
+                        // puts back every picture it found rather than the first one called a
+                        // front cover - the same addition as the ID3v2 and FLAC paths.
+                        if (result.Pictures.Count == 0)
+                            result.Pictures.AddRange(id3.Pictures);
+
+                        if (result.UnsynchronisedLyrics.Count == 0)
+                            result.UnsynchronisedLyrics.AddRange(id3.UnsynchronisedLyrics);
+                        if (result.SynchronisedLyrics.Count == 0)
+                            result.SynchronisedLyrics.AddRange(id3.SynchronisedLyrics);
                     }
                     break;
                 }

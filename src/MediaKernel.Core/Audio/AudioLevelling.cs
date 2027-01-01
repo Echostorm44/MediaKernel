@@ -4,6 +4,7 @@ using MediaKernel.Core.Codecs.Audio.Flac;
 using MediaKernel.Core.Codecs.MP3;
 using MediaKernel.Core.Codecs.Opus;
 using MediaKernel.Core.Demuxers;
+using MediaKernel.Core.Metadata;
 
 namespace MediaKernel.Core.Audio;
 
@@ -59,7 +60,10 @@ public sealed class LevellingOutcome
     /// <summary>The change that was requested.</summary>
     public double RequestedDb { get; init; }
 
-    /// <summary>Whether the file on disk was modified.</summary>
+    /// <summary>
+    /// Whether the file on disk was modified, or, by <see cref="AudioLevelling.WriteAsync"/>, a
+    /// levelled copy written.
+    /// </summary>
     public bool FileChanged { get; init; }
 }
 
@@ -176,7 +180,7 @@ public static class AudioLevelling
 
         try
         {
-            using var stream = File.OpenRead(path);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var demuxer = new Mp4Demuxer(stream, metadataOnly: true);
 
             if (!demuxer.Initialize())
@@ -305,7 +309,10 @@ public static class AudioLevelling
         var cleared = new LevellingOptions
         {
             AcceptLossyReencode = options.AcceptLossyReencode,
-            ReplaceExistingGain = options.ReplaceExistingGain
+            ReplaceExistingGain = options.ReplaceExistingGain,
+            BeforeCommit = options.BeforeCommit,
+            Destination = options.Destination,
+            Cancellation = options.Cancellation,
         };
 
         return Apply(path, decibels, cleared);
@@ -444,9 +451,9 @@ public static class AudioLevelling
             case LevellingMethod.BitstreamGainField:
                 return Path.GetExtension(path).ToLowerInvariant() switch
                 {
-                    ".mp3" => ApplyMp3(path, decibels, method),
-                    ".aac" => ApplyAdtsAac(path, decibels, method),
-                    ".m4a" or ".m4b" => ApplyMp4Aac(path, decibels, method),
+                    ".mp3" => ApplyMp3(path, decibels, options, method),
+                    ".aac" => ApplyAdtsAac(path, decibels, options, method),
+                    ".m4a" or ".m4b" => ApplyMp4Aac(path, decibels, options, method),
 
                     // Unknown input fails loudly. A new extension classified as a gain-field edit
                     // without an editor behind it must stop here rather than reach one of the two
@@ -464,14 +471,14 @@ public static class AudioLevelling
                 {
                     // A WAV needs no re-encode at all: the samples ARE the file, so they are
                     // scaled where they lie and every other chunk is left alone.
-                    ".wav" => ApplyWav(path, decibels, method),
+                    ".wav" => ApplyWav(path, decibels, options, method),
 
-                    ".flac" => ApplyFlac(path, decibels, method),
+                    ".flac" => ApplyFlac(path, decibels, options, method),
 
                     // Apple Lossless, reached by content rather than by name: MethodForFile
                     // classifies an alac .m4a or .m4b here, and .alac is accepted because the
                     // extension exists even if almost nothing uses it.
-                    ".m4a" or ".m4b" or ".mp4" or ".alac" => ApplyAlac(path, decibels, method),
+                    ".m4a" or ".m4b" or ".mp4" or ".alac" => ApplyAlac(path, decibels, options, method),
 
                     var other => throw new InvalidOperationException(
                         $"{other} is classified as a lossless re-encode but has no handler.")
@@ -518,11 +525,89 @@ public static class AudioLevelling
         }
     }
 
-    private static LevellingOutcome ApplyMp3(string path, double decibels, LevellingMethod method)
+    /// <summary>
+    /// Writes a levelled copy of a file to a new path and leaves the file itself alone.
+    /// </summary>
+    /// <param name="source">The file. It is opened for reading only, and may be playing.</param>
+    /// <param name="destination">
+    /// Where the copy goes. There must be nothing there yet. It is on the disk and closed when this
+    /// returns, and does not exist when the change was refused, failed or was cancelled.
+    /// </param>
+    /// <param name="decibels">The change asked for.</param>
+    /// <param name="options">
+    /// As for <see cref="ApplyAsync"/>. <see cref="LevellingOptions.BeforeCommit"/> is not called,
+    /// since nothing is replaced.
+    /// </param>
+    /// <param name="cancellationToken">Stops it before the copy is written.</param>
+    /// <returns>
+    /// What was applied. For MP3, AAC and Opus the same call with the negative of
+    /// <see cref="LevellingOutcome.AppliedDb"/> gives back the original, byte for byte. For FLAC,
+    /// ALAC and WAV it does not, and the original has to be kept to take the change back.
+    /// </returns>
+    /// <exception cref="IOException">There is something at the destination already.</exception>
+    public static Task<LevellingOutcome> WriteAsync(
+        string source, string destination, double decibels, LevellingOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(source);
+        ArgumentException.ThrowIfNullOrEmpty(destination);
+        options ??= new LevellingOptions();
+
+        if (File.Exists(destination) || Directory.Exists(destination))
+            throw new IOException($"'{destination}' exists already, and a levelled copy only goes to a new path.");
+
+        return Task.Run(() => ApplyAsync(source, decibels, new LevellingOptions
+        {
+            RefuseIfClippingPredicted = options.RefuseIfClippingPredicted,
+            AcceptLossyReencode = options.AcceptLossyReencode,
+            ReplaceExistingGain = options.ReplaceExistingGain,
+            Destination = destination,
+            Cancellation = cancellationToken,
+        }, cancellationToken), cancellationToken);
+    }
+
+    /// <summary>The whole file, shared with whoever is playing it.</summary>
+    private static byte[] ReadAll(string path)
+    {
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read,
+                                        FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.SequentialScan);
+        if (file.Length > Array.MaxLength)
+            throw new IOException($"'{path}' is over 2 GB, and levelling holds the whole file in memory.");
+        var data = new byte[file.Length];
+        file.ReadExactly(data);
+        return data;
+    }
+
+    /// <summary>The last step: over the original, or to the new path that was asked for.</summary>
+    private static void Commit(string path, byte[] contents, LevellingOptions options)
+    {
+        options.Cancellation.ThrowIfCancellationRequested();
+        if (options.Destination is not { } destination)
+        {
+            FileCommit.ReplaceWith(path, contents, options.BeforeCommit);
+            return;
+        }
+
+        using var file = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        try
+        {
+            file.Write(contents);
+            file.Flush(flushToDisk: true);
+        }
+        catch
+        {
+            file.Dispose();
+            TemporaryFile.TryDelete(destination);
+            throw;
+        }
+    }
+
+    private static LevellingOutcome ApplyMp3(string path, double decibels, LevellingOptions options,
+                                              LevellingMethod method)
     {
         int steps = Mp3GainEditor.StepsForDecibels(decibels);
 
-        byte[] data = File.ReadAllBytes(path);
+        byte[] data = ReadAll(path);
         var result = Mp3GainEditor.ApplyGainSteps(data, steps);
 
         if (!result.Applied)
@@ -539,7 +624,7 @@ public static class AudioLevelling
 
         // Written only after the edit has succeeded in memory, so a refusal cannot leave a
         // half-levelled file on disk.
-        File.WriteAllBytes(path, data);
+        Commit(path, data, options);
 
         return new LevellingOutcome
         {
@@ -559,9 +644,10 @@ public static class AudioLevelling
     /// <c>AudioSpecificConfig</c>, because a raw stream carries no such box — the header's
     /// profile, rate and channel configuration are the whole configuration, repeated every frame.
     /// </remarks>
-    private static LevellingOutcome ApplyAdtsAac(string path, double decibels, LevellingMethod method)
+    private static LevellingOutcome ApplyAdtsAac(string path, double decibels, LevellingOptions options,
+                                              LevellingMethod method)
     {
-        byte[] data = File.ReadAllBytes(path);
+        byte[] data = ReadAll(path);
 
         if (!AdtsParser.TryParseHeader(data, out AdtsHeader header))
         {
@@ -610,7 +696,7 @@ public static class AudioLevelling
 
         // Only once the whole edit has succeeded in memory, as with MP3: the editor is
         // all-or-nothing precisely so a refusal cannot leave a partly levelled file on disk.
-        File.WriteAllBytes(path, data);
+        Commit(path, data, options);
 
         return new LevellingOutcome
         {
@@ -638,9 +724,10 @@ public static class AudioLevelling
     /// than anywhere else in this class: a half-written MP4 is not quiet audio, it is a file no
     /// player will open. Every refusal path in the editor returns before a byte is written.
     /// </remarks>
-    private static LevellingOutcome ApplyAlac(string path, double decibels, LevellingMethod method)
+    private static LevellingOutcome ApplyAlac(string path, double decibels, LevellingOptions options,
+                                              LevellingMethod method)
     {
-        AlacGainResult result = AlacGainEditor.ApplyGainDb(File.ReadAllBytes(path), decibels);
+        AlacGainResult result = AlacGainEditor.ApplyGainDb(ReadAll(path), decibels);
 
         if (!result.Applied || result.Output is null)
         {
@@ -654,7 +741,7 @@ public static class AudioLevelling
             };
         }
 
-        File.WriteAllBytes(path, result.Output);
+        Commit(path, result.Output, options);
 
         return new LevellingOutcome
         {
@@ -668,9 +755,10 @@ public static class AudioLevelling
         };
     }
 
-    private static LevellingOutcome ApplyFlac(string path, double decibels, LevellingMethod method)
+    private static LevellingOutcome ApplyFlac(string path, double decibels, LevellingOptions options,
+                                              LevellingMethod method)
     {
-        byte[] original = File.ReadAllBytes(path);
+        byte[] original = ReadAll(path);
         FlacGainResult result = FlacGainEditor.ApplyGainDb(original, decibels);
 
         if (!result.Applied || result.Output is null)
@@ -685,7 +773,7 @@ public static class AudioLevelling
             };
         }
 
-        File.WriteAllBytes(path, result.Output);
+        Commit(path, result.Output, options);
 
         return new LevellingOutcome
         {
@@ -719,7 +807,8 @@ public static class AudioLevelling
     /// RIFF chunks stay exactly as they were and the file does not change length.
     /// </para>
     /// </remarks>
-    private static LevellingOutcome ApplyWav(string path, double decibels, LevellingMethod method)
+    private static LevellingOutcome ApplyWav(string path, double decibels, LevellingOptions options,
+                                              LevellingMethod method)
     {
         WavFormat format;
         long dataOffset;
@@ -727,7 +816,7 @@ public static class AudioLevelling
 
         try
         {
-            using FileStream probe = File.OpenRead(path);
+            using var probe = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var demuxer = new WavDemuxer(probe);
 
             if (!demuxer.Initialize())
@@ -773,7 +862,7 @@ public static class AudioLevelling
             };
         }
 
-        byte[] data = File.ReadAllBytes(path);
+        byte[] data = ReadAll(path);
         double linear = PcmVolume.DecibelsToLinear(decibels);
 
         PcmVolumeResult result = PcmVolume.ScaleInPlace(
@@ -791,7 +880,7 @@ public static class AudioLevelling
             };
         }
 
-        File.WriteAllBytes(path, data);
+        Commit(path, data, options);
 
         return new LevellingOutcome
         {
@@ -814,12 +903,13 @@ public static class AudioLevelling
     /// and the edit touches nothing but the 8 bits of each field — so the container is untouched
     /// and a levelled <c>.m4b</c> keeps its tags, its cover art and its chapter list.
     /// </remarks>
-    private static LevellingOutcome ApplyMp4Aac(string path, double decibels, LevellingMethod method)
+    private static LevellingOutcome ApplyMp4Aac(string path, double decibels, LevellingOptions options,
+                                              LevellingMethod method)
     {
         AacGainEditor.Mp4AacFrames located;
         try
         {
-            using FileStream probe = File.OpenRead(path);
+            using var probe = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             located = AacGainEditor.FindMp4AacFrames(probe);
         }
         catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException
@@ -847,7 +937,7 @@ public static class AudioLevelling
             };
         }
 
-        byte[] data = File.ReadAllBytes(path);
+        byte[] data = ReadAll(path);
 
         using var decoder = new AacDecoder();
         decoder.Initialize(located.Config);
@@ -866,7 +956,7 @@ public static class AudioLevelling
             };
         }
 
-        File.WriteAllBytes(path, data);
+        Commit(path, data, options);
 
         return new LevellingOutcome
         {
@@ -881,7 +971,7 @@ public static class AudioLevelling
     private static LevellingOutcome ApplyOpus(string path, double decibels, LevellingOptions options,
                                               LevellingMethod method)
     {
-        byte[] data = File.ReadAllBytes(path);
+        byte[] data = ReadAll(path);
 
         // Accumulate by default. output_gain is absolute, so a file levelled twice with "set"
         // would lose the first change; a caller that means to replace says so.
@@ -901,7 +991,7 @@ public static class AudioLevelling
             };
         }
 
-        File.WriteAllBytes(path, data);
+        Commit(path, data, options);
 
         return new LevellingOutcome
         {
@@ -1020,4 +1110,15 @@ public sealed class LevellingOptions
     /// computed from the original audio, because that figure already accounts for everything.
     /// </remarks>
     public bool ReplaceExistingGain { get; init; }
+
+    /// <summary>
+    /// Called once, when the levelled file is ready and before the original is replaced. As
+    /// <see cref="TagWriteOptions.BeforeCommit"/>; levelling always replaces, never in place.
+    /// </summary>
+    public Action<TagCommit>? BeforeCommit { get; init; }
+
+    /// <summary>The new path to write to, and null to replace the file.</summary>
+    internal string? Destination { get; init; }
+
+    internal CancellationToken Cancellation { get; init; }
 }

@@ -23,6 +23,9 @@ public sealed partial class WmaLosslessDecoder
 
     public int Channels => s.NumChannels;
 
+    /// <summary>The WAVEFORMATEXTENSIBLE channel mask from the extradata, or zero.</summary>
+    public uint ChannelMask { get; private set; }
+
     public int SamplesPerFrame => s.SamplesPerFrame;
 
     /// <summary>16 or 24. The output is s16 for 16 and s32-holding-24 for 24.</summary>
@@ -65,6 +68,7 @@ public sealed partial class WmaLosslessDecoder
         s.BitsPerSample = extradata[0] | (extradata[1] << 8);
         uint channelMask = (uint)(extradata[2] | (extradata[3] << 8)
                                 | (extradata[4] << 16) | (extradata[5] << 24));
+        ChannelMask = channelMask;
         s.DecodeFlags = extradata[14] | (extradata[15] << 8);
 
         if (s.BitsPerSample is not (16 or 24))

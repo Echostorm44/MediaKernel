@@ -251,13 +251,20 @@ namespace MediaKernel.Core.Audio.Wasapi
             in Guid riid,
             out nint ppv);
 
+        /// <summary>
+        /// Keeps COM running for the process, whichever thread asks and whichever lets go.
+        /// </summary>
+        /// <remarks>
+        /// Used and not CoInitializeEx, which is refused on a UI thread. The uninitialize that went
+        /// with it was made all the same, and took away the initialization of the UI's own.
+        /// </remarks>
         [LibraryImport(Ole32)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        public static partial int CoInitializeEx(nint pvReserved, uint dwCoInit);
+        public static partial int CoIncrementMTAUsage(out nint cookie);
 
         [LibraryImport(Ole32)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        public static partial void CoUninitialize();
+        public static partial int CoDecrementMTAUsage(nint cookie);
 
         /// <summary>
         /// Frees whatever a PROPVARIANT owns. For the string types that is a separately allocated
@@ -367,6 +374,12 @@ namespace MediaKernel.Core.Audio.Wasapi
                     thisPtr, pPwstrId, pPpDevice);
             }
         }
+
+        public int RegisterEndpointNotificationCallback(nint thisPtr, nint client) =>
+            ((delegate* unmanaged[Stdcall]<nint, nint, int>)vtable[6])(thisPtr, client);
+
+        public int UnregisterEndpointNotificationCallback(nint thisPtr, nint client) =>
+            ((delegate* unmanaged[Stdcall]<nint, nint, int>)vtable[7])(thisPtr, client);
     }
 
     /// <summary>

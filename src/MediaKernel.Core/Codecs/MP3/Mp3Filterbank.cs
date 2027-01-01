@@ -1,5 +1,7 @@
 using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace MediaKernel.Core.Codecs.MP3;
 
@@ -68,19 +70,9 @@ public sealed class Mp3Filterbank
         Span<float> subbandSamples = stackalloc float[SubbandCount * SamplesPerSubband];
         ProcessGranuleImdct(spectral, blockType, granuleInfo.MixedBlockFlag, overlapState, subbandSamples);
         
-        // Step 2: Polyphase synthesisfor each of 18 time slots
-        // (Frequency inversion is built into the merged IMDCT windows)
-        Span<float> subbandValues = stackalloc float[SubbandCount];
-        
-        for (int sample = 0; sample < SamplesPerSubband; sample++)
-        {
-            // Extract 32 subband values for this time slot (time-major layout from IMDCT)
-            for (int sb = 0; sb < SubbandCount; sb++)
-                subbandValues[sb] = subbandSamples[sample * SubbandCount + sb];
-            
-            // Synthesize 32 PCM samples via DCT-32 + windowed accumulation
-            SynthesizePolyphase(subbandValues, output.Slice(sample * SubbandCount, SubbandCount));
-        }
+        // Step 2: polyphase synthesis for each of 18 time slots, 32 PCM samples from each.
+        for (int slot = 0; slot < SpectralLines; slot += SubbandCount)
+            SynthesizePolyphase(subbandSamples.Slice(slot, SubbandCount), output.Slice(slot, SubbandCount));
     }
 
     /// <summary>
@@ -236,7 +228,7 @@ public sealed class Mp3Filterbank
         int longEnd = blockType == Mp3BlockType.Short ? (mixedBlock ? 2 : 0) : SubbandCount;
         
         // Long blocks (and mixed-block long subbands) — brute-force approach
-        ReadOnlySpan<float> cos36 = Mp3HuffmanTables.ImdctCos36;
+        Span<float> scratch = stackalloc float[36];
         ReadOnlySpan<float> longWindow = blockType switch
         {
             Mp3BlockType.Start => Mp3HuffmanTables.ImdctWindowStart,
@@ -252,18 +244,17 @@ public sealed class Mp3Filterbank
             Span<float> overlap = overlapState.Slice(j * SamplesPerSubband, SamplesPerSubband);
             ReadOnlySpan<float> input = spectral.Slice(j * SamplesPerSubband, SamplesPerSubband);
             
-            ProcessLongBlockBrute(input, overlap, subbandSamples, j, cos36, win);
+            ProcessLongBlockBrute(input, overlap, subbandSamples, j, scratch, win);
         }
         
         // Short blocks — brute-force imdct12 with standard short window
-        ReadOnlySpan<float> cos12 = Mp3HuffmanTables.ImdctCos12;
         ReadOnlySpan<float> shortWindow = Mp3HuffmanTables.ImdctWindowShort;
         for (int j = longEnd; j < SubbandCount; j++)
         {
             Span<float> overlap = overlapState.Slice(j * SamplesPerSubband, SamplesPerSubband);
             ReadOnlySpan<float> input = spectral.Slice(j * SamplesPerSubband, SamplesPerSubband);
             
-            ProcessShortBlockBrute(input, overlap, subbandSamples, j, cos12, shortWindow);
+            ProcessShortBlockBrute(input, overlap, subbandSamples, j, scratch, shortWindow);
         }
         
         // Frequency inversion for ALL odd subbands (brute-force doesn't have it built in)
@@ -464,25 +455,89 @@ public sealed class Mp3Filterbank
         ReadOnlySpan<float> spectral,
         Span<float> overlap,
         Span<float> outBuf, int subbandIdx,
-        ReadOnlySpan<float> cos36,
+        Span<float> scratch,
         ReadOnlySpan<float> win)
     {
-        Span<float> imdctOutput = stackalloc float[36];
-        
-        for (int n = 0; n < 36; n++)
-        {
-            float sum = 0;
-            int cosBase = n * 18;
-            for (int k = 0; k < 18; k++)
-                sum += spectral[k] * cos36[cosBase + k];
-            imdctOutput[n] = sum;
-        }
-        
+        Imdct36(spectral, scratch);
+
         for (int i = 0; i < SamplesPerSubband; i++)
         {
-            outBuf[i * SubbandCount + subbandIdx] = imdctOutput[i] * win[i] + overlap[i];
-            overlap[i] = imdctOutput[i + SamplesPerSubband] * win[i + SamplesPerSubband];
+            outBuf[i * SubbandCount + subbandIdx] = scratch[i] * win[i] + overlap[i];
+            overlap[i] = scratch[i + SamplesPerSubband] * win[i + SamplesPerSubband];
         }
+    }
+
+    /// <summary>
+    /// The 36 outputs side by side, one input after another. Every output is the same sum in the
+    /// same order as when each is worked out by itself, so it is the same to the last bit.
+    /// </summary>
+    private static void Imdct36(ReadOnlySpan<float> spectral, Span<float> result)
+    {
+        // Nothing is added by what is zero, and at the top of the spectrum most of it is.
+        int inputs = spectral[..SamplesPerSubband].LastIndexOfAnyExcept(0f) + 1;
+        if (inputs == 0)
+        {
+            result[..36].Clear();
+            return;
+        }
+
+        ref float from = ref MemoryMarshal.GetReference(spectral);
+        ref float table = ref MemoryMarshal.GetArrayDataReference(Cos36ByInput);
+        ref float to = ref MemoryMarshal.GetReference(result[..36]);
+
+        if (Vector256.IsHardwareAccelerated)
+        {
+            Vector256<float> a = default, b = default, c = default, d = default;
+            Vector128<float> e = default;
+            for (int k = 0; k < inputs; k++, table = ref Unsafe.Add(ref table, 36))
+            {
+                Vector256<float> x = Vector256.Create(Unsafe.Add(ref from, k));
+                a += x * Vector256.LoadUnsafe(ref table);
+                b += x * Vector256.LoadUnsafe(ref table, 8);
+                c += x * Vector256.LoadUnsafe(ref table, 16);
+                d += x * Vector256.LoadUnsafe(ref table, 24);
+                e += x.GetLower() * Vector128.LoadUnsafe(ref table, 32);
+            }
+            a.StoreUnsafe(ref to);
+            b.StoreUnsafe(ref to, 8);
+            c.StoreUnsafe(ref to, 16);
+            d.StoreUnsafe(ref to, 24);
+            e.StoreUnsafe(ref to, 32);
+            return;
+        }
+
+        for (nuint n = 0; n < 36; n += 12)
+        {
+            Vector128<float> a = default, b = default, c = default;
+            ref float row = ref Unsafe.Add(ref table, n);
+            for (int k = 0; k < inputs; k++, row = ref Unsafe.Add(ref row, 36))
+            {
+                Vector128<float> x = Vector128.Create(Unsafe.Add(ref from, k));
+                a += x * Vector128.LoadUnsafe(ref row);
+                b += x * Vector128.LoadUnsafe(ref row, 4);
+                c += x * Vector128.LoadUnsafe(ref row, 8);
+            }
+            a.StoreUnsafe(ref to, n);
+            b.StoreUnsafe(ref to, n + 4);
+            c.StoreUnsafe(ref to, n + 8);
+        }
+    }
+
+    /// <summary>The cosines with all 36 outputs of one input together.</summary>
+    private static readonly float[] Cos36ByInput = Transposed(Mp3HuffmanTables.ImdctCos36, 36, 18);
+
+    /// <summary>The same for the short transform, 12 of each input.</summary>
+    private static readonly float[] Cos12ByInput = Transposed(Mp3HuffmanTables.ImdctCos12, 12, 6);
+
+    private static float[] Transposed(ReadOnlySpan<float> table, int outputs, int inputs)
+    {
+        var turned = new float[table.Length];
+        for (int n = 0; n < outputs; n++)
+        {
+            for (int k = 0; k < inputs; k++)
+                turned[(k * outputs) + n] = table[(n * inputs) + k];
+        }
+        return turned;
     }
     
     /// <summary>
@@ -493,17 +548,17 @@ public sealed class Mp3Filterbank
         ReadOnlySpan<float> spectral,
         Span<float> overlap,
         Span<float> outBuf, int subbandIdx,
-        ReadOnlySpan<float> cos12,
+        Span<float> scratch,
         ReadOnlySpan<float> shortWindow)
     {
-        Span<float> out2 = stackalloc float[12];
-        
+        Span<float> out2 = scratch[..12];
+
         // First 6 output positions: copy from overlap buffer
         for (int i = 0; i < 6; i++)
             outBuf[i * SubbandCount + subbandIdx] = overlap[i];
         
         // Window 0: imdct12(offset=0)
-        Imdct12Brute(out2, spectral, 0, cos12);
+        Imdct12Brute(out2, spectral, 0);
         for (int i = 0; i < 6; i++)
         {
             outBuf[(6 + i) * SubbandCount + subbandIdx] = out2[i] * shortWindow[i] + overlap[6 + i];
@@ -511,7 +566,7 @@ public sealed class Mp3Filterbank
         }
         
         // Window 1: imdct12(offset=1)
-        Imdct12Brute(out2, spectral, 1, cos12);
+        Imdct12Brute(out2, spectral, 1);
         for (int i = 0; i < 6; i++)
         {
             outBuf[(12 + i) * SubbandCount + subbandIdx] = out2[i] * shortWindow[i] + overlap[12 + i];
@@ -519,7 +574,7 @@ public sealed class Mp3Filterbank
         }
         
         // Window 2: imdct12(offset=2) — updates overlap only
-        Imdct12Brute(out2, spectral, 2, cos12);
+        Imdct12Brute(out2, spectral, 2);
         for (int i = 0; i < 6; i++)
         {
             overlap[i]      = out2[i] * shortWindow[i] + overlap[i];
@@ -536,17 +591,20 @@ public sealed class Mp3Filterbank
     private static void Imdct12Brute(
         Span<float> output,
         ReadOnlySpan<float> input,
-        int offset,
-        ReadOnlySpan<float> cos12)
+        int offset)
     {
-        for (int n = 0; n < 12; n++)
+        Vector128<float> a = default, b = default, c = default;
+        ref float table = ref MemoryMarshal.GetArrayDataReference(Cos12ByInput);
+        for (int k = 0; k < 6; k++, table = ref Unsafe.Add(ref table, 12))
         {
-            float sum = 0;
-            int cosBase = n * 6;
-            for (int k = 0; k < 6; k++)
-                sum += input[offset + k * 3] * cos12[cosBase + k];
-            output[n] = sum;
+            Vector128<float> x = Vector128.Create(input[offset + k * 3]);
+            a += x * Vector128.LoadUnsafe(ref table);
+            b += x * Vector128.LoadUnsafe(ref table, 4);
+            c += x * Vector128.LoadUnsafe(ref table, 8);
         }
+        a.CopyTo(output);
+        b.CopyTo(output[4..]);
+        c.CopyTo(output[8..]);
     }
     
     // ──────────────────────────────────────────────────────────────────────
@@ -576,12 +634,15 @@ public sealed class Mp3Filterbank
         Dct32(synthBuffer.AsSpan(synthBufferOffset), subbandSamples);
         
         // Windowed accumulation → 32 output samples
-        ApplyWindow(synthBuffer, synthBufferOffset, Mp3HuffmanTables.SynthesisWindowArray, output);
+        ApplyWindow(synthBuffer, synthBufferOffset, PaddedWindow, output);
         
         // Advance circular buffer
         synthBufferOffset = (synthBufferOffset - 32) & 511;
     }
     
+    /// <summary>The window, and one value more for the vector that reaches just past it.</summary>
+    private static readonly float[] PaddedWindow = [.. Mp3HuffmanTables.SynthesisWindowArray, 0f];
+
     /// <summary>
     /// Apply synthesis window to produce 32 PCM samples from the circular synth buffer.
     /// Ported from FFmpeg's ff_mpadsp_apply_window_float in mpegaudiodsp_template.c.
@@ -598,47 +659,94 @@ public sealed class Mp3Filterbank
         // the current DCT slot's data to offset+512 for stride-64 wrap-around.
         Array.Copy(synthBuf, offset, synthBuf, offset + 512, 32);
         
-        // Sample 0: sum = Σ w[t*64]*buf[16+t*64] - Σ w[32+t*64]*buf[48+t*64]
-        float sum = 0;
-        for (int t = 0; t < 8; t++)
-            sum += window[t * 64] * synthBuf[offset + 16 + t * 64];
-        for (int t = 0; t < 8; t++)
-            sum -= window[32 + t * 64] * synthBuf[offset + 48 + t * 64];
-        samples[0] = sum;
-        
-        // Samples 1..15 (forward) and 31..17 (backward), two at a time
-        for (int j = 1; j < 16; j++)
+        // Samples 0..15 and 32..17, several side by side. Of the pair, the first reads the buffer
+        // forward from 16 and backward from 48 and the second the other way round, and each is
+        // summed in the order it would be by itself, so the result is the same to the last bit.
+        ref float buffer = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(synthBuf), offset);
+        ref float w = ref MemoryMarshal.GetArrayDataReference(window);
+        ArgumentOutOfRangeException.ThrowIfLessThan(samples.Length, 32);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(offset, 512);
+        ref float to = ref MemoryMarshal.GetReference(samples);
+
+        if (Vector256.IsHardwareAccelerated)
         {
-            sum = 0;
-            float sum2 = 0;
-            
-            // First group: p = synth_buf + 16 + j
-            for (int t = 0; t < 8; t++)
+            for (nuint j = 0; j < 16; j += 8)
             {
-                float tmp = synthBuf[offset + 16 + j + t * 64];
-                sum  += window[j + t * 64] * tmp;           // w[j + t*64]
-                sum2 -= window[32 - j + t * 64] * tmp;      // w2[t*64] where w2 = window + 32 - j
+                Vector256<float> sum = default, sum2 = default;
+                nuint back = 25 - j;     // The mirrored samples, 32 - j and the seven before it.
+                for (nuint t = 0; t < 512; t += 64)
+                {
+                    Vector256<float> forward = Vector256.LoadUnsafe(ref buffer, 16 + j + t);
+                    sum += Vector256.LoadUnsafe(ref w, j + t) * forward;
+                    sum2 -= Vector256.LoadUnsafe(ref w, back + t) * Reversed(forward);
+                }
+                for (nuint t = 0; t < 512; t += 64)
+                {
+                    Vector256<float> backward = Vector256.LoadUnsafe(ref buffer, 16 + back + t);
+                    sum -= Vector256.LoadUnsafe(ref w, 32 + j + t) * Reversed(backward);
+                    sum2 -= Vector256.LoadUnsafe(ref w, 32 + back + t) * backward;
+                }
+
+                // There is no sample 32: what comes out for it is left behind.
+                if (j == 0)
+                {
+                    sum2.GetLower().StoreUnsafe(ref to, back);
+                    Vector128<float> upper = sum2.GetUpper();
+                    Unsafe.Add(ref to, 29) = upper.GetElement(0);
+                    Unsafe.Add(ref to, 30) = upper.GetElement(1);
+                    Unsafe.Add(ref to, 31) = upper.GetElement(2);
+                }
+                else
+                {
+                    sum2.StoreUnsafe(ref to, back);
+                }
+                sum.StoreUnsafe(ref to, j);
             }
-            
-            // Second group: p = synth_buf + 48 - j
-            for (int t = 0; t < 8; t++)
-            {
-                float tmp = synthBuf[offset + 48 - j + t * 64];
-                sum  -= window[32 + j + t * 64] * tmp;      // (w+32)[t*64]
-                sum2 -= window[64 - j + t * 64] * tmp;      // (w2+32)[t*64]
-            }
-            
-            samples[j] = sum;
-            samples[32 - j] = sum2;
         }
-        
+        else
+        {
+            for (nuint j = 0; j < 16; j += 4)
+            {
+                Vector128<float> sum = default, sum2 = default;
+                nuint back = 29 - j;
+                for (nuint t = 0; t < 512; t += 64)
+                {
+                    Vector128<float> forward = Vector128.LoadUnsafe(ref buffer, 16 + j + t);
+                    sum += Vector128.LoadUnsafe(ref w, j + t) * forward;
+                    sum2 -= Vector128.LoadUnsafe(ref w, back + t) * Vector128.Shuffle(forward, Vector128.Create(3, 2, 1, 0));
+                }
+                for (nuint t = 0; t < 512; t += 64)
+                {
+                    Vector128<float> backward = Vector128.LoadUnsafe(ref buffer, 16 + back + t);
+                    sum -= Vector128.LoadUnsafe(ref w, 32 + j + t) * Vector128.Shuffle(backward, Vector128.Create(3, 2, 1, 0));
+                    sum2 -= Vector128.LoadUnsafe(ref w, 32 + back + t) * backward;
+                }
+
+                if (j == 0)
+                {
+                    Unsafe.Add(ref to, 29) = sum2.GetElement(0);
+                    Unsafe.Add(ref to, 30) = sum2.GetElement(1);
+                    Unsafe.Add(ref to, 31) = sum2.GetElement(2);
+                }
+                else
+                {
+                    sum2.StoreUnsafe(ref to, back);
+                }
+                sum.StoreUnsafe(ref to, j);
+            }
+        }
+
         // Sample 16: sum = -Σ w[48+t*64]*buf[32+t*64]
-        sum = 0;
+        float middle = 0;
         for (int t = 0; t < 8; t++)
-            sum -= window[48 + t * 64] * synthBuf[offset + 32 + t * 64];
-        samples[16] = sum;
+            middle -= window[48 + t * 64] * synthBuf[offset + 32 + t * 64];
+        samples[16] = middle;
     }
-    
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<float> Reversed(Vector256<float> v) =>
+        Vector256.Shuffle(v, Vector256.Create(7, 6, 5, 4, 3, 2, 1, 0));
+
     /// <summary>
     /// Static helper to process a granule without synthesis (for tests).
     /// </summary>

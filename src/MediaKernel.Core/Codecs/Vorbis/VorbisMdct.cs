@@ -5,6 +5,7 @@
 
 using System;
 using System.Runtime.CompilerServices;
+using MediaKernel.Core.Dsp.Tx;
 
 namespace MediaKernel.Core.Codecs.Vorbis;
 
@@ -23,6 +24,8 @@ public class VorbisMdct
     // win[i] = sin(π/2 * sin²(π * (i + 0.5) / (N/2)))  for i = 0..N/2-1
     private readonly float[] window;
 
+    private readonly TxMdct transform;
+
     /// <summary>
     /// Creates an MDCT transformer for the specified block size.
     /// </summary>
@@ -35,6 +38,7 @@ public class VorbisMdct
         halfSize = blockSize / 2;
         quarterSize = blockSize / 4;
 
+        transform = TxMdct.Create(halfSize, inverse: true, full: false, scale: -1.0f);
         window = new float[halfSize];
         ComputeWindow();
     }
@@ -78,25 +82,12 @@ public class VorbisMdct
         //   First:  π*(N-2i-1)*(2k+1)/(2N)     (negated sum)
         //   Second: π*(3N/2+2i+1)*(2k+1)/(2N)  (positive sum)
 
-        double piOver2N = Math.PI / (2.0 * blockSize);
-
-        for (int i = 0; i < quarterSize; i++)
-        {
-            double phase = piOver2N * (blockSize - 2 * i - 1);
-            double sum = 0;
-            for (int k = 0; k < halfSize; k++)
-                sum += input[k] * Math.Cos((2 * k + 1) * phase);
-            output[i] = (float)(-sum);
-        }
-
-        for (int i = 0; i < quarterSize; i++)
-        {
-            double phase = piOver2N * (3 * halfSize + 2 * i + 1);
-            double sum = 0;
-            for (int k = 0; k < halfSize; k++)
-                sum += input[k] * Math.Cos((2 * k + 1) * phase);
-            output[quarterSize + i] = (float)sum;
-        }
+        //
+        // This summed that formula as it stands until 2026-12-22, one cosine for every
+        // coefficient of every sample, and a minute of music took 27 seconds to decode. The gates
+        // compared the samples and never the time. vorbisdec.c asks av_tx for the same transform
+        // with a scale of -1, and that is what this is.
+        transform.Transform(output[..halfSize], input[..halfSize]);
     }
 
     /// <summary>

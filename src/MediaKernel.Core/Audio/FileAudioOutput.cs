@@ -257,11 +257,11 @@ public sealed class FileAudioOutput : IAudioOutput
 
     /// <inheritdoc/>
     /// <remarks>
-    /// False for anything but <see cref="DeviceId"/>. A sink that accepted any id and kept
+    /// False for anything but <see cref="DeviceId"/>, or null, since there is only the one. A sink that accepted any id and kept
     /// writing to the same stream would report success for a device change that did not happen.
     /// </remarks>
-    public bool SetDevice(string deviceId) =>
-        string.Equals(deviceId, DeviceId, StringComparison.Ordinal);
+    public bool SetDevice(string? deviceId) =>
+        deviceId is null || string.Equals(deviceId, DeviceId, StringComparison.Ordinal);
 
     /// <inheritdoc/>
     public float Volume

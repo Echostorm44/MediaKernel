@@ -199,7 +199,7 @@ public sealed class AuDemuxer : IDisposable
         }
         if (toRead <= 0) return 0;
 
-        int read = _stream.Read(buffer[..toRead]);
+        int read = _stream.ReadAtLeast(buffer[..toRead], toRead, throwOnEndOfStream: false);
         _currentPosition += read;
         return read / bytesPerFrame * bytesPerFrame;
     }
@@ -247,11 +247,25 @@ public sealed class AuDemuxer : IDisposable
         if (!_isInitialized || _header.BytesPerFrame == 0)
             return false;
         
-        long frameOffset = (long)(timeSeconds * _header.SampleRate);
+        return SeekToSampleFrame((long)(timeSeconds * _header.SampleRate));
+    }
+
+    /// <summary>The sample frame the next read starts at.</summary>
+    public long CurrentSampleFrame =>
+        _header.BytesPerFrame > 0 ? _currentPosition / _header.BytesPerFrame : 0;
+
+    /// <summary>
+    /// Seeks to a sample frame, or to the end when there are not that many.
+    /// </summary>
+    public bool SeekToSampleFrame(long frameOffset)
+    {
+        if (!_isInitialized || _header.BytesPerFrame == 0 || !_stream.CanSeek)
+            return false;
+
         long byteOffset = frameOffset * _header.BytesPerFrame;
         
         // Clamp to valid range
-        long maxOffset = _header.DataSize != 0xFFFFFFFF 
+        long maxOffset = _header.DataSize != 0xFFFFFFFF && _header.DataSize != 0
             ? _header.DataSize 
             : _stream.Length - _dataStartPosition;
         

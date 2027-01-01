@@ -729,7 +729,8 @@ public sealed class MpegPsDemuxer : IDisposable
         => (startCode >= 0x000001C0 && startCode <= 0x000001DF)   // audio
         || (startCode >= 0x000001E0 && startCode <= 0x000001EF)   // video
         || startCode == 0x000001BD                                // private_stream_1
-        || startCode == PrivateStream2Code
+                                                                  // not private_stream_2, which
+                                                                  // is a DVD's navigation data
         || startCode == 0x000001FD;                               // extended stream id
 
     private MpegPsPacket? ParsePesPacket(uint startCode, bool discardData)

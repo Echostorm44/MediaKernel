@@ -38,6 +38,8 @@ public sealed class WmaLosslessDecoderAdapter : AudioDecoderAdapterBase
 
     public override int Channels => decoder.Channels;
 
+    public override ulong ChannelMask => decoder.ChannelMask;
+
     /// <summary>
     /// Bits the frame just returned read past the end of its data. Zero for every frame whose
     /// bitstream is complete; positive only for the final frame of a truncated stream, whose

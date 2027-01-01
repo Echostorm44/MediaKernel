@@ -24,6 +24,75 @@ namespace MediaKernel.Core.Ripping;
 /// <summary>
 /// Base interface for audio encoders.
 /// </summary>
+/// <remarks>
+/// <para>
+/// <b><see cref="FinalizeAsync"/> is the only signal that an encode FINISHED.</b>
+/// <see cref="IAsyncDisposable.DisposeAsync"/> releases the encoder's resources and writes
+/// nothing: it does not finalize, and it neither writes to nor closes the <see cref="Stream"/>
+/// it was handed. The caller opened that stream and the caller disposes it.
+/// An encode that is disposed without <see cref="FinalizeAsync"/> is <b>output to discard</b>.
+/// </para>
+/// <para>
+/// This cannot be decided inside the library. Only the caller knows what it still intended to
+/// send, so only the caller can tell an encode that finished from one that was cancelled or
+/// thrown out; and the encoder does not own the stream it was given, so it cannot tell a
+/// temporary file it may destroy from the caller's only copy of something.
+/// </para>
+/// <para>
+/// <b>What an abandoned encode actually leaves behind differs by format and is not a property
+/// to lean on.</b> ALAC, AAC and Opus leave something no player will open, because the trailer
+/// a reader needs - an MP4 <c>moov</c>, an Ogg end-of-stream page - is written by
+/// <see cref="FinalizeAsync"/>. WAV, FLAC and MP3 leave a <i>playable</i> file holding whatever
+/// was fed before the abandonment, with nothing in it saying it is short. The
+/// <c>encode-abandoned</c> gate measures all six against a recorded table.
+/// </para>
+/// <para>
+/// <b>The caller pattern.</b> Encode to a temporary path, set a success flag as the last
+/// statement after <see cref="FinalizeAsync"/> returns, discard the temporary in a
+/// <c>finally</c> when the flag is false, and rename onto the destination only on success:
+/// </para>
+/// <code>
+/// string temp = destination + ".partial";
+/// bool succeeded = false;
+///
+/// try
+/// {
+///     await using (FileStream output = File.Create(temp))
+///     await using (IAudioEncoder encoder = AudioEncoderFactory.Create(format))
+///     {
+///         await encoder.InitializeAsync(output, settings, ct);
+///         await encoder.EncodeSamplesAsync(pcm, ct);
+///         await encoder.FinalizeAsync(ct);
+///     }
+///
+///     File.Move(temp, destination, overwrite: true);
+///     succeeded = true;              // last statement: nothing after it can throw
+/// }
+/// finally
+/// {
+///     if (!succeeded)
+///     {
+///         try { File.Delete(temp); }
+///         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+///     }
+/// }
+/// </code>
+/// <para>
+/// The flag is read in the <c>finally</c> so that an early <c>return</c> is covered as well as an
+/// exception or a cancellation; a <c>catch</c> would miss it. The <c>using</c> blocks sit
+/// <i>inside</i> the <c>try</c> so that the stream is closed by the time the cleanup runs: put
+/// the <c>try</c>/<c>finally</c> inside them instead and the delete meets a file that is still
+/// open. The delete is guarded because a scanner can hold the temporary, and an exception from
+/// the <c>finally</c> would replace the one that says why the encode failed.
+/// </para>
+/// <para>
+/// <b>Do not call <see cref="FinalizeAsync"/> from the <c>finally</c> itself.</b> That is the
+/// obvious-looking shape and it is the wrong one: it runs on the failure path too, writes the
+/// trailer onto a partial encode, and produces a well-formed file holding 40% of the track -
+/// which is a worse outcome than either no file or a broken one, because nothing distinguishes
+/// it from a good one.
+/// </para>
+/// </remarks>
 public interface IAudioEncoder : IAsyncDisposable
 {
     /// <summary>Encoder name.</summary>
@@ -42,7 +111,11 @@ public interface IAudioEncoder : IAsyncDisposable
     /// <summary>Encode audio samples.</summary>
     Task EncodeSamplesAsync(ReadOnlyMemory<byte> samples, CancellationToken cancellationToken = default);
     
-    /// <summary>Finalize the encoding and write trailer.</summary>
+    /// <summary>
+    /// Finalize the encoding and write trailer. This is the only signal that the encode
+    /// finished; see the remarks on <see cref="IAudioEncoder"/> for what happens when it is
+    /// not called, and for the caller pattern that discards an abandoned encode.
+    /// </summary>
     Task FinalizeAsync(CancellationToken cancellationToken = default);
 }
 
@@ -53,6 +126,11 @@ public sealed class AudioEncoderSettings
 {
     public int SampleRate { get; init; } = 44100;
     public int Channels { get; init; } = 2;
+
+    /// <summary>
+    /// How the samples handed over are stored: 16, 24, or 32 for floating point from -1 to 1. FLAC
+    /// and ALAC take 16 and 24, MP3, AAC and Opus 16 and 32, WAV all three.
+    /// </summary>
     public int BitsPerSample { get; init; } = 16;
     
     // Lossy encoder settings
@@ -62,13 +140,20 @@ public sealed class AudioEncoderSettings
     
     // FLAC settings
     public int FlacCompressionLevel { get; init; } = 5; // 0-8
-    
+
+    /// <summary>
+    /// Whether an MP3 begins with the frame that states its length, what to leave out at either
+    /// end, and a table for seeking. Needs an output that can be gone back into; without it a song
+    /// plays with a gap before and after.
+    /// </summary>
+    public bool Mp3InfoFrame { get; init; } = true;
+
     // Metadata
     public AudioMetadata? Metadata { get; init; }
 
     /// <summary>
     /// An MP4 <c>udta</c> payload to carry onto the output verbatim, in place of building one
-    /// from <see cref="Metadata"/>. Honoured by the ALAC encoder only; ignored elsewhere.
+    /// from <see cref="Metadata"/>. Honoured by the ALAC and AAC encoders; ignored elsewhere.
     /// </summary>
     /// <remarks>
     /// Format-specific on purpose, and named for the box it is. <see cref="AudioMetadata"/> is a
@@ -78,6 +163,22 @@ public sealed class AudioEncoderSettings
     /// See <c>Mp4AudioTrack.VerbatimUdta</c> for what was measured in the user's own library.
     /// </remarks>
     public byte[]? VerbatimMp4Udta { get; init; }
+
+    /// <summary>
+    /// The Ogg logical bitstream serial number to write, or null for a random one. Honoured by the
+    /// Opus encoder; ignored elsewhere.
+    /// </summary>
+    /// <remarks>
+    /// RANDOM IS THE RIGHT DEFAULT AND REPRODUCIBLE IS SOMETIMES NECESSARY. The serial identifies a
+    /// logical bitstream inside a physical one, and it is random by convention so that two streams
+    /// multiplexed together cannot collide - nothing here knows what a caller will mux its output
+    /// with, so nothing here may quietly pick a constant. But it is also the ONLY part of the Opus
+    /// output that is not a function of the input - the vendor string is a fixed literal and
+    /// OpusHead comes from the encoder's own extradata - so encoding the same PCM twice differs in
+    /// those four bytes and nowhere else. A caller generating fixtures, which needs the same seed
+    /// to produce the same bytes, states the number and gets exactly that.
+    /// </remarks>
+    public uint? OggSerialNumber { get; init; }
 }
 
 /// <summary>
@@ -582,9 +683,13 @@ public sealed class Mp3Encoder : IAudioEncoder
     private long encodedSamples;
     private short[]? left;
     private short[]? right;
+    private float[]? leftFloat;
+    private float[]? rightFloat;
     private byte[]? mp3Buffer;
     private readonly byte[] carry = new byte[8];
     private int carryLength;
+    private Mp3InfoFrame? info;
+    private long infoPosition;
 
     /// <summary>How many sample frames have gone into the encoder.</summary>
     public long EncodedSamples => encodedSamples;
@@ -596,10 +701,10 @@ public sealed class Mp3Encoder : IAudioEncoder
     public async Task InitializeAsync(Stream output, AudioEncoderSettings settings,
         CancellationToken cancellationToken = default)
     {
-        if (settings.BitsPerSample != 16)
+        if (settings.BitsPerSample is not (16 or 32))
             throw new NotSupportedException(
-                $"MP3 encoder: {settings.BitsPerSample}-bit input is not supported; LAME's "
-              + "entry point here takes 16-bit PCM.");
+                $"MP3 encoder: {settings.BitsPerSample}-bit input is not supported; LAME is "
+              + "handed 16-bit PCM or floats.");
         if (settings.Channels is < 1 or > 2)
             throw new NotSupportedException(
                 $"MP3 encoder: {settings.Channels} channels; MP3 carries one or two.");
@@ -625,7 +730,7 @@ public sealed class Mp3Encoder : IAudioEncoder
         LameSetGet.SetOutSamplerate(gfp, settings.SampleRate);
         LameSetGet.SetBrate(gfp, settings.Bitrate);
 
-        // The Xing tag is the muxer's business, and nothing here writes one.
+        // The Xing tag is the muxer's business, as it is in ffmpeg: see Mp3InfoFrame.
         LameSetGet.SetWriteVbrTag(gfp, 0);
         LameSetGet.SetDisableReservoir(gfp, 0);
         LameSetGet.SetCopyright(gfp, 0);
@@ -636,6 +741,16 @@ public sealed class Mp3Encoder : IAudioEncoder
             throw new InvalidOperationException(
                 $"MP3 encoder: lame_init_params rejected {settings.SampleRate} Hz, "
               + $"{channels} channel(s) at {settings.Bitrate} kbps (returned {rc}).");
+
+        int rate = LameSetGet.GetOutSamplerate(gfp);
+
+        if (settings.Mp3InfoFrame && output.CanSeek
+            && Muxers.Mp3InfoFrame.TryCreate(rate, channels, settings.Bitrate) is { } frame)
+        {
+            info = frame;
+            infoPosition = output.Position;
+            await output.WriteAsync(frame.Bytes, cancellationToken);
+        }
 
         initialized = true;
     }
@@ -749,7 +864,7 @@ public sealed class Mp3Encoder : IAudioEncoder
                 "MP3 encoder: EncodeSamplesAsync after FinalizeAsync.");
 
         ReadOnlyMemory<byte> input = samples;
-        int bytesPerFrame = 2 * channels;
+        int bytesPerFrame = settings.BitsPerSample / 8 * channels;
 
         if (carryLength > 0)
         {
@@ -777,10 +892,16 @@ public sealed class Mp3Encoder : IAudioEncoder
     private async Task EncodeInterleavedAsync(
         ReadOnlyMemory<byte> interleavedMemory, CancellationToken cancellationToken)
     {
-        int count = interleavedMemory.Length / (2 * channels);
+        bool floats = settings.BitsPerSample == 32;
+        int count = interleavedMemory.Length / (settings.BitsPerSample / 8 * channels);
         if (count == 0) return;
 
-        if (left == null || left.Length < count)
+        if (floats && (leftFloat == null || leftFloat.Length < count))
+        {
+            leftFloat = new float[count];
+            rightFloat = new float[count];
+        }
+        else if (!floats && (left == null || left.Length < count))
         {
             left = new short[count];
             right = new short[count];
@@ -797,7 +918,10 @@ public sealed class Mp3Encoder : IAudioEncoder
                 $"MP3 encoder: lame_encode_buffer returned {written}.");
 
         if (written > 0)
+        {
+            info?.Add(mp3Buffer.AsSpan(0, written));
             await output!.WriteAsync(mp3Buffer.AsMemory(0, written), cancellationToken);
+        }
 
         encodedSamples += count;
     }
@@ -808,6 +932,22 @@ public sealed class Mp3Encoder : IAudioEncoder
     /// </remarks>
     private int Deinterleave(ReadOnlySpan<byte> interleaved, int count)
     {
+        if (settings.BitsPerSample == 32)
+        {
+            ReadOnlySpan<float> samples = MemoryMarshal.Cast<byte, float>(interleaved);
+            for (int i = 0; i < count; i++)
+            {
+                leftFloat![i] = samples[i * channels] * 32768f;
+                if (channels == 2)
+                    rightFloat![i] = samples[(i * 2) + 1] * 32768f;
+            }
+
+            return LameApi.LameEncodeBufferFloat(
+                gfp!, leftFloat.AsSpan(0, count),
+                channels == 2 ? rightFloat!.AsSpan(0, count) : default,
+                count, mp3Buffer!, mp3Buffer!.Length);
+        }
+
         for (int i = 0; i < count; i++)
         {
             int o = i * 2 * channels;
@@ -840,7 +980,22 @@ public sealed class Mp3Encoder : IAudioEncoder
             throw new InvalidOperationException(
                 $"MP3 encoder: lame_encode_flush returned {written}.");
         if (written > 0)
+        {
+            info?.Add(mp3Buffer.AsSpan(0, written));
             await output.WriteAsync(mp3Buffer.AsMemory(0, written), cancellationToken);
+        }
+
+        if (info is not null)
+        {
+            // Counted at the rate that came out, should LAME have changed it.
+            long samples = (long)Math.Round(encodedSamples * (double)LameSetGet.GetOutSamplerate(gfp) / settings.SampleRate);
+            info.Finish(LameSetGet.GetEncoderDelay(gfp), samples);
+
+            long end = output.Position;
+            output.Position = infoPosition;
+            await output.WriteAsync(info.Bytes, cancellationToken);
+            output.Position = end;
+        }
 
         LameApi.LameClose(gfp);
         gfp = null;
@@ -909,12 +1064,8 @@ public sealed class OpusEncoder : IAudioEncoder
     /// How far the psychoacoustic model may look ahead, in milliseconds: FFmpeg's own default.
     /// </summary>
     /// <remarks>
-    /// <c>OPUS_MAX_LOOKAHEAD</c> is 360 ms, which buffers 144 frames before the first packet
-    /// comes out - so a whole album rip emits nothing for the first 2.9 seconds of each track
-    /// and then catches up. A shorter setting would cut that, and it changes nothing else: the
-    /// frame size is the delay rounded down to a CELT block and capped at 960 samples, which
-    /// anything from 20 ms up already reaches. The default is kept because it is the path
-    /// FFmpeg's encoder is actually driven down, and latency is not what a ripper is short of.
+    /// <c>OPUS_MAX_LOOKAHEAD</c> is 360 ms, or 144 steps of 2.5 ms, which is how much sound the
+    /// encoder holds. See <see cref="OpusEncOptions.SubmitSteps"/> for why it is given it in steps.
     /// </remarks>
     private const float LookaheadMs = OpusEncConstants.MaxLookaheadMs;
 
@@ -932,7 +1083,9 @@ public sealed class OpusEncoder : IAudioEncoder
     /// the file is the right length with the right headers, and the audio is uncorrelated with
     /// the input, which is only visible by measuring it.
     /// </remarks>
-    private float[][] planes = [];
+    private OpusInputFrame? filling;
+
+    private float[][] planes => filling!.Data;
 
     /// <summary>
     /// Frames handed to the encoder, oldest first, so their buffers can be taken back once it
@@ -943,19 +1096,11 @@ public sealed class OpusEncoder : IAudioEncoder
     /// The encoder pops the queue from the front, so a frame no longer in its queue has been
     /// consumed and its planes can be written again.
     /// </para>
-    /// <para>
-    /// <b>At the default lookahead this recovers almost nothing, and that is the design rather
-    /// than a shortfall.</b> The model buffers 144 frames before it emits a packet, so the
-    /// frames have to coexist - FFmpeg holds 144 cloned AVFrames for the same reason - and
-    /// nothing is consumed until the stream is drained. The pool is what keeps a SHORTER
-    /// lookahead from allocating 7.7 KB a frame for the length of a track; at this one the 144
-    /// buffers are the model's working set.
-    /// </para>
     /// </remarks>
     private readonly Queue<OpusInputFrame> issued = new();
 
     /// <summary>Plane sets the encoder has finished with, ready to be filled again.</summary>
-    private readonly Stack<float[][]> spare = new();
+    private readonly Stack<OpusInputFrame> spare = new();
 
     /// <summary>The packet buffer the encoder writes into.</summary>
     private byte[] packet = [];
@@ -1017,12 +1162,12 @@ public sealed class OpusEncoder : IAudioEncoder
               + "mapping families that neither it nor this writer implements.");
         }
 
-        if (settings.BitsPerSample != 16)
+        if (settings.BitsPerSample is not (16 or 32))
         {
             throw new NotSupportedException(
                 $"{settings.BitsPerSample}-bit input is not converted here. The samples arrive "
-              + "as bytes through this interface and only the signed 16-bit interleaved layout "
-              + "is decoded; anything else would be guessed at.");
+              + "as bytes through this interface, as signed 16-bit or as 32-bit float, both "
+              + "interleaved; anything else would be guessed at.");
         }
 
         this.output = output;
@@ -1037,15 +1182,21 @@ public sealed class OpusEncoder : IAudioEncoder
             Channels = settings.Channels,
             SampleRate = CodecSampleRate,
             BitRate = bitRate,
-            Options = new OpusEncOptions { MaxDelayMs = LookaheadMs, ApplyPhaseInv = true },
+            Options = new OpusEncOptions { MaxDelayMs = LookaheadMs, ApplyPhaseInv = true, SubmitSteps = true },
         };
 
         OpusEnc.OpusEncodeInit(encoder);
 
-        planes = NewPlanes();
+        filling = NewFrame();
         packet = new byte[OpusEnc.MaxPacketSize];
 
-        serialNumber = (uint)Random.Shared.Next();
+        // THE ONE THING IN THIS ENCODER THAT IS NOT A FUNCTION OF ITS INPUT. An Ogg stream's serial
+        // number identifies the logical bitstream inside the physical one, and it is random by
+        // convention precisely so that two streams multiplexed together do not collide - which is
+        // the right default and is why it stays the default. It also means encoding the same PCM
+        // twice produces two different files, so a caller that needs byte-reproducible output -
+        // a fixture generator seeding a tree, for one - can state the number instead.
+        serialNumber = settings.OggSerialNumber ?? (uint)Random.Shared.Next();
 
         // OpusHead IS the encoder's extradata - opus_write_extradata writes exactly the
         // nineteen bytes the Ogg mapping calls for, pre-skip included - so it is written as it
@@ -1208,12 +1359,12 @@ public sealed class OpusEncoder : IAudioEncoder
             throw new InvalidOperationException("The encoder has already been finalized.");
 
         int channels = settings.Channels;
-        int frameBytes = 2 * channels;
+        int frameBytes = settings.BitsPerSample / 8 * channels;
 
         if (samples.Length % frameBytes != 0)
         {
             throw new ArgumentException(
-                $"{samples.Length} bytes is not a whole number of {channels}-channel 16-bit "
+                $"{samples.Length} bytes is not a whole number of {channels}-channel {settings.BitsPerSample}-bit "
               + "frames. Truncating the remainder would lose a sample per call and drift the "
               + "stream against its timestamps.", nameof(samples));
         }
@@ -1238,7 +1389,7 @@ public sealed class OpusEncoder : IAudioEncoder
     }
 
     /// <summary>
-    /// Signed 16-bit interleaved in, one float plane per channel out.
+    /// Interleaved 16-bit or float in, one float plane per channel out.
     /// </summary>
     /// <remarks>
     /// Divided by 32,768, which is what swresample does for s16 to float, and the same constant
@@ -1249,6 +1400,17 @@ public sealed class OpusEncoder : IAudioEncoder
     private void Deinterleave(ReadOnlySpan<byte> input, int frames)
     {
         int channels = settings.Channels;
+
+        if (settings.BitsPerSample == 32)
+        {
+            ReadOnlySpan<float> samples = MemoryMarshal.Cast<byte, float>(input);
+            for (int f = 0; f < frames; f++)
+            {
+                for (int ch = 0; ch < channels; ch++)
+                    planes[ch][buffered + f] = samples[(f * channels) + ch];
+            }
+            return;
+        }
 
         for (int f = 0; f < frames; f++)
         {
@@ -1275,65 +1437,49 @@ public sealed class OpusEncoder : IAudioEncoder
 
         if (count < frameSize)
         {
-            // A SHORT LAST FRAME, whose tail is cleared so that stale audio is not encoded
-            // past the end of the input.
-            //
-            // A control that removed this clear SURVIVED the gate, and the reason is worth
-            // keeping: at the default lookahead nothing is consumed until the drain, so every
-            // plane set handed over during the stream is freshly allocated and already zero -
-            // there is no stale audio to clear. It is kept because the pool makes buffers
-            // reusable the moment the lookahead is shortened, and then the tail does hold a
-            // frame from fifty frames ago. The gate measures the power past the end of the
-            // input, so it would catch that.
+            // A short last frame, whose tail is cleared because the buffer has held an earlier one.
+            // It is submitted as a full one: the encoder clears the wrong end of its block for a
+            // short frame that is not the block's first, as FFmpeg's does. Where the sound ends is
+            // for the last page to say.
             for (int ch = 0; ch < settings.Channels; ch++)
                 Array.Clear(planes[ch], count, frameSize - count);
         }
 
-        var frame = new OpusInputFrame { Data = planes, SampleCount = count };
+        issued.Enqueue(filling!);
 
-        issued.Enqueue(frame);
-
-        int size = OpusEnc.OpusEncodeFrame(encoder, frame, packet);
+        int size = OpusEnc.OpusEncodeFrame(encoder, filling, packet);
         buffered = 0;
 
-        ReclaimConsumedPlanes();
-        planes = spare.Count > 0 ? spare.Pop() : NewPlanes();
+        ReclaimConsumedFrames();
+        filling = spare.Count > 0 ? spare.Pop() : NewFrame();
 
         if (size > 0)
             await WritePacketAsync(size, cancellationToken);
     }
 
-    private float[][] NewPlanes()
+    private OpusInputFrame NewFrame()
     {
         var fresh = new float[settings.Channels][];
 
         for (int ch = 0; ch < settings.Channels; ch++)
             fresh[ch] = new float[encoder!.FrameSize];
 
-        return fresh;
+        return new OpusInputFrame { Data = fresh, SampleCount = encoder!.FrameSize };
     }
 
     /// <summary>
     /// Takes back the planes of every frame the encoder has popped off its queue.
     /// </summary>
     /// <remarks>
-    /// <b>Membership, not the head.</b> Comparing against the front of the encoder's queue
-    /// looks right and is not: the queue is primed at init with a frame of silence this class
-    /// never issued, so the heads never agree and every frame is reclaimed at once - which is
-    /// the aliasing this was written to prevent, with the appearance of preventing it. Both
-    /// queues are first-in first-out, so stopping at the first frame still held is enough; the
-    /// set is at most 145 entries, the depth of the encoder's own queue.
+    /// Both queues are first-in first-out, and the encoder's holds what was issued last, after a
+    /// frame of silence of its own at the very beginning. So whatever it has fewer of has been
+    /// consumed, from the front. Its last frame stays in the queue until the next one is encoded,
+    /// being that one's overlap.
     /// </remarks>
-    private void ReclaimConsumedPlanes()
+    private void ReclaimConsumedFrames()
     {
-        var live = new HashSet<OpusInputFrame>(ReferenceEqualityComparer.Instance
-                                                   as IEqualityComparer<OpusInputFrame>);
-
-        foreach (OpusInputFrame f in encoder!.PsyCtx.InputQueue)
-            live.Add(f);
-
-        while (issued.Count > 0 && !live.Contains(issued.Peek()))
-            spare.Push(issued.Dequeue().Data);
+        while (issued.Count > encoder!.PsyCtx.InputQueue.Count)
+            spare.Push(issued.Dequeue());
     }
 
     /// <summary>
@@ -1372,10 +1518,9 @@ public sealed class OpusEncoder : IAudioEncoder
 
         // DRAIN IN A LOOP, not one flush. The model holds up to max_steps frames, so the last
         // several packets only come out once it is told the input has ended - and each flush
-        // call produces at most one packet. The bound exists because an encoder that always
-        // returned a packet would hang here; it is generous rather than tight, and reaching it
-        // is a fault that should say so rather than loop.
-        const int drainLimit = 4096;
+        // call produces at most one packet. That is 18 packets of 20 ms. Many more mean that sound
+        // piled up on the way, which once went unnoticed up to the 4096 that stood here.
+        const int drainLimit = 32;
         int drained = 0;
 
         while (drained < drainLimit)
@@ -1398,6 +1543,10 @@ public sealed class OpusEncoder : IAudioEncoder
 
         if (heldPacket != null)
         {
+            // Counted to where the sound ends, which is how a player knows to stop there.
+            heldGranule = Math.Min(heldGranule, (ulong)(samplesIn + encoder!.InitialPadding));
+            granulePosition = heldGranule;
+
             await WriteOggPageAsync(heldPacket, bos: false, eos: true, heldGranule,
                                     cancellationToken);
             pageNumber++;
@@ -1521,12 +1670,12 @@ public sealed class AacEncoder : IAudioEncoder
         if (initialized)
             throw new InvalidOperationException("The encoder is already initialized.");
 
-        if (settings.BitsPerSample != 16)
+        if (settings.BitsPerSample is not (16 or 32))
         {
             throw new NotSupportedException(
                 $"{settings.BitsPerSample}-bit input is not converted here. The samples arrive "
-              + "as bytes through this interface and only the signed 16-bit interleaved layout "
-              + "is decoded; anything else would be guessed at.");
+              + "as bytes through this interface, as signed 16-bit or as 32-bit float, both "
+              + "interleaved; anything else would be guessed at.");
         }
 
         this.settings = settings;
@@ -1582,6 +1731,7 @@ public sealed class AacEncoder : IAudioEncoder
             SampleRate = settings.SampleRate,
             Channels = settings.Channels,
             Tags = Mp4TagMapping.From(settings.Metadata),
+            VerbatimUdta = settings.VerbatimMp4Udta,
         });
 
         planes = new float[settings.Channels][];
@@ -1605,12 +1755,12 @@ public sealed class AacEncoder : IAudioEncoder
             throw new InvalidOperationException("The encoder has already been finalized.");
 
         int channels = settings.Channels;
-        int frameBytes = 2 * channels;
+        int frameBytes = settings.BitsPerSample / 8 * channels;
 
         if (samples.Length % frameBytes != 0)
         {
             throw new ArgumentException(
-                $"{samples.Length} bytes is not a whole number of {channels}-channel 16-bit "
+                $"{samples.Length} bytes is not a whole number of {channels}-channel {settings.BitsPerSample}-bit "
               + "frames. Truncating the remainder would lose a sample per call and drift the "
               + "stream against its timestamps.", nameof(samples));
         }
@@ -1650,7 +1800,7 @@ public sealed class AacEncoder : IAudioEncoder
     internal static float SampleToFloat(short value) => value / 32768.0f;
 
     /// <summary>
-    /// Signed 16-bit interleaved in, one float plane per channel out.
+    /// Interleaved 16-bit or float in, one float plane per channel out.
     /// </summary>
     /// <remarks>
     /// Divided by 32,768, which is what swresample does for s16 to float: the encoder works in a
@@ -1661,6 +1811,17 @@ public sealed class AacEncoder : IAudioEncoder
     private void Deinterleave(ReadOnlySpan<byte> input, int frames)
     {
         int channels = settings.Channels;
+
+        if (settings.BitsPerSample == 32)
+        {
+            ReadOnlySpan<float> samples = MemoryMarshal.Cast<byte, float>(input);
+            for (int f = 0; f < frames; f++)
+            {
+                for (int ch = 0; ch < channels; ch++)
+                    planes[ch][buffered + f] = samples[(f * channels) + ch];
+            }
+            return;
+        }
 
         for (int f = 0; f < frames; f++)
         {
@@ -1726,6 +1887,9 @@ public sealed class AacEncoder : IAudioEncoder
             }
         }
 
+        // The last frame is full whatever was handed in, so the file has to say where to stop.
+        writer!.PresentedSamples = samplesIn;
+
         await writer!.FinishAsync(cancellationToken);
     }
 
@@ -1745,16 +1909,34 @@ public sealed class AacEncoder : IAudioEncoder
         packetsOut++;
     }
 
-    public async ValueTask DisposeAsync()
+    /// <summary>
+    /// Releases the encoder. It does <b>not</b> finalize: see the remarks on
+    /// <see cref="IAudioEncoder"/>.
+    /// </summary>
+    /// <remarks>
+    /// UNTIL 2026-12-17 THIS CALLED <c>FinalizeAsync</c> when the encoder was initialised and
+    /// not finalised, and no other encoder here does - the other five release their resources
+    /// and nothing else. So AAC alone COMPLETED AN ENCODE THAT HAD BEEN ABANDONED: a conversion
+    /// cancelled or thrown out at 40% was given its <c>moov</c> and became a well-formed .m4a
+    /// holding 40% of the track, with nothing to distinguish it from a good one. That is the
+    /// worst outcome available here - worse than no file, worse than a broken file - and it was
+    /// produced by the exact path a caller takes when something has already gone wrong.
+    /// <para>
+    /// The alternative, aligning the other five to finalize on dispose, was proposed first and
+    /// is wrong for the same reason read the other way round: it turns every cancelled
+    /// conversion into a plausible partial file.
+    /// </para>
+    /// Gate: <c>encode-abandoned</c>.
+    /// </remarks>
+    public ValueTask DisposeAsync()
     {
-        if (initialized && !finalized)
-            await FinalizeAsync();
-
         if (encoder is not null)
         {
             AacEnc.End(encoder);
             encoder = null;
         }
+
+        return ValueTask.CompletedTask;
     }
 }
 
@@ -1803,12 +1985,11 @@ public sealed class WavEncoder : IAudioEncoder
     public async Task InitializeAsync(Stream output, AudioEncoderSettings settings,
         CancellationToken cancellationToken = default)
     {
-        if (settings.BitsPerSample is not (16 or 32))
+        if (settings.BitsPerSample is not (16 or 24 or 32))
         {
             throw new NotSupportedException(
                 $"WAV output here is {settings.BitsPerSample}-bit; this writes 16-bit PCM "
-              + "(pcm_s16le) or 32-bit float (pcm_f32le). 8- and 24-bit are legal WAV but "
-              + "nothing in this build produces those samples.");
+              + "(pcm_s16le), 24-bit PCM (pcm_s24le) or 32-bit float (pcm_f32le).");
         }
         if (settings.Channels < 1)
             throw new NotSupportedException($"WAV output: {settings.Channels} channels.");
@@ -1825,7 +2006,7 @@ public sealed class WavEncoder : IAudioEncoder
         trackId = muxer.AddTrack(new MuxerTrackInfo
         {
             TrackType = MuxerTrackType.Audio,
-            Codec = settings.BitsPerSample == 16 ? "pcm_s16le" : "pcm_f32le",
+            Codec = settings.BitsPerSample switch { 16 => "pcm_s16le", 24 => "pcm_s24le", _ => "pcm_f32le" },
             SampleRate = settings.SampleRate,
             ChannelCount = settings.Channels,
             BitsPerSample = settings.BitsPerSample,
@@ -1856,15 +2037,16 @@ public sealed class WavEncoder : IAudioEncoder
         if (!initialized || muxer is null || finalized)
             return;
 
-        // The RIFF and data chunk sizes are placeholders until this runs, so a file that never
-        // reaches here claims a length of zero and no player will play it.
+        // The RIFF and data chunk sizes are placeholders until this runs. A file that never
+        // reaches here claims a length of zero, which ffmpeg reads anyway as "to the end".
         await muxer.WriteTrailerAsync(cancellationToken);
         finalized = true;
     }
 
     public ValueTask DisposeAsync()
     {
-        muxer?.Dispose();
+        // Dropped, not disposed: Muxer.Dispose closes the output stream, which belongs to the
+        // caller, and the muxer holds nothing else. No other encoder here closes it either.
         muxer = null;
         return ValueTask.CompletedTask;
     }

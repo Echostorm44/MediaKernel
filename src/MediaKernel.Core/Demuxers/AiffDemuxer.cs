@@ -63,6 +63,9 @@ public sealed class AiffDemuxer : IDisposable
     /// Gets the AIFF file information after initialization.
     /// </summary>
     public AiffInfo Info => info;
+
+    /// <summary>What the CHAN chunk says each channel is, or null.</summary>
+    internal Audio.Ebur128ChannelRole[]? ChannelRoles { get; private set; }
     
     /// <summary>
     /// Gets the current playback position.
@@ -108,6 +111,7 @@ public sealed class AiffDemuxer : IDisposable
         string compressionType = "NONE";
         long dataOffset = 0;
         long dataSize = 0;
+        byte[] channelLayout = [];
         
         byte[] chunkHeader = new byte[8];
         long position = 12;
@@ -141,6 +145,11 @@ public sealed class AiffDemuxer : IDisposable
                     }
                     break;
                     
+                case "CHAN" when chunkSize is >= 12 and <= 4096:
+                    channelLayout = new byte[chunkSize];
+                    await stream.ReadAtLeastAsync(channelLayout, channelLayout.Length, throwOnEndOfStream: false, cancellationToken);
+                    break;
+
                 case "SSND":
                     // Sound data chunk
                     byte[] ssndHeader = new byte[8];
@@ -173,6 +182,8 @@ public sealed class AiffDemuxer : IDisposable
             DataSize = dataSize
         };
         
+        ChannelRoles = Audio.ChannelRoles.FromChanBox(channelLayout, numChannels);
+
         // Seek to data start
         stream.Position = dataOffset;
         currentSampleFrame = 0;
@@ -199,7 +210,8 @@ public sealed class AiffDemuxer : IDisposable
             return 0;
         
         int bytesToRead = framesToRead * bytesPerFrame;
-        int bytesRead = stream.Read(buffer.Slice(0, bytesToRead));
+        int bytesRead = stream.ReadAtLeast(buffer.Slice(0, bytesToRead), bytesToRead,
+                                           throwOnEndOfStream: false);
         
         int framesRead = bytesRead / bytesPerFrame;
         currentSampleFrame += framesRead;
@@ -249,9 +261,22 @@ public sealed class AiffDemuxer : IDisposable
         if (info.DataOffset == 0 || info.SampleRate == 0)
             return false;
         
-        long targetFrame = (long)(position.TotalSeconds * info.SampleRate);
+        return SeekToSampleFrame((long)(position.TotalSeconds * info.SampleRate));
+    }
+
+    /// <summary>The sample frame the next read starts at.</summary>
+    public long CurrentSampleFrame => currentSampleFrame;
+
+    /// <summary>
+    /// Seeks to a sample frame, or to the end when there are not that many.
+    /// </summary>
+    public bool SeekToSampleFrame(long targetFrame)
+    {
+        if (info.DataOffset == 0 || !stream.CanSeek)
+            return false;
+
         targetFrame = Math.Clamp(targetFrame, 0, info.NumSampleFrames);
-        
+
         int bytesPerFrame = info.NumChannels * (info.SampleSize / 8);
         long byteOffset = targetFrame * bytesPerFrame;
         

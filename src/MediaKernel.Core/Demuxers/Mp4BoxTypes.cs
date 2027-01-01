@@ -131,6 +131,7 @@ public static class Mp4BoxType
     public const uint Dec3 = 0x64656333;             // 'dec3' (E-AC3 decoder config)
     public const uint DfLa = 0x64664C61;             // 'dfLa' (FLAC decoder config)
     public const uint PcmC = 0x70636D43;             // 'pcmC' (raw PCM configuration)
+    public const uint Chan = 0x6368616E;             // 'chan' (QuickTime channel layout)
     public const uint Enda = 0x656E6461;             // 'enda' (QuickTime byte order)
     public const uint Wave = 0x77617665;             // 'wave' (QuickTime siDecompressionParam)
 
@@ -152,6 +153,7 @@ public static class Mp4BoxType
     // Metadata boxes
     public const uint UserData = 0x75647461;         // 'udta'
     public const uint Meta = 0x6D657461;             // 'meta'
+    public const uint FreeForm = 0x2D2D2D2D;         // '----'
     public const uint Ilst = 0x696C7374;             // 'ilst' (iTunes metadata)
     public const uint ChapterList = 0x6368706C;      // 'chpl' (Nero chapter list)
     public const uint Highlights = 0x484D4D54;       // 'HMMT' (QuickTime highlight moments)

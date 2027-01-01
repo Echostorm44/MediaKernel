@@ -46,8 +46,7 @@ public class OpusDecoder
     
     private readonly int channelCount;
     private OpusHeader header;
-    private bool isInitialized;
-    private int preskipRemaining;
+    private OpusOutputStage stage;
     private int silkSampleRate;  // current SILK sample rate (for resampler init)
     private int delayedSamples;  // samples buffered in resampler but not yet output
     private OpusMode previousMode;  // for cross-mode flushing on mode switch
@@ -146,9 +145,7 @@ public class OpusDecoder
         if (!OpusPacketParser.TryParseHeader(headerData, out header))
             return false;
         
-        preskipRemaining = header.PreSkip;
-        isInitialized = true;
-        
+        stage = new OpusOutputStage(header);
         return true;
     }
     
@@ -173,6 +170,20 @@ public class OpusDecoder
         if (!OpusPacketParser.TryParsePacket(packet, out OpusPacketInfo packetInfo))
             return false;
         
+        samplesDecoded = stage.Finish(output, DecodeFrames(packet, packetInfo, output), channelCount);
+        return true;
+    }
+
+    /// <summary>The most a change of mode adds to a packet: what the resampler had held back.</summary>
+    internal const int MaxFlushSamples = 480;
+
+    /// <summary>
+    /// <c>opus_decode_subpacket</c>: the frames of one packet of one stream, interleaved, before the
+    /// header's gain and pre-skip. A frame that makes no sense is silence, as it is in the C.
+    /// </summary>
+    internal int DecodeFrames(ReadOnlySpan<byte> packet, in OpusPacketInfo packetInfo, Span<float> output)
+    {
+        int samplesDecoded = 0;
         int outputIndex = 0;
         int payloadOffset = packetInfo.PayloadOffset;
         
@@ -237,7 +248,10 @@ public class OpusDecoder
             int frameSamples = packetInfo.Toc.FrameSamples;
             
             if (!DecodeFrame(frameData, packetInfo.Toc, frameSamples, out int decodedSamples))
-                return false;
+            {
+                Array.Clear(outputBuffer, 0, frameSamples * channelCount);
+                decodedSamples = frameSamples;
+            }
             
             // Copy to output
             int samplesToOutput = decodedSamples * channelCount;
@@ -250,33 +264,7 @@ public class OpusDecoder
             samplesDecoded += decodedSamples;
         }
         
-        // Handle preskip (initial samples to discard)
-        if (preskipRemaining > 0)
-        {
-            int samplesToSkip = Math.Min(preskipRemaining, samplesDecoded);
-            int skipAmount = samplesToSkip * channelCount;
-            
-            if (skipAmount < outputIndex)
-            {
-                // Shift remaining samples to beginning
-                output.Slice(skipAmount, outputIndex - skipAmount).CopyTo(output);
-            }
-            
-            samplesDecoded -= samplesToSkip;
-            preskipRemaining -= samplesToSkip;
-        }
-        
-        // Apply output gain
-        if (header.OutputGain != 0)
-        {
-            float gain = OutputGain;
-            for (int i = 0; i < samplesDecoded * channelCount; i++)
-            {
-                output[i] *= gain;
-            }
-        }
-        
-        return true;
+        return samplesDecoded;
     }
     
     /// <summary>
@@ -542,7 +530,7 @@ public class OpusDecoder
         rc.InitRaw((uint)redundancySize);
         
         // Decode 240-sample CELT frame (startBand=0)
-        Span<float[]> outputs = new float[][] { redundancyOutput[0], redundancyOutput[1] };
+        Span<float[]> outputs = redundancyOutput;
         celtDecoder.DecodeFrame(ref rc, outputs, codedChannels, 240, 0, endBand);
     }
     
@@ -699,6 +687,8 @@ public class OpusDecoder
             }
         }
         int celtDataSize = rangeDecoder.DataLength - redundancySize;
+        if (celtDataSize < 0)
+            return false;
         
         // Pre-redundancy: decode CELT redundancy frame before main CELT (FFmpeg dec.c:297-302)
         if (redundancy != 0 && redundancyPos != 0)
@@ -935,6 +925,6 @@ public class OpusDecoder
         Array.Clear(outputBuffer);
         Array.Clear(silkBuffer);
         Array.Clear(celtBuffer);
-        preskipRemaining = header.PreSkip;
+        stage = new OpusOutputStage(header);
     }
 }

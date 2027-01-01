@@ -209,6 +209,73 @@ public readonly record struct PictureConstraints(
     IReadOnlyList<PictureFormat> Accepted,
     long HardLimitBytes);
 
+/// <summary>
+/// What a file says about an embedded picture, WITHOUT the picture.
+/// </summary>
+/// <remarks>
+/// <para>
+/// A library scan over 50,000 files wants to know that a track has a 600x600 JPEG front cover.
+/// It does not want the JPEG. Returning one per file is half a gigabyte of images nobody asked
+/// for, so this carries the description and never the bytes, and
+/// <see cref="MediaMetadata.PictureSummaries"/> holds one of these for EVERY picture a file
+/// carries rather than only the first.
+/// </para>
+/// <para>
+/// THIS IS ALSO A FIDELITY FIX, NOT ONLY A NEW FEATURE. Both readers already parsed these fields
+/// and threw them away: ReadApic steps over the APIC picture-type byte with a bare
+/// <c>pos++</c> and decodes the description only to discard it, and FfFlacParsePicture reads the
+/// type, width, height, depth and colour count and keeps none of them. ffmpeg does not drop
+/// them - ff_id3v2_parse_apic puts the description on the attached-picture stream as
+/// <c>title</c> and the type as <c>comment</c>, which is why `ffprobe -show_streams` prints
+/// `tag:comment=Cover (front)`. So ffprobe is a real oracle for every field here, and reading
+/// them is the port catching up with the C rather than inventing a surface.
+/// </para>
+/// </remarks>
+/// <param name="Type">
+/// What the picture depicts, from the container's own type field. <see cref="PictureType.Other"/>
+/// when the container has no type field at all - MP4's `covr` and ASF's byte arrays do not carry
+/// one - rather than a guess at front cover.
+/// </param>
+/// <param name="MimeType">The MIME type as the file states it, normalised the way ffmpeg's table does.</param>
+/// <param name="Description">The description the file carries, or null when it carries none.</param>
+/// <param name="ByteLength">
+/// The encoded image's length in bytes, taken from the frame's own structure. Useful on its own:
+/// it is what distinguishes a 2 KB placeholder from a 4 MB scan without reading either.
+/// </param>
+/// <param name="DeclaredWidth">
+/// The width the CONTAINER declares, or null when it declares none.
+/// </param>
+/// <param name="DeclaredHeight">The height the container declares, or null.</param>
+/// <param name="DeclaredBitsPerPixel">The colour depth the container declares, or null.</param>
+public readonly record struct PictureSummary(
+    PictureType Type,
+    string MimeType,
+    string? Description,
+    int ByteLength,
+    int? DeclaredWidth = null,
+    int? DeclaredHeight = null,
+    int? DeclaredBitsPerPixel = null)
+{
+    /// <summary>
+    /// Whether the container stated the picture's pixel dimensions.
+    /// </summary>
+    /// <remarks>
+    /// ONLY TWO MECHANISMS DO, and knowing which is the difference between a free answer and a
+    /// decode per file. A FLAC PICTURE block and a Vorbis METADATA_BLOCK_PICTURE both declare
+    /// width, height and depth in the block header; ID3v2's APIC, MP4's `covr`, an APE binary
+    /// field and ASF's WM/Picture declare nothing but a MIME type. So for an MP3 or an M4A the
+    /// dimensions are not in the file at all - they are in the JPEG - and any figure for them
+    /// costs reading and decoding the image. That is a property of those formats and not a
+    /// shortcoming here, which is why the field is nullable rather than zero: zero would read as
+    /// a measurement of an empty image.
+    ///
+    /// A DECLARED DIMENSION IS WHAT THE FILE SAYS AND NOT NECESSARILY WHAT THE IMAGE IS. Nothing
+    /// makes a tagger write the truth here, and ffprobe reports the dimensions of the DECODED
+    /// image, so the two can disagree for a perfectly readable file.
+    /// </remarks>
+    public bool HasDeclaredDimensions => DeclaredWidth is not null && DeclaredHeight is not null;
+}
+
 /// <summary>A picture as it will actually be written, and what had to be done to it.</summary>
 /// <remarks>
 /// This carries the TYPE and DESCRIPTION as well as the bytes, rather than leaving a writer to

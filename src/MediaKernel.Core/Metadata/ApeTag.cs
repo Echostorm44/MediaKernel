@@ -57,6 +57,42 @@ public sealed class ApeTags
     public byte[]? AttachedPicture { get; set; }
 
     public string? AttachedPictureMimeType { get; set; }
+
+    /// <summary>
+    /// Every item of the tag exactly as the file stores it - key, flags and raw value.
+    /// </summary>
+    /// <remarks>
+    /// <b>This is what a rewrite carries.</b> <see cref="Tags"/> is the decoded view and cannot
+    /// round-trip: a binary item's payload is not in it, and a value that was not valid UTF-8 came
+    /// back through U+FFFD. So a writer built from <see cref="Tags"/> alone destroys every binary
+    /// item in the tag, which is precisely the defect this was added to fix - cover art in an APE
+    /// tag was lost by any call that wrote one.
+    /// </remarks>
+    public List<ApeItem> Items { get; } = new();
+
+    /// <summary>
+    /// How many items the tag's own footer says it has, which is not always how many were read.
+    /// </summary>
+    /// <remarks>
+    /// ff_ape_parse_tag BREAKS out of its field loop on a malformed item rather than failing the
+    /// tag, so a damaged tag reads back short on purpose - a partial tag is better than none when
+    /// READING. When REWRITING it is the opposite: the items after the break would be dropped with
+    /// nobody told, so the writer compares this against <see cref="Items"/> and refuses.
+    /// </remarks>
+    public int FieldsDeclared { get; set; }
+
+    /// <summary>What the file declares about each picture, without the pictures.</summary>
+    public List<PictureSummary> PictureSummaries { get; } = new();
+
+    /// <summary>
+    /// Every cover-art item in the tag, payload included - what a WRITER needs.
+    /// </summary>
+    /// <remarks>
+    /// The fifth container to need this and the only one that had NEITHER this nor a summary list,
+    /// so APE art could not be round-tripped or even counted: a file with a front and a back cover
+    /// reported one picture through <see cref="AttachedPicture"/> and nothing else.
+    /// </remarks>
+    public List<EmbeddedPicture> Pictures { get; } = new();
 }
 
 /// <summary>APE tags - the trailing block Monkey's Audio defined and six other formats borrowed.</summary>
@@ -74,7 +110,18 @@ public static class ApeTag
     private const uint FlagContainsHeader = 1u << 31;
     private const uint FlagLacksFooter = 1 << 30;
     private const uint FlagIsHeader = 1 << 29;
-    private const uint FlagIsBinary = 1 << 1;
+
+    /// <summary>
+    /// An item whose value is a binary payload rather than UTF-8 text - which is how cover art is
+    /// stored.
+    /// </summary>
+    /// <remarks>
+    /// Public where the other three are private, because the WRITER needs it: an item carried
+    /// forward from an existing tag keeps the flags the file gave it, and a picture being written
+    /// has to set this one. The other three describe the tag as a whole and only the reader and the
+    /// tag builder ever look at them.
+    /// </remarks>
+    public const uint FlagIsBinary = 1 << 1;
 
     /// <summary>
     /// ff_ape_parse_tag: the footer at the end of the file, and then the fields it counts.
@@ -225,6 +272,8 @@ public static class ApeTag
 
             tags.TagStart = tagEnd - tagBytes;
 
+            tags.FieldsDeclared = (int)fields;
+
             for (uint i = 0; i < fields; i++)
             {
                 if (!ReadField(stream, tags))
@@ -280,12 +329,24 @@ public static class ApeTag
 
         string keyText = Encoding.ASCII.GetString(key.ToArray());
 
-        if ((flags & FlagIsBinary) != 0)
-            return ReadBinaryField(stream, tags, keyText, size);
-
+        // THE VALUE IS READ ONCE, HERE, FOR BOTH KINDS OF ITEM. The binary branch used to walk the
+        // stream itself, which meant the raw bytes were consumed and gone - and those raw bytes are
+        // exactly what a rewrite has to carry forward to avoid destroying a cover it was not asked
+        // to touch. Reading into a buffer and parsing from it costs an allocation the size of the
+        // item, which a 16 MiB tag ceiling bounds, and buys a faithful carry.
         byte[] value = new byte[size];
         if (!ReadExactly(stream, value))
             return false;
+
+        // Kept exactly as the file stores it, flags included, so WriteApeTag can put back an item
+        // it was never asked about. See ApeItem.Value for why nothing is decoded first.
+        tags.Items.Add(new ApeItem(keyText, flags, value));
+
+        if ((flags & FlagIsBinary) != 0)
+        {
+            ReadBinaryField(tags, keyText, value);
+            return true;
+        }
 
         // APE SPECIFIES UTF-8, unlike ID3v1, which specifies nothing - so there is no encoding
         // heuristic here and invalid bytes become U+FFFD, which is also what ffprobe prints for
@@ -311,61 +372,141 @@ public static class ApeTag
     /// attachment stream. Neither has a consumer here, so the extensions below are the ones that
     /// carry album art in practice and anything else keeps its filename and drops its bytes.
     /// </remarks>
-    private static bool ReadBinaryField(Stream stream, ApeTags tags, string key, long size)
+    private static void ReadBinaryField(ApeTags tags, string key, ReadOnlySpan<byte> value)
     {
-        // avio_get_str: up to `size` bytes, stopping after a NUL, and it reports how many bytes it
-        // took from the stream rather than how long the string is.
-        var filename = new List<byte>();
-        long consumed = 0;
+        // avio_get_str over the item's value: up to its whole length, stopping after a NUL, and
+        // counting the bytes it took rather than the length of the string.
+        int consumed = 0;
         bool terminated = false;
 
-        while (consumed < size)
+        while (consumed < value.Length)
         {
-            int b = stream.ReadByte();
-            if (b < 0)
-                return false;
-
+            byte b = value[consumed];
             consumed++;
+
             if (b == 0)
             {
                 terminated = true;
                 break;
             }
-
-            filename.Add((byte)b);
         }
+
+        int nameLength = terminated ? consumed - 1 : consumed;
 
         // `if (size <= ret)` - a field whose whole length was the filename has no payload, and the
         // C skips it with a warning rather than treating the absence as an error.
-        if (size <= consumed || !terminated)
+        if (value.Length <= consumed || !terminated)
         {
-            if (filename.Count > 0)
-                tags.Tags[key] = Encoding.UTF8.GetString(filename.ToArray());
-            return true;
+            if (nameLength > 0)
+                tags.Tags[key] = Encoding.UTF8.GetString(value[..nameLength]);
+            return;
         }
 
-        size -= consumed;
-
-        string name = Encoding.UTF8.GetString(filename.ToArray());
+        string name = Encoding.UTF8.GetString(value[..nameLength]);
         tags.Tags[key] = name;
+
+        ReadOnlySpan<byte> payload = value[consumed..];
 
         string? mime = GuessImageMime(name);
         if (mime is null)
         {
             // Not an image: ffmpeg keeps the bytes as extradata or an attachment, neither of which
-            // this reader exposes. The bytes are skipped rather than silently attached as art.
-            stream.Position += size;
-            return true;
+            // this reader exposes. The bytes are dropped rather than silently attached as art - the
+            // raw item is still carried on a rewrite, because ApeTags.Items holds it whatever it is.
+            return;
         }
 
-        byte[] picture = new byte[size];
-        if (!ReadExactly(stream, picture))
-            return false;
+        byte[] picture = payload.ToArray();
 
         tags.AttachedPicture ??= picture;
         tags.AttachedPictureMimeType ??= mime;
 
-        return true;
+        // EVERY picture, where AttachedPicture keeps only the first, and with the facts a summary
+        // needs. THE MIME IS SNIFFED FROM THE BYTES rather than taken from the filename, which is
+        // mov_read_covr's own pattern in this project: the extension decides WHETHER ffmpeg reads
+        // the field as an image at all - so it stays the gate above, unchanged - and the bytes
+        // decide WHICH image it is, because a file that calls a PNG '.jpg' is a real thing and the
+        // declaration is the part that is wrong. THE TYPE COMES FROM THE KEY, since the APE
+        // convention spells it there: 'Cover Art (Front)', 'Cover Art (Back)'. An unrecognised
+        // spelling is Other rather than a guess at front cover.
+        string sniffed = SniffImageMime(picture) ?? mime;
+
+        tags.PictureSummaries.Add(new PictureSummary(
+            PictureTypeForApeKey(key), sniffed, Description: null, picture.Length));
+
+        tags.Pictures.Add(new EmbeddedPicture
+        {
+            Type = PictureTypeForApeKey(key),
+            MimeType = sniffed,
+            Description = null,
+            Data = picture,
+        });
+    }
+
+    /// <summary>
+    /// The picture type an APE item key states, which is the only place APE states one.
+    /// </summary>
+    /// <remarks>
+    /// There is no table for this in ffmpeg, because ffmpeg never needs the type: it makes an
+    /// attachment stream and the key becomes that stream's title. The spellings below are the
+    /// convention every tagger follows, matched case-insensitively and ignoring the spacing some
+    /// write. ANYTHING UNRECOGNISED IS <see cref="PictureType.Other"/> - a 'Cover Art (Whatever)'
+    /// is still cover art, but calling it a front cover would invent a fact the file did not state,
+    /// which is the same decision an MP4's untyped <c>covr</c> gets.
+    /// </remarks>
+    internal static PictureType PictureTypeForApeKey(string key)
+    {
+        int open = key.IndexOf('(');
+        int close = key.LastIndexOf(')');
+
+        if (open < 0 || close < open)
+            return PictureType.Other;
+
+        string inside = key[(open + 1)..close].Trim();
+
+        return inside.ToLowerInvariant() switch
+        {
+            "front" or "front cover" => PictureType.FrontCover,
+            "back" or "back cover" => PictureType.BackCover,
+            "artist" or "performer" => PictureType.Artist,
+            "band" or "band logo" => PictureType.BandLogo,
+            "composer" => PictureType.Composer,
+            "conductor" => PictureType.Conductor,
+            "lyricist" => PictureType.Lyricist,
+            "media" => PictureType.Media,
+            "leaflet" or "leaflet page" => PictureType.LeafletPage,
+            "icon" => PictureType.FileIcon32,
+            "illustration" => PictureType.Illustration,
+            _ => PictureType.Other,
+        };
+    }
+
+    /// <summary>What an image's own first bytes say it is, or null if they say nothing known.</summary>
+    /// <remarks>
+    /// Signatures only, in the order that makes each unambiguous. This exists because an APE
+    /// binary item declares its type through a FILENAME, which is the least reliable declaration
+    /// of any mechanism here - a tagger picks the extension, not the format.
+    /// </remarks>
+    internal static string? SniffImageMime(ReadOnlySpan<byte> data)
+    {
+        if (data.Length >= 8 && data[..8].SequenceEqual("\u0089PNG\r\n\u001a\n"u8))
+            return "image/png";
+
+        if (data.Length >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF)
+            return "image/jpeg";
+
+        if (data.Length >= 6 && (data[..6].SequenceEqual("GIF87a"u8)
+                              || data[..6].SequenceEqual("GIF89a"u8)))
+            return "image/gif";
+
+        if (data.Length >= 2 && data[0] == 'B' && data[1] == 'M')
+            return "image/bmp";
+
+        if (data.Length >= 12 && data[..4].SequenceEqual("RIFF"u8)
+                              && data[8..12].SequenceEqual("WEBP"u8))
+            return "image/webp";
+
+        return null;
     }
 
     /// <summary>
